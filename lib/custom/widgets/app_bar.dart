@@ -34,7 +34,8 @@ AppBar appBar(
   return AppBar(
     title: Center(
         child: BlocProvider<SearchBloc>(
-      create: (context) => SearchBloc(webexApis: context.read<WebexApis>())..add(const LoadRecentSearches()),
+      create: (context) => SearchBloc(webexApis: context.read<WebexApis>())
+        ..add(const LoadRecentSearches()),
       child: SearchBarWidget(
         onEditingComplete: onSearchEditingComplete ??
             () {

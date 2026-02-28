@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-
 import 'package:packer/widgets/alert_dialog.dart';
 import 'package:packer/widgets/snack_bar.dart';
 import 'package:webexapis/webexapis.dart';
@@ -21,7 +20,8 @@ class SendMessagesPage extends StatefulWidget {
 class _SendMessagesPageState extends State<SendMessagesPage> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
 
-  final TextEditingController messageContentController = TextEditingController();
+  final TextEditingController messageContentController =
+      TextEditingController();
 
   bool isFormDirty = false;
   String? _roomDisplayName;
@@ -37,15 +37,16 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
       final webexApis = context.read<WebexApis>();
       final roomsData = await webexApis.getRooms();
       final rooms = roomsData['items'] as List<dynamic>;
-      final room = rooms.firstWhere((r) => r['id'] == widget.roomId, orElse: () => null);
+      final room =
+          rooms.firstWhere((r) => r['id'] == widget.roomId, orElse: () => null);
       if (room != null) {
         setState(() {
           _roomDisplayName = room['displayName'];
         });
       }
     } catch (e) {
-      logger?.debug('Error fetching room details: $e', source: 'SendMessagesPage');
-  
+      logger?.debug('Error fetching room details: $e',
+          source: 'SendMessagesPage');
     }
   }
 
@@ -69,7 +70,8 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
       ).show();
       clearAllFields();
     } on Exception catch (e) {
-                                logger?.error(e.toString(), source: 'SendMessagesPage');      PackerSnackBar(content: 'Failed to send message').show();
+      logger?.error(e.toString(), source: 'SendMessagesPage');
+      PackerSnackBar(content: 'Failed to send message').show();
     }
   }
 
@@ -88,7 +90,6 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
 
   @override
   Widget build(BuildContext context) {
-
     return addForm(context);
   }
 
@@ -120,7 +121,6 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
     super.dispose();
   }
 
-
   Widget _add(BuildContext context, String text) {
     return ElevatedButton(onPressed: sendMessage, child: Text(text));
   }
@@ -150,8 +150,6 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
     );
   }
 
-
-
   List<Widget> _formElements(BuildContext context) {
     return <Widget>[
       Form(
@@ -174,5 +172,4 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
       ),
     ];
   }
-
 }

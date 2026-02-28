@@ -28,7 +28,9 @@ ListTile changeFontSize(BuildContext context) {
         hintText: fontSize.toInt().toString(),
         dropdownMenuEntries: _dropdownMenuEntries(),
         onSelected: (value) {
-                          logger?.debug("font size changed to $value", source: 'FontSizeSettings');          fontSize = value;
+          logger?.debug("font size changed to $value",
+              source: 'FontSizeSettings');
+          fontSize = value;
           settingsDatabase!.put('FontSize', value);
         },
       ),

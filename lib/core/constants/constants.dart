@@ -7,8 +7,4 @@ import 'settings.dart';
 import 'strings.dart';
 
 class Constants extends BaseConstants
-    with
-        AppConstants,
-        RouteConstants,
-        StringConstants,
-        SettingConstants {}
+    with AppConstants, RouteConstants, StringConstants, SettingConstants {}

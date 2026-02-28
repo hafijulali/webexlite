@@ -10,5 +10,6 @@ mixin AppConstants on BaseAppConstants {
   String secureDatabaseFileName = 'secure';
   String appCodebase = 'https://gitlab.com/hafijulali/webexlite';
   String webexApiTokenUrl = 'https://developer.webex.com/docs/getting-started';
+  @override
   double settingsTileWidgetWidth = 150;
 }

@@ -38,7 +38,8 @@ class _SearchBarWidgetState extends State<SearchBarWidget> {
             child: TextField(
               textAlign: TextAlign.center,
               onEditingComplete: () {
-                logger?.debug("onEditingComplete triggered", source: 'SearchBarWidget');
+                logger?.debug("onEditingComplete triggered",
+                    source: 'SearchBarWidget');
                 context
                     .read<SearchBloc>()
                     .add(PerformSearch(widget.searchTextController.text));

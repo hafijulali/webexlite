@@ -16,6 +16,7 @@ import 'send_messages_page.dart';
 import 'package:webexapis/routes/people/model.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../init.dart';
+import 'package:packer/notifications/models.dart';
 
 String _formatDateTime(DateTime dateTime) {
   final year = dateTime.year;
@@ -45,34 +46,31 @@ class MessagesPage extends StatefulWidget {
 
 class _MessagesPageState extends State<MessagesPage> {
   Future<String> _getPersonDisplayName(String? personEmail) async {
-    logger?.debug(
-        '_getPersonDisplayName called for email: $personEmail',
+    logger?.debug('_getPersonDisplayName called for email: $personEmail',
         source: 'MessagesPage');
     if (personEmail == null || personEmail.isEmpty) {
       return "Unknown";
     }
-
 
     if (personDatabase != null && personDatabase!.containsKey(personEmail)) {
       final cachedPersonJson = personDatabase!.get(personEmail);
       if (cachedPersonJson != null) {
         final cachedPerson =
             Person.fromJson(Map<String, dynamic>.from(cachedPersonJson));
-        logger?.debug(
-            'Person found in cache: ${cachedPerson.displayName}',
+        logger?.debug('Person found in cache: ${cachedPerson.displayName}',
             source: 'MessagesPage');
         return cachedPerson.displayName ?? personEmail;
       }
     }
 
-          try {
-          final webexApis = context.read<WebexApis>();
-          final response = await webexApis.getPeople(email: personEmail);
-          logger?.debug(
-              'getPeople API response for $personEmail: $response',
-              source: 'MessagesPage');      if (response['items'] != null && (response['items'] as List).isNotEmpty) {
+    try {
+      final webexApis = context.read<WebexApis>();
+      final response = await webexApis.getPeople(email: personEmail);
+      logger?.debug('getPeople API response for $personEmail: $response',
+          source: 'MessagesPage');
+      if (response['items'] != null && (response['items'] as List).isNotEmpty) {
         final person = Person.fromJson(response['items'][0]);
-    
+
         await personDatabase?.put(personEmail, person.toJson());
         logger?.debug(
             'Person fetched from API and cached: ${person.displayName}',
@@ -80,7 +78,8 @@ class _MessagesPageState extends State<MessagesPage> {
         return person.displayName ?? personEmail;
       }
     } catch (e) {
-      logger?.error('Error fetching person details for $personEmail: $e', source: 'MessagesPage');
+      logger?.error('Error fetching person details for $personEmail: $e',
+          source: 'MessagesPage');
     }
     return personEmail;
   }
@@ -107,76 +106,209 @@ class _MessagesPageState extends State<MessagesPage> {
               .read<MessagesBloc>()
               .add(LoadMessages(widget.roomId, forceRefresh: true));
         }),
-        floatingActionButton: FloatingActionButton(
-          heroTag: 'message_fab_${widget.roomId}', // Unique tag
-          onPressed: () {
-            final useOverlay = settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? false;
-            if (useOverlay) {
-              openSendMessagesOverlay(context, widget.roomId);
-            } else {
-              Navigator.push(context, MaterialPageRoute(builder: (context) => SendMessagesPage(roomId: widget.roomId)));
-            }
-          },
-          child: const Icon(Icons.message),
+        floatingActionButton: Column(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            FloatingActionButton(
+              heroTag: 'test_notification_fab', // Unique tag
+              onPressed: () {
+                notificationService?.showNotification(
+                  LocalNotification(
+                    id: 0,
+                    title: 'New Message from ${widget.roomTitle}',
+                    body: 'You have a new message in ${widget.roomTitle}.',
+                    payload: 'new_message_from_${widget.roomId}',
+                  ),
+                );
+                logger?.debug('Test notification sent', source: 'MessagesPage');
+              },
+              child: const Icon(Icons.notifications),
+            ),
+            const SizedBox(height: 16),
+            FloatingActionButton(
+              heroTag: 'message_fab_${widget.roomId}', // Unique tag
+              onPressed: () {
+                final useOverlay = settingsDatabase
+                        ?.get(Constants().messageOverlaySettingsKey) ??
+                    false;
+                if (useOverlay) {
+                  openSendMessagesOverlay(context, widget.roomId);
+                } else {
+                  Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (context) =>
+                              SendMessagesPage(roomId: widget.roomId)));
+                }
+              },
+              child: const Icon(Icons.message),
+            ),
+          ],
         ),
         body: BlocBuilder<MessagesBloc, MessagesState>(
           builder: (context, state) {
             if (state is MessagesLoading || state is MessagesInitial) {
-              return const Center(
-                  child: SizedBox(
-                      width: 30,
-                      height: 30,
-                      child: CircularProgressIndicator()));
+              return Center(
+                child: Card(
+                  margin: const EdgeInsets.all(32),
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 30,
+                          height: 30,
+                          child: CircularProgressIndicator(),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Loading messages...',
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
             } else if (state is MessagesError) {
               return Center(
-                  child: Text(textAlign: TextAlign.center, state.error));
+                child: Card(
+                  margin: const EdgeInsets.all(32),
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Colors.red.withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Icon(
+                            Icons.error_outline,
+                            color: Colors.red,
+                            size: 32,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Error Loading Messages',
+                          style:
+                              Theme.of(context).textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          state.error,
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface
+                                        .withOpacity(0.7),
+                                  ),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 16),
+                        ElevatedButton.icon(
+                          onPressed: () {
+                            context.read<MessagesBloc>().add(
+                                  LoadMessages(widget.roomId,
+                                      forceRefresh: true),
+                                );
+                          },
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
             } else if (state is MessagesLoaded) {
               if (state.messages.isEmpty) {
                 return Center(
-                  child: InkWell(
-                    onTap: () => safePop(context),
-                    child: const Text(
-                        textAlign: TextAlign.center,
-                        "No messages found.\nClick here to go back."),
+                  child: Card(
+                    margin: const EdgeInsets.all(32),
+                    child: InkWell(
+                      onTap: () => safePop(context),
+                      borderRadius: BorderRadius.circular(12),
+                      child: Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .primary
+                                    .withOpacity(0.1),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Icon(
+                                Icons.inbox,
+                                color: Theme.of(context).colorScheme.primary,
+                                size: 32,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              'No Messages',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'No messages found in this conversation.\nTap here to go back.',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodyMedium
+                                  ?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface
+                                        .withOpacity(0.7),
+                                  ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 );
               }
-              logger?.debug('messages loaded: ${state.messages.length}', source: 'MessagesPage');
+              logger?.debug('messages loaded: ${state.messages.length}',
+                  source: 'MessagesPage');
 
-              return PackerList<Message>.lazy(
-                separatorBuilder: (_, __) => const Divider(height: 1),
-                parser: (json) => Message.fromJson(json),
-                items: state.messages.map((e) => e.toJson()).toList(),
-                itemBuilder: (Message message) {
-                  final messageText = message.text ?? "";
-                  final files = message.files;
-                  String titleText = messageText;
-                  if (messageText.isEmpty &&
-                      files != null &&
-                      files.isNotEmpty) {
-                    titleText = files.join(" ");
-                  }
-
-                  return ListTile(
-                    onTap: (files != null && files.isNotEmpty)
-                        ? () => showImages(context, files, initialIndex: 0)
-                        : null,
-                    onLongPress: () async {
-                      await Clipboard.setData(ClipboardData(text: messageText));
-                      showSnackbar(
-                        'Copied to clipboard',
-                      );
+              return ListView.builder(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                itemCount: state.messages.length,
+                itemBuilder: (context, index) {
+                  final message = state.messages[index];
+                  return _MessageCard(
+                    message: message,
+                    onTap: () {
+                      final files = message.files;
+                      if (files != null && files.isNotEmpty) {
+                        showImages(context, files, initialIndex: 0);
+                      }
                     },
-                    subtitle: FutureBuilder<String>(
-                      future: _getPersonDisplayName(message.personEmail),
-                      builder: (context, snapshot) {
-                        final displayName =
-                            snapshot.data ?? message.personEmail ?? message.id;
-                        return Text(
-                            '$displayName - ${_formatDateTime(message.created?.toLocal() ?? DateTime.now())}');
-                      },
-                    ),
-                    title: Text(titleText),
+                    onLongPress: () async {
+                      final messageText = message.text ?? "";
+                      await Clipboard.setData(ClipboardData(text: messageText));
+                      showSnackbar('Copied to clipboard');
+                    },
+                    getPersonDisplayName: _getPersonDisplayName,
                   );
                 },
               );
@@ -189,6 +321,193 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 }
 
-void showImages(BuildContext context, List<String> urls, {int initialIndex = 0}) {
+void showImages(BuildContext context, List<String> urls,
+    {int initialIndex = 0}) {
   openOverlay(context, urls, initialIndex: initialIndex);
+}
+
+class _MessageCard extends StatelessWidget {
+  final Message message;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final Future<String> Function(String?) getPersonDisplayName;
+
+  const _MessageCard({
+    required this.message,
+    this.onTap,
+    this.onLongPress,
+    required this.getPersonDisplayName,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final messageText = message.text ?? "";
+    final files = message.files;
+    final hasFiles = files != null && files.isNotEmpty;
+    final bodyText =
+        messageText.isEmpty && hasFiles ? files.join(" ") : messageText;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: Card(
+        child: InkWell(
+          onTap: onTap,
+          onLongPress: onLongPress,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .primary
+                            .withOpacity(0.1),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        hasFiles ? Icons.attach_file : Icons.message,
+                        color: Theme.of(context).colorScheme.primary,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FutureBuilder<String>(
+                        future: getPersonDisplayName(message.personEmail),
+                        builder: (context, snapshot) {
+                          final displayName =
+                              snapshot.data ?? message.personEmail ?? 'Unknown';
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                displayName,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                              Text(
+                                _formatDateTime(message.created?.toLocal() ??
+                                    DateTime.now()),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurface
+                                          .withOpacity(0.6),
+                                    ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                    if (hasFiles)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color:
+                              Theme.of(context).colorScheme.secondaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.image,
+                              size: 14,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSecondaryContainer,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '${files.length}',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSecondaryContainer,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+                if (bodyText.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    bodyText,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+                if (hasFiles) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: files.take(3).map((file) {
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.insert_drive_file,
+                              size: 14,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              file.split('/').last,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant,
+                                  ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

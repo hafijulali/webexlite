@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
-import 'package:packer/widgets/wdigets.dart' hide showAlertDialog;
-import 'package:url_launcher/url_launcher_string.dart';
+import 'package:packer/widgets/card_list_view.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
@@ -38,70 +37,223 @@ class _RoomsPageState extends State<RoomsPage> {
       builder: (context, state) {
         if (state is RoomsLoading || state is RoomsInitial) {
           return const Center(
-              child: SizedBox(
-                  width: 30, height: 30, child: CircularProgressIndicator()));
+            child: SizedBox(
+              width: 30,
+              height: 30,
+              child: CircularProgressIndicator(),
+            ),
+          );
         } else if (state is RoomsError) {
           return Center(
-            child: InkWell(
-              onTap: () => launchUrlString(Constants().webexApiTokenUrl),
-              child: Text(
-                  textAlign: TextAlign.center,
-                  "${state.error}\nClick here to get API token."),
+            child: Card(
+              margin: const EdgeInsets.all(32),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.red.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.error_outline,
+                        color: Colors.red,
+                        size: 32,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Error Loading Rooms',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      state.error,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.7),
+                          ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 16),
+                    ElevatedButton.icon(
+                      onPressed: () {
+                        context.read<RoomsBloc>().add(
+                              const LoadRooms(forceRefresh: true),
+                            );
+                      },
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
             ),
           );
         } else if (state is RoomsLoaded) {
+          final items = state.rooms;
+
+          if (items.isEmpty) {
+            return Center(
+              child: Card(
+                margin: const EdgeInsets.all(32),
+                child: Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .primary
+                              .withValues(alpha: 0.1),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.inbox,
+                          color: Theme.of(context).colorScheme.primary,
+                          size: 32,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        'No Rooms',
+                        style:
+                            Theme.of(context).textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'No rooms found. Start a conversation to see it here.',
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurface
+                                  .withValues(alpha: 0.7),
+                            ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
+
           return ValueListenableBuilder(
             valueListenable: settingsDatabase!.listenable(),
             builder: (context, _, __) {
-              final items = state.rooms;
+              final filteredItems = items.where((room) {
+                if (blockDatabase != null &&
+                    blockDatabase!.containsKey(room.id)) {
+                  return false;
+                }
+                return true;
+              }).toList();
 
-              return PackerList(
-                items: items,
-                itemBuilder: (Room room) {
-                  if (blockDatabase != null &&
-                      blockDatabase!.containsKey(room.id)) {
-                    return const SizedBox.shrink();
-                  }
-                  return ListTile(
-                    title: Text(
-                      room.title,
-                      style: const TextStyle(fontWeight: FontWeight.w800),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onLongPress: () async {
-                      final bloc = context.read<RoomsBloc>();
-                      final result = await showAlertDialog(
-                          context,
-                          "Block ${room.title}",
-                          "Do you want to block this chat?");
-                      if (result == Constants().ok) {
-                        bloc.add(BlockRoom(room.id));
-                        logger?.debug("Blocked", source: 'RoomsPage');
-                      }
-                    },
-                    onTap: () {
-                      final webexApis = context.read<WebexApis>();
-                      Constants().currentPageRoute =
-                          "${Constants().messagesPageRoute} ${room.title}";
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => RepositoryProvider.value(
-                            value: webexApis,
-                            child: BlocProvider(
-                              create: (context) =>
-                                  MessagesBloc(webexApis: webexApis),
-                              child: MessagesPage(
-                                roomTitle: room.title,
-                                roomId: room.id,
-                                roomType: room.type,
-                              ),
-                            ),
+              return PackerCardList<Room>(
+                items: filteredItems,
+                onTap: (room) {
+                  final webexApis = context.read<WebexApis>();
+                  Constants().currentPageRoute =
+                      "${Constants().messagesPageRoute} ${room.title}";
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => RepositoryProvider.value(
+                        value: webexApis,
+                        child: BlocProvider(
+                          create: (context) =>
+                              MessagesBloc(webexApis: webexApis),
+                          child: MessagesPage(
+                            roomTitle: room.title,
+                            roomId: room.id,
+                            roomType: room.type,
                           ),
                         ),
-                      );
-                    },
+                      ),
+                    ),
+                  );
+                },
+                onLongPress: (room) async {
+                  final bloc = context.read<RoomsBloc>();
+                  final result = await showAlertDialog(context,
+                      "Block ${room.title}", "Do you want to block this chat?");
+                  if (result == Constants().ok) {
+                    bloc.add(BlockRoom(room.id));
+                    logger?.debug("Blocked", source: 'RoomsPage');
+                  }
+                },
+                itemBuilder: (room) {
+                  return Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .primary
+                              .withValues(alpha: 0.1),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(
+                          room.type == 'direct' ? Icons.person : Icons.group,
+                          color: Theme.of(context).colorScheme.primary,
+                          size: 24,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              room.title,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              room.type == 'direct'
+                                  ? 'Direct Message'
+                                  : 'Space',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface
+                                        .withValues(alpha: 0.6),
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: 0.4),
+                      ),
+                    ],
                   );
                 },
               );

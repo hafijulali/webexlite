@@ -8,7 +8,7 @@ import 'package:packer/navigation/navigate.dart';
 import 'package:pkce/pkce.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:packer/widgets/app_bar.dart';
-import 'package:universal_html/html.dart' as html;
+import 'package:web/web.dart' as web;
 
 import 'package:webexlite/core/constants/oauth.dart';
 import 'package:webexlite/core/constants/constants.dart';
@@ -38,12 +38,15 @@ class _LoginPageState extends State<LoginPage> {
     );
 
     if (kIsWeb) {
-      final uri = Uri.parse(html.window.location.href);
+      final uri = Uri.parse(web.window.location.href);
       logger?.debug("initState - current URL: $uri", source: 'LoginPage');
       if (uri.queryParameters.containsKey('code')) {
         final code = uri.queryParameters['code'];
         codeController.text = code!;
-        logger?.debug("Code parameter found in URL: $code", source: 'LoginPage');
+        logger?.debug(
+          "Code parameter found in URL: $code",
+          source: 'LoginPage',
+        );
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _exchangeCodeForToken();
         });
@@ -74,7 +77,10 @@ class _LoginPageState extends State<LoginPage> {
     logger?.debug("URI port: ${uri.port}", source: 'LoginPage');
     logger?.debug("URI path: ${uri.path}", source: 'LoginPage');
     logger?.debug("URI query: ${uri.query}", source: 'LoginPage');
-    logger?.debug("URI query parameters: ${uri.queryParameters}", source: 'LoginPage');
+    logger?.debug(
+      "URI query parameters: ${uri.queryParameters}",
+      source: 'LoginPage',
+    );
     if (uri.queryParameters.containsKey('code')) {
       final code = uri.queryParameters['code'];
       codeController.text = code!;
@@ -89,30 +95,33 @@ class _LoginPageState extends State<LoginPage> {
   Widget build(BuildContext context) {
     logger?.debug("Building", source: 'LoginPage');
     return Scaffold(
-        appBar: PackerAppBar(
-          center: const Text('Login'),
-          actions: <IconButton>[
-            IconButton(
-              onPressed: () {},
-              icon: const Icon(Icons.refresh_outlined),
-            ),
-          ],
+      appBar: PackerAppBar(
+        center: const Text('Login'),
+        actions: <IconButton>[
+          IconButton(
+            onPressed: () {},
+            icon: const Icon(Icons.refresh_outlined),
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: _formElements(context),
         ),
-        body: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: _formElements(context)),
-        ));
+      ),
+    );
   }
 
   Widget _action(BuildContext context, String text) {
     return ElevatedButton(
-        onPressed: () async {
-          logger?.debug("action pressed - $text", source: 'LoginPage');
-          await _launchAuthorizationUrl();
-        },
-        child: Text(text));
+      onPressed: () async {
+        logger?.debug("action pressed - $text", source: 'LoginPage');
+        await _launchAuthorizationUrl();
+      },
+      child: Text(text),
+    );
   }
 
   ElevatedButton _cancel(BuildContext context) {
@@ -127,36 +136,22 @@ class _LoginPageState extends State<LoginPage> {
 
   List<Widget> _formElements(BuildContext context) {
     return <Widget>[
-      Form(
-        child: Column(
-          children: _inputFields(context),
-        ),
-      ),
-      Row(
-        children: _inputButtons(context),
-      ),
+      Form(child: Column(children: _inputFields(context))),
+      Row(children: _inputButtons(context)),
     ];
   }
 
   List<Widget> _inputButtons(BuildContext context) {
     return <Widget>[
       _action(context, 'SIGNIN'),
-      const SizedBox(
-        width: 16,
-      ),
-      const SizedBox(
-        width: 16,
-      ),
-      _cancel(context)
+      const SizedBox(width: 16),
+      const SizedBox(width: 16),
+      _cancel(context),
     ];
   }
 
   List<Widget> _inputFields(BuildContext context) {
-    return <Widget>[
-      _codeField(),
-      const SizedBox(height: 16),
-      _submitButton(),
-    ];
+    return <Widget>[_codeField(), const SizedBox(height: 16), _submitButton()];
   }
 
   TextFormField _codeField() {
@@ -223,18 +218,30 @@ class _LoginPageState extends State<LoginPage> {
       accessToken = newToken.accessToken;
       if (token != null) {
         logger?.debug("Saving token with key: Token", source: 'LoginPage');
-        logger?.debug("Token content to save: ${token!.toJson()}", source: 'LoginPage');
-        await settingsDatabase?.put(
-            Constants().tokenSettingsKey, token!.toJson());
         logger?.debug(
-            "LoginPage: Token saved to settingsDatabase. Key: ${Constants().tokenSettingsKey}, Value: ${token!.toJson()}");
+          "Token content to save: ${token!.toJson()}",
+          source: 'LoginPage',
+        );
+        await settingsDatabase?.put(
+          Constants().tokenSettingsKey,
+          token!.toJson(),
+        );
+        logger?.debug(
+          "LoginPage: Token saved to settingsDatabase. Key: ${Constants().tokenSettingsKey}, Value: ${token!.toJson()}",
+        );
       }
 
       if (!mounted) return;
       logger?.debug("Navigating to HomePage.", source: 'LoginPage');
-      safePushNamed(context, Constants().homePageRoute);
+      if (kIsWeb) {
+        web.window.location.reload();
+      } else {
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          Constants().homePageRoute,
+          (route) => false,
+        );
+      }
     } catch (e) {
-  
       logger?.error('Error exchanging code for token: $e', source: 'LoginPage');
     }
   }

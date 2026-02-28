@@ -66,17 +66,22 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
   }
 
   Future<Uint8List?> _getImageData(String url) async {
-    logger?.debug('Attempting to fetch image from: $url', source: 'OverlayWidget');
-    Uint8List? rawImageData; // This will hold either cached or newly fetched raw data
+    logger?.debug('Attempting to fetch image from: $url',
+        source: 'OverlayWidget');
+    Uint8List?
+        rawImageData; // This will hold either cached or newly fetched raw data
 
     // 1. Try to get from cache first
     if (_imageBox.containsKey(url)) {
       final cachedData = _imageBox.get(url) as Uint8List?;
       if (cachedData != null) {
-        logger?.debug('Image found in cache for $url, size: ${cachedData.length} bytes', source: 'OverlayWidget');
+        logger?.debug(
+            'Image found in cache for $url, size: ${cachedData.length} bytes',
+            source: 'OverlayWidget');
         rawImageData = cachedData;
       } else {
-        logger?.debug('Image found in cache for $url but data is null', source: 'OverlayWidget');
+        logger?.debug('Image found in cache for $url but data is null',
+            source: 'OverlayWidget');
       }
     }
 
@@ -92,9 +97,13 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
           ),
         );
         if (response.statusCode == 200) {
-          logger?.debug('Content-Type header: ${response.headers['content-type']?.first}', source: 'OverlayWidget');
+          logger?.debug(
+              'Content-Type header: ${response.headers['content-type']?.first}',
+              source: 'OverlayWidget');
           rawImageData = Uint8List.fromList(response.data);
-          logger?.debug('Successfully fetched image from $url, original size: ${rawImageData.length} bytes', source: 'OverlayWidget');
+          logger?.debug(
+              'Successfully fetched image from $url, original size: ${rawImageData.length} bytes',
+              source: 'OverlayWidget');
         }
       } catch (e) {
         if (e is DioException) {
@@ -102,7 +111,8 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
               'Error fetching image from $url: ${e.message}, Status: ${e.response?.statusCode}, Data: ${e.response?.data}',
               source: 'OverlayWidget');
         } else {
-          logger?.error('Error fetching image from $url: $e', source: 'OverlayWidget');
+          logger?.error('Error fetching image from $url: $e',
+              source: 'OverlayWidget');
         }
       }
     }
@@ -111,24 +121,33 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
     if (rawImageData != null) {
       img.Image? image = img.decodeImage(rawImageData);
       if (image != null) {
-        logger?.debug('Image decoded successfully. Original dimensions: ${image.width}x${image.height}', source: 'OverlayWidget');
+        logger?.debug(
+            'Image decoded successfully. Original dimensions: ${image.width}x${image.height}',
+            source: 'OverlayWidget');
         // Resize image to a max width of 1000, maintaining aspect ratio
         img.Image resizedImage = img.copyResize(image, width: 1000);
-        Uint8List resizedImageData = Uint8List.fromList(img.encodePng(resizedImage));
-        
+        Uint8List resizedImageData =
+            Uint8List.fromList(img.encodePng(resizedImage));
+
         // Store the *resized* image data in cache
         await _imageBox.put(url, resizedImageData);
-        logger?.debug('Resized and cached image from $url, new dimensions: ${resizedImage.width}x${resizedImage.height}, new size: ${resizedImageData.length} bytes', source: 'OverlayWidget');
+        logger?.debug(
+            'Resized and cached image from $url, new dimensions: ${resizedImage.width}x${resizedImage.height}, new size: ${resizedImageData.length} bytes',
+            source: 'OverlayWidget');
         return resizedImageData;
       } else {
-        logger?.error('Could not decode image from $url. Raw data size: ${rawImageData.length} bytes', source: 'OverlayWidget');
+        logger?.error(
+            'Could not decode image from $url. Raw data size: ${rawImageData.length} bytes',
+            source: 'OverlayWidget');
         // If decoding fails, remove from cache to prevent repeated failures
         await _imageBox.delete(url);
-        logger?.debug('Removed undecodable image from cache: $url', source: 'OverlayWidget');
+        logger?.debug('Removed undecodable image from cache: $url',
+            source: 'OverlayWidget');
         return null;
       }
     }
-    logger?.debug('Failed to fetch or process image from $url', source: 'OverlayWidget');
+    logger?.debug('Failed to fetch or process image from $url',
+        source: 'OverlayWidget');
     return null;
   }
 
@@ -209,7 +228,8 @@ void openSendMessagesOverlay(BuildContext context, String roomId) async {
 }
 
 void _closeSendMessagesOverlay() {
-          logger?.log('closing send messages overlay', source: 'OverlayWidget');  _sendMessagesOverlayEntry?.remove();
+  logger?.log('closing send messages overlay', source: 'OverlayWidget');
+  _sendMessagesOverlayEntry?.remove();
   _sendMessagesOverlayEntry = null;
 }
 
@@ -243,7 +263,6 @@ class _SendMessagesOverlayState extends State<SendMessagesOverlay> {
       if (room != null) {
         setState(() {
           _roomDisplayName = room['displayName'];
-      
         });
       }
     } catch (e) {
@@ -267,8 +286,7 @@ class _SendMessagesOverlayState extends State<SendMessagesOverlay> {
       });
 
       PackerSnackBar(
-        content:
-            'Message sent successfully to room ${_roomDisplayName ?? ''}',
+        content: 'Message sent successfully to room ${_roomDisplayName ?? ''}',
       ).show();
       messageContentController.text = ''; // Clear field after sending
       _closeSendMessagesOverlay();
@@ -350,4 +368,3 @@ class _SendMessagesOverlayState extends State<SendMessagesOverlay> {
     super.dispose();
   }
 }
-

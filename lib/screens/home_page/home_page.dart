@@ -45,7 +45,6 @@ class _HomePageState extends State<HomePage> {
     if (accessToken == null || accessToken!.isEmpty) {
       PackerSnackBar(content: Constants().apiKeyNotSet).show();
     } else {}
-
   }
 
   @override
@@ -62,7 +61,8 @@ class _HomePageState extends State<HomePage> {
       currentPath = routes.keys.toList().elementAt(currentPageIndex);
       pageController.jumpToPage(currentPageIndex);
     });
-    logger?.debug("bottom nav tapped, index: $gotoIndex $currentPath", source: 'HomePage');
+    logger?.debug("bottom nav tapped, index: $gotoIndex $currentPath",
+        source: 'HomePage');
   }
 
   void _onRefresh(BuildContext refreshContext) {
@@ -75,7 +75,6 @@ class _HomePageState extends State<HomePage> {
             .add(const LoadRooms(forceRefresh: true));
         break;
       case 1:
-    
         logger?.debug("skipping refresh for messages page", source: 'HomePage');
         break;
       case 2:
@@ -91,7 +90,9 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     logger?.debug("Building", source: 'HomePage');
-        logger?.debug("webexApis is null: ${context.read<WebexApis>()}", source: 'HomePage');
+    final webexApis = context.read<WebexApis?>();
+    logger?.debug("webexApis is null: ${webexApis == null}",
+        source: 'HomePage');
 
     final tabs = [
       Builder(
@@ -108,44 +109,45 @@ class _HomePageState extends State<HomePage> {
     ];
 
     return Scaffold(
-          appBar: appBar(
-            context,
-            onRefresh: () => _onRefresh(context),
-            searchController: _searchController,
-            onSearchEditingComplete: () {
-              logger?.debug("onSearchEditingComplete triggered", source: 'HomePage');
-              final query = _searchController.text;
-              if (query.isNotEmpty) {
-                context.read<SearchBloc>().add(PerformSearch(query));
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (routeContext) => BlocProvider.value(
-                      value: routeContext.read<SearchBloc>(),
-                      child: const SearchPage(),
-                    ),
-                  ),
-                );
-              }
-            },
-          ),
-          body: PageView(
-            controller: pageController,
-            children: tabs,
-            onPageChanged: (value) {
-              logger?.debug("page changed to $value", source: 'HomePage');
-              setState(() {
-                currentPageIndex = value;
-                currentPath = routes.keys.toList().elementAt(currentPageIndex);
-              });
-            },
-          ),
-          bottomNavigationBar: PackerNavBar(
-            items: navBarsItems(),
-            currentIndex: currentPageIndex,
-            onItemTapped: _onItemTapped,
-          ),
-        );
+      appBar: appBar(
+        context,
+        onRefresh: () => _onRefresh(context),
+        searchController: _searchController,
+        onSearchEditingComplete: () {
+          logger?.debug("onSearchEditingComplete triggered",
+              source: 'HomePage');
+          final query = _searchController.text;
+          if (query.isNotEmpty) {
+            context.read<SearchBloc>().add(PerformSearch(query));
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (routeContext) => BlocProvider.value(
+                  value: routeContext.read<SearchBloc>(),
+                  child: const SearchPage(),
+                ),
+              ),
+            );
+          }
+        },
+      ),
+      body: PageView(
+        controller: pageController,
+        children: tabs,
+        onPageChanged: (value) {
+          logger?.debug("page changed to $value", source: 'HomePage');
+          setState(() {
+            currentPageIndex = value;
+            currentPath = routes.keys.toList().elementAt(currentPageIndex);
+          });
+        },
+      ),
+      bottomNavigationBar: PackerNavBar(
+        items: navBarsItems(),
+        currentIndex: currentPageIndex,
+        onItemTapped: _onItemTapped,
+      ),
+    );
   }
 
   Navigator navigateTo() => Navigator(

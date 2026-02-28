@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:packer/navigation/navigate.dart';
 
-
-
 Future<String?> showAlertDialog(
   BuildContext context,
   String title,

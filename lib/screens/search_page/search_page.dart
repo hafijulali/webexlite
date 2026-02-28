@@ -24,7 +24,10 @@ class SearchPage extends StatelessWidget {
               itemBuilder: (context, index) {
                 final result = state.results[index];
                 return ListTile(
-                  title: Text(result.data['title'] ?? result.data['displayName'] ?? result.data['text'] ?? 'No title'),
+                  title: Text(result.data['title'] ??
+                      result.data['displayName'] ??
+                      result.data['text'] ??
+                      'No title'),
                   subtitle: Text(result.type),
                 );
               },

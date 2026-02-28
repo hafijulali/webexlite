@@ -19,9 +19,7 @@ Future<void> _export(BuildContext context) async {
   final String? exportDirectory = await FilePicker.platform.getDirectoryPath();
   List<Map<String, dynamic>> history = List.empty(growable: true);
 
-  roomsDatabase?.toMap().forEach((k, v) {
-
-  });
+  roomsDatabase?.toMap().forEach((k, v) {});
 
   File jsonFile =
       File('${exportDirectory!}/${Constants().roomsDatabaseFileName}.json');

@@ -28,7 +28,9 @@ ListTile maxItemsLimit(BuildContext context) {
         hintText: maxItems.toString(),
         dropdownMenuEntries: _dropdownMenuEntries(),
         onSelected: (value) {
-                          logger?.debug("max items limit changed to $value", source: 'ItemsLimit');          maxItems = value;
+          logger?.debug("max items limit changed to $value",
+              source: 'ItemsLimit');
+          maxItems = value;
           settingsDatabase!.put(Constants().maxItemsSettingsKey, value);
         },
       ),

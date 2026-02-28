@@ -1,3 +1,4 @@
+import 'package:packer/notifications/models.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
 
@@ -36,10 +37,12 @@ class _SettingsPageState extends State<SettingsPage> {
   SwitchListTile _useMessageOverlaySwitchTile(BuildContext context) {
     return SwitchListTile(
       title: const Text('Use Message Overlay'),
-      subtitle: const Text('Use overlay for sending messages instead of a new page'),
+      subtitle:
+          const Text('Use overlay for sending messages instead of a new page'),
       value: _useMessageOverlay,
       onChanged: (bool value) {
-        logger?.debug("toggling Message Overlay to $value", source: 'SettingsPage');
+        logger?.debug("toggling Message Overlay to $value",
+            source: 'SettingsPage');
         setState(() {
           _useMessageOverlay = value;
           settingsDatabase?.put(Constants().messageOverlaySettingsKey, value);
@@ -92,10 +95,12 @@ class _SettingsPageState extends State<SettingsPage> {
           dropdownMenuEntries: dropdownMenuEntries(),
           onSelected: (value) {
             if (value != null) {
-              logger?.debug("setting cache expiry time to $value minutes", source: 'SettingsPage');
+              logger?.debug("setting cache expiry time to $value minutes",
+                  source: 'SettingsPage');
               setState(() {
                 _cacheExpiryTime = value;
-                settingsDatabase?.put(Constants().cacheExpiryTimeSettingsKey, value);
+                settingsDatabase?.put(
+                    Constants().cacheExpiryTimeSettingsKey, value);
               });
             }
           },
@@ -145,7 +150,8 @@ class _SettingsPageState extends State<SettingsPage> {
       title: const Text('Show subtitle in list items'),
       value: showSubtitle,
       onChanged: (bool value) {
-        logger?.debug("toggling showSubtitle to $value", source: 'SettingsPage');
+        logger?.debug("toggling showSubtitle to $value",
+            source: 'SettingsPage');
         setState(() {
           showSubtitle = value;
           settingsDatabase?.put(Constants().showSubtitleKey, value);
@@ -192,7 +198,8 @@ class _SettingsPageState extends State<SettingsPage> {
             false;
 
         if (confirmSignOut) {
-          logger?.debug("User confirmed sign out. Clearing Hive boxes.", source: 'SettingsPage');
+          logger?.debug("User confirmed sign out. Clearing Hive boxes.",
+              source: 'SettingsPage');
           await settingsDatabase?.clear();
           await blockDatabase?.clear();
           await personDatabase?.clear();
@@ -229,8 +236,11 @@ class _SettingsPageState extends State<SettingsPage> {
     logger?.debug("initState", source: 'SettingsPage');
     getAppVersion()
         .then((String version) => setState(() => appVersion = version));
-    _useMessageOverlay = settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? false;
-    _cacheExpiryTime = settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ?? 60; // Default to 60 minutes
+    _useMessageOverlay =
+        settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? false;
+    _cacheExpiryTime =
+        settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ??
+            60; // Default to 60 minutes
   }
 
   ListTile _viewLogs(BuildContext context) {
@@ -245,7 +255,8 @@ class _SettingsPageState extends State<SettingsPage> {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (context) => LogViewerPage(fileLogger: logger as FileLogger),
+              builder: (context) =>
+                  LogViewerPage(fileLogger: logger as FileLogger),
             ),
           );
         } else {
@@ -263,6 +274,24 @@ class _SettingsPageState extends State<SettingsPage> {
         final result = await logger?.exportLogs();
         if (!mounted) return;
         showSnackbar(result ?? 'Failed to export logs.');
+      },
+    );
+  }
+
+  ListTile _sendTestNotification(BuildContext context) {
+    return ListTile(
+      leading: const Icon(Icons.notification_add_outlined),
+      title: const Text('Send Test Notification'),
+      onTap: () {
+        notificationService?.showNotification(
+          LocalNotification(
+            id: 99,
+            title: 'Test Notification',
+            body: 'This is a test notification from WebexLite.',
+            payload: 'test_notification',
+          ),
+        );
+        showSnackbar('Test notification sent.');
       },
     );
   }
@@ -293,11 +322,14 @@ class _SettingsPageState extends State<SettingsPage> {
       const SizedBox(height: 16),
       const Divider(),
       const SizedBox(height: 16),
-      const Text('Troubleshooting', style: TextStyle(fontWeight: FontWeight.bold)),
+      const Text('Troubleshooting',
+          style: TextStyle(fontWeight: FontWeight.bold)),
       const SizedBox(height: 16),
       _viewLogs(context),
       const SizedBox(height: 16),
       _exportLogs(context),
+      const SizedBox(height: 16),
+      _sendTestNotification(context),
       const SizedBox(height: 16),
       const Divider(),
       const SizedBox(height: 16),
