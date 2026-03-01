@@ -1,6 +1,7 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'messages_event.dart';
@@ -14,32 +15,53 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
     on<LoadMessages>((event, emit) async {
       emit(MessagesLoading());
 
+      final cacheExpiryTime = settingsDatabase?.get(
+            Constants().cacheExpiryTimeSettingsKey,
+            defaultValue: 60,
+          ) as int? ??
+          60;
+
       if (!event.forceRefresh) {
         logger?.debug(
             'Attempting to load messages from cache for room ${event.roomId}...',
             source: 'MessagesBloc');
         try {
           final cachedItems = messagesDatabase?.get(event.roomId);
-          if (cachedItems != null) {
-            final messages = (cachedItems as List)
-                .map((item) {
-                  try {
-                    return Message.fromJson(Map<String, dynamic>.from(item));
-                  } catch (e, st) {
-                    logger?.error(
-                      'Error parsing cached message',
-                      source: 'MessagesBloc',
-                      stackTrace: st,
-                      extra: {'json_data': item, 'room_id': event.roomId},
-                      tags: {'parsing_context': 'cached_message'},
-                    );
-                    return null;
-                  }
-                })
-                .whereType<Message>()
-                .toList();
-            emit(MessagesLoaded(messages));
-            return;
+          final cachedAt =
+              messagesDatabase?.get('${event.roomId}_cached_at') as int?;
+
+          if (cachedItems != null && cachedAt != null) {
+            final now = DateTime.now().millisecondsSinceEpoch;
+            final isCacheValid =
+                (now - cachedAt) < (cacheExpiryTime * 60 * 1000);
+
+            if (isCacheValid) {
+              logger?.debug(
+                  'Returning cached messages for room ${event.roomId}',
+                  source: 'MessagesBloc');
+              final messages = (cachedItems as List)
+                  .map((item) {
+                    try {
+                      return Message.fromJson(Map<String, dynamic>.from(item));
+                    } catch (e, st) {
+                      logger?.error(
+                        'Error parsing cached message',
+                        source: 'MessagesBloc',
+                        stackTrace: st,
+                        extra: {'json_data': item, 'room_id': event.roomId},
+                        tags: {'parsing_context': 'cached_message'},
+                      );
+                      return null;
+                    }
+                  })
+                  .whereType<Message>()
+                  .toList();
+              emit(MessagesLoaded(messages));
+              return;
+            } else {
+              logger?.debug('Messages cache expired for room ${event.roomId}',
+                  source: 'MessagesBloc');
+            }
           }
         } catch (e, st) {
           logger?.error('Failed to load messages from cache',
@@ -72,6 +94,8 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
               .toList();
 
           await messagesDatabase?.put(event.roomId, response['items']);
+          await messagesDatabase?.put('${event.roomId}_cached_at',
+              DateTime.now().millisecondsSinceEpoch);
           emit(MessagesLoaded(messages));
         } else {
           if (state is! MessagesLoaded) {

@@ -71,7 +71,7 @@ Future<dynamic> main() async {
           return MaterialApp(
             scaffoldMessengerKey: rootScaffoldMessengerKey,
             home: const LoginPage(),
-            theme: getTheme(appThemeMode),
+            theme: getTheme(appThemeNotifier.value),
           );
         }
       },
@@ -84,11 +84,16 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      scaffoldMessengerKey: rootScaffoldMessengerKey,
-      home: const AppShell(),
-      routes: routes,
-      theme: getTheme(appThemeMode),
+    return ValueListenableBuilder<String>(
+      valueListenable: appThemeNotifier,
+      builder: (context, themeMode, _) {
+        return MaterialApp(
+          scaffoldMessengerKey: rootScaffoldMessengerKey,
+          home: const AppShell(),
+          routes: routes,
+          theme: getTheme(themeMode),
+        );
+      },
     );
   }
 }

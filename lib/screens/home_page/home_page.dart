@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/widgets/nav_bar.dart';
 import 'package:packer/widgets/snack_bar.dart';
+import 'package:webexapis/routes/search/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
@@ -12,13 +13,14 @@ import '../meetings_page/bloc/meetings_bloc.dart';
 import '../meetings_page/bloc/meetings_event.dart';
 import '../meetings_page/meetings_page.dart';
 
+import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
 import '../rooms_page/bloc/rooms_bloc.dart';
 import '../rooms_page/bloc/rooms_event.dart';
 import '../rooms_page/rooms_page.dart';
 import '../search_page/bloc/search_bloc.dart';
-import '../search_page/search_page.dart';
 import '../search_page/bloc/search_event.dart';
+import '../search_page/bloc/search_state.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -108,45 +110,154 @@ class _HomePageState extends State<HomePage> {
       ),
     ];
 
-    return Scaffold(
-      appBar: appBar(
-        context,
-        onRefresh: () => _onRefresh(context),
-        searchController: _searchController,
-        onSearchEditingComplete: () {
-          logger?.debug("onSearchEditingComplete triggered",
-              source: 'HomePage');
-          final query = _searchController.text;
-          if (query.isNotEmpty) {
-            context.read<SearchBloc>().add(PerformSearch(query));
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (routeContext) => BlocProvider.value(
-                  value: routeContext.read<SearchBloc>(),
-                  child: const SearchPage(),
-                ),
-              ),
-            );
-          }
-        },
-      ),
-      body: PageView(
-        controller: pageController,
-        children: tabs,
-        onPageChanged: (value) {
-          logger?.debug("page changed to $value", source: 'HomePage');
-          setState(() {
-            currentPageIndex = value;
-            currentPath = routes.keys.toList().elementAt(currentPageIndex);
-          });
-        },
-      ),
-      bottomNavigationBar: PackerNavBar(
-        items: navBarsItems(),
-        currentIndex: currentPageIndex,
-        onItemTapped: _onItemTapped,
-      ),
+    return BlocBuilder<SearchBloc, SearchState>(
+      builder: (context, searchState) {
+        List<SearchResult> searchResults = [];
+        bool isSearchLoading = false;
+
+        if (searchState is SearchLoaded) {
+          searchResults = searchState.results;
+        } else if (searchState is SearchLoading) {
+          isSearchLoading = true;
+        }
+
+        return Scaffold(
+          appBar: appBar(context,
+              onRefresh: () => _onRefresh(context),
+              searchController: _searchController,
+              searchResults: searchResults,
+              isSearchLoading: isSearchLoading,
+              onSearchEditingComplete: () {
+                logger?.debug("onSearchEditingComplete triggered",
+                    source: 'HomePage');
+                final query = _searchController.text;
+                if (query.isNotEmpty) {
+                  context.read<SearchBloc>().add(PerformSearch(query));
+                }
+              },
+              onSearchResultTap: (result) {
+                logger?.debug("Search result tapped: ${result.data}",
+                    source: 'HomePage');
+                final data = result.data as Map<String, dynamic>;
+                final resultType = result.type?.toString() ?? '';
+                String? roomId;
+                String roomTitle = 'Chat';
+                String roomType = '';
+
+                if (resultType == 'room') {
+                  roomId = data['id'] as String?;
+                  roomTitle = data['title'] as String? ?? 'Chat';
+                  roomType = data['type'] as String? ?? '';
+                } else if (resultType == 'person') {
+                  final personId = data['id'] as String?;
+                  final emailsList = data['emails'] as List?;
+                  final personEmail = emailsList?.isNotEmpty == true
+                      ? emailsList!.first.toString()
+                      : null;
+                  logger?.debug(
+                      "Looking for person - id: $personId, email: $personEmail",
+                      source: 'HomePage');
+
+                  if (personId != null || personEmail != null) {
+                    final cachedRooms = roomsDatabase?.get('rooms') as List?;
+                    logger?.debug(
+                        "Cached rooms count: ${cachedRooms?.length ?? 0}",
+                        source: 'HomePage');
+
+                    if (cachedRooms != null) {
+                      for (final roomData in cachedRooms) {
+                        final roomMap = Map<String, dynamic>.from(roomData);
+                        logger?.debug(
+                            "Room: ${roomMap['id']} - type: ${roomMap['type']}",
+                            source: 'HomePage');
+
+                        if (roomMap['type'] == 'direct') {
+                          final participants = roomMap['participants'] as List?;
+                          final person = roomMap['personId'] as String?;
+                          final personEmailCached =
+                              roomMap['personEmail'] as String?;
+
+                          logger?.debug(
+                              "Direct room ${roomMap['id']} - personId: $person, personEmail: $personEmailCached",
+                              source: 'HomePage');
+
+                          if (personId != null && person == personId) {
+                            roomId = roomMap['id'] as String?;
+                            roomTitle = roomMap['title'] as String? ?? 'Chat';
+                            roomType = 'direct';
+                            break;
+                          } else if (personEmail != null &&
+                              personEmailCached == personEmail) {
+                            roomId = roomMap['id'] as String?;
+                            roomTitle = roomMap['title'] as String? ?? 'Chat';
+                            roomType = 'direct';
+                            break;
+                          }
+
+                          if (participants != null) {
+                            for (final p in participants) {
+                              final pMap = Map<String, dynamic>.from(p);
+                              if ((personId != null &&
+                                      pMap['id'] == personId) ||
+                                  (personEmail != null &&
+                                      pMap['email'] == personEmail)) {
+                                roomId = roomMap['id'] as String?;
+                                roomTitle =
+                                    roomMap['title'] as String? ?? 'Chat';
+                                roomType = 'direct';
+                                break;
+                              }
+                            }
+                          }
+                        }
+                        if (roomId != null) break;
+                      }
+                    }
+                  }
+                }
+
+                if (roomId != null) {
+                  final webexApis = context.read<WebexApis>();
+                  final currentRoomId = roomId;
+                  Constants().currentPageRoute =
+                      "${Constants().messagesPageRoute} $roomTitle";
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => RepositoryProvider.value(
+                        value: webexApis,
+                        child: BlocProvider(
+                          create: (context) =>
+                              MessagesBloc(webexApis: webexApis),
+                          child: MessagesPage(
+                            roomTitle: roomTitle,
+                            roomId: currentRoomId,
+                            roomType: roomType,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }
+              }),
+          body: PageView(
+            controller: pageController,
+            children: tabs,
+            onPageChanged: (value) {
+              logger?.debug("page changed to $value", source: 'HomePage');
+              setState(() {
+                currentPageIndex = value;
+                currentPath = routes.keys.toList().elementAt(currentPageIndex);
+              });
+            },
+          ),
+          bottomNavigationBar: PackerNavBar(
+            items: navBarsItems(),
+            currentIndex: currentPageIndex,
+            onItemTapped: _onItemTapped,
+          ),
+        );
+      },
     );
   }
 

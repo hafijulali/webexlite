@@ -1,6 +1,6 @@
 {
   "development": {
-    "redirect_uri": "http://localhost:3000"
+    "redirect_uri": "http://192.168.0.110:30303"
   },
   "production": {
     "redirect_uri": "https://hafijulali.gitlab.io/webexlite"

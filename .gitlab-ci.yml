@@ -26,11 +26,10 @@ before_script:
 pages:
   stage: build
   script:
-    - flutter build web --release --base-href /${CI_PROJECT_NAME}/
+    - flutter build web --wasm -O4 --release --base-href /${CI_PROJECT_NAME}/
     - cp -r build/web public
   artifacts:
     untracked: false
     when: on_success
     paths:
       - public
-

@@ -28,6 +28,9 @@ import 'package:packer/notifications/notifications.dart';
 import 'package:packer/notifications/notifications_service.dart';
 import 'package:packer/notifications/models.dart';
 
+final ValueNotifier<String> appThemeNotifier =
+    ValueNotifier<String>('System Theme');
+
 Map<String, dynamic>? config;
 Box? roomsDatabase;
 Box? messagesDatabase;
@@ -68,11 +71,6 @@ int currentPageIndex = settingsDatabase?.get(
 );
 String currentPath = Constants().currentPageRoute;
 String appVersion = '';
-String appThemeMode = settingsDatabase?.get(
-      Constants().appThemeSettingsKey,
-      defaultValue: Constants().systemTheme,
-    ) ??
-    Constants().systemTheme;
 bool useMaterial3 = settingsDatabase?.get(
   Constants().material3SettingsKey,
   defaultValue: true,
@@ -234,6 +232,13 @@ Future<void> initApp() async {
   );
   await notificationService?.requestPermissions(); // Request permissions here
   logger?.debug("notification service initialized", source: 'initApp');
+
+  // Initialize theme notifier
+  appThemeNotifier.value = settingsDatabase?.get(
+        Constants().appThemeSettingsKey,
+        defaultValue: Constants().systemTheme,
+      ) ??
+      Constants().systemTheme;
 
   await initServices();
   logger?.debug("services initialized", source: 'initApp');

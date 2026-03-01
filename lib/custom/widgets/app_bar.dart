@@ -1,14 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/navigation/navigate.dart';
+import 'package:packer/widgets/search_bar.dart';
 import 'package:packer/widgets/snack_bar.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/routes/search/model.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
-import '../../screens/search_page/bloc/search_bloc.dart';
-import '../../screens/search_page/bloc/search_event.dart';
-import 'search_bar.dart';
 
 AppBar appBar(
   BuildContext context, {
@@ -16,6 +15,9 @@ AppBar appBar(
   VoidCallback? onRefresh,
   TextEditingController? searchController,
   void Function()? onSearchEditingComplete,
+  List<SearchResult>? searchResults,
+  bool isSearchLoading = false,
+  void Function(SearchResult)? onSearchResultTap,
 }) {
   final webexApis = context.watch<WebexApis?>();
 
@@ -33,18 +35,37 @@ AppBar appBar(
 
   return AppBar(
     title: Center(
-        child: BlocProvider<SearchBloc>(
-      create: (context) => SearchBloc(webexApis: context.read<WebexApis>())
-        ..add(const LoadRecentSearches()),
-      child: SearchBarWidget(
-        onEditingComplete: onSearchEditingComplete ??
-            () {
-              showSnackbar(searchController?.text ?? '');
-            },
+      child: PackerSearchBar(
         searchTextController: searchController ?? searchTextController,
         hintText: hintText ?? Constants().currentPageRoute.substring(1),
+        onSearch: (query) {
+          if (onSearchEditingComplete != null) {
+            onSearchEditingComplete();
+          } else {
+            showSnackbar(query);
+          }
+        },
+        onResultTap: (dynamic result) => onSearchResultTap?.call(result),
+        results: searchResults ?? [],
+        isLoading: isSearchLoading,
+        resultLabelBuilder: (result) {
+          final data = result.data as Map<String, dynamic>?;
+          final type = result.type?.toString() ?? '';
+
+          if (type == 'person') {
+            return data?['displayName'] ?? 'Unknown';
+          } else if (type == 'room') {
+            return data?['title'] ?? 'Untitled Room';
+          } else if (type == 'message') {
+            return data?['text'] ?? 'No message';
+          }
+          return data?['title'] ??
+              data?['displayName'] ??
+              data?['text'] ??
+              'No title';
+        },
       ),
-    )),
+    ),
     leading: IconButton(
       icon: const Icon(Icons.arrow_back_outlined),
       onPressed: () {

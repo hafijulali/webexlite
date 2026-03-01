@@ -195,22 +195,50 @@ class _RoomsPageState extends State<RoomsPage> {
                   }
                 },
                 itemBuilder: (room) {
+                  final isDirect = room.type == 'direct';
+                  final roomData = room.toJson();
+                  final status = roomData['status'] as String?;
+
                   return Row(
                     children: [
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .primary
-                              .withValues(alpha: 0.1),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Icon(
-                          room.type == 'direct' ? Icons.person : Icons.group,
-                          color: Theme.of(context).colorScheme.primary,
-                          size: 24,
-                        ),
+                      Stack(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .primary
+                                  .withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(
+                              isDirect ? Icons.person : Icons.group,
+                              color: Theme.of(context).colorScheme.primary,
+                              size: 24,
+                            ),
+                          ),
+                          if (isDirect && status != null)
+                            Positioned(
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                width: 12,
+                                height: 12,
+                                decoration: BoxDecoration(
+                                  color: status == 'active'
+                                      ? Colors.green
+                                      : Colors.grey,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color:
+                                        Theme.of(context).colorScheme.surface,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                       const SizedBox(width: 16),
                       Expanded(
@@ -230,9 +258,7 @@ class _RoomsPageState extends State<RoomsPage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              room.type == 'direct'
-                                  ? 'Direct Message'
-                                  : 'Space',
+                              isDirect ? 'Direct Message' : 'Space',
                               style: Theme.of(context)
                                   .textTheme
                                   .bodySmall

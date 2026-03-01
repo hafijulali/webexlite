@@ -8,12 +8,11 @@ import 'package:packer/navigation/navigate.dart';
 import 'package:pkce/pkce.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:packer/widgets/app_bar.dart';
-import 'package:web/web.dart' as web;
-
-import 'package:webexlite/core/constants/oauth.dart';
 import 'package:webexlite/core/constants/constants.dart';
-
+import 'package:webexlite/core/constants/oauth.dart';
 import '../../init.dart';
+
+import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -38,7 +37,7 @@ class _LoginPageState extends State<LoginPage> {
     );
 
     if (kIsWeb) {
-      final uri = Uri.parse(web.window.location.href);
+      final uri = WebHelper.getCurrentUri();
       logger?.debug("initState - current URL: $uri", source: 'LoginPage');
       if (uri.queryParameters.containsKey('code')) {
         final code = uri.queryParameters['code'];
@@ -234,7 +233,7 @@ class _LoginPageState extends State<LoginPage> {
       if (!mounted) return;
       logger?.debug("Navigating to HomePage.", source: 'LoginPage');
       if (kIsWeb) {
-        web.window.location.reload();
+        WebHelper.reload();
       } else {
         Navigator.of(context).pushNamedAndRemoveUntil(
           Constants().homePageRoute,

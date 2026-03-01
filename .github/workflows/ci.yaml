@@ -77,20 +77,14 @@ jobs:
       - name: Build APK
         run: flutter build apk --release --obfuscate --split-per-abi --split-debug-info .debug
 
-      - name: Rename and Upload Android Builds
-        env:
-          APP_NAME: ${{ needs.setup.outputs.app_name }}
-          APP_VERSION: ${{ needs.setup.outputs.app_version }}
-        run: |
-          mkdir -p artifacts
-          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk artifacts/${APP_NAME}-${APP_VERSION}-android-arm64.apk
-          mv build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk artifacts/${APP_NAME}-${APP_VERSION}-android-armeabi-v7a.apk
-          mv build/app/outputs/flutter-apk/app-x86_64-release.apk artifacts/${APP_NAME}-${APP_VERSION}-android-x86_64.apk
       - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: android-build
-          path: artifacts/
+          name: android-builds
+          path: |
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            build/app/outputs/flutter-apk/app-x86_64-release.apk
 
   build_ios:
     name: Build iOS
@@ -141,21 +135,13 @@ jobs:
           cd ..
 
       - name: Build iOS (No Code Signing)
-        run: flutter build ios --release --no-codesign
+        run: flutter build ipa --release --no-codesign
 
-      - name: Rename and Upload iOS Build
-        env:
-          APP_NAME: ${{ needs.setup.outputs.app_name }}
-          APP_VERSION: ${{ needs.setup.outputs.app_version }}
-        run: |
-          mkdir -p artifacts
-          # Find the generated .app file and rename it
-          find build/ios/iphoneos -name "*.app" -maxdepth 1 -exec mv {} artifacts/${APP_NAME}-${APP_VERSION}-ios.app \;
       - name: Upload iOS Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ios-build
-          path: artifacts/
+          path: build/ios/ipa/${{ needs.setup.outputs.app_name }}.ipa
 
   build_linux:
     name: Build Linux
@@ -199,18 +185,15 @@ jobs:
       - name: Build Linux
         run: flutter build linux --release
 
-      - name: Rename and Upload Linux Build
+      - name: Archive build
         env:
           APP_NAME: ${{ needs.setup.outputs.app_name }}
-          APP_VERSION: ${{ needs.setup.outputs.app_version }}
-        run: |
-          mkdir -p artifacts
-          mv build/linux/x64/release/bundle artifacts/${APP_NAME}-${APP_VERSION}-linux-x64
+        run: tar -czf ${{ env.APP_NAME }}-linux-x64.tar.gz -C build/linux/x64/release/bundle .
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linux-build
-          path: artifacts/
+          name: linux-build-x64
+          path: ${{ env.APP_NAME }}-linux-x64.tar.gz
 
   build_macos:
     name: Build macOS
@@ -249,18 +232,15 @@ jobs:
       - name: Build macOS
         run: flutter build macos --release
 
-      - name: Rename and Upload macOS Build
+      - name: Archive build
         env:
           APP_NAME: ${{ needs.setup.outputs.app_name }}
-          APP_VERSION: ${{ needs.setup.outputs.app_version }}
-        run: |
-          mkdir -p artifacts
-          find build/macos/Build/Products/Release -name "*.app" -maxdepth 1 -exec mv {} artifacts/${APP_NAME}-${APP_VERSION}-macos.app \;
+        run: zip -r ${{ env.APP_NAME }}-macos.zip build/macos/Build/Products/Release/${{ env.APP_NAME }}.app
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-build
-          path: artifacts/
+          path: ${{ env.APP_NAME }}-macos.zip
 
   build_windows:
     name: Build Windows
@@ -299,36 +279,53 @@ jobs:
       - name: Build Windows
         run: flutter build windows --release
 
-      - name: Rename and Upload Windows Build
+      - name: Archive build
+        shell: powershell
         env:
           APP_NAME: ${{ needs.setup.outputs.app_name }}
-          APP_VERSION: ${{ needs.setup.outputs.app_version }}
-        run: |
-          mkdir -p artifacts
-          mv build/windows/x64/runner/Release artifacts/${APP_NAME}-${APP_VERSION}-windows-x64
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath ${{ env.APP_NAME }}-windows-x64.zip
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-build
-          path: artifacts/
+          name: windows-build-x64
+          path: ${{ env.APP_NAME }}-windows-x64.zip
 
   release:
-    name: Create Release
     runs-on: ubuntu-latest
-    needs: [build_android, build_ios, build_linux, build_macos, build_windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      [setup, build_android, build_linux, build_windows, build_macos, build_ios]
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Get version from tag
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+      - name: Create Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+        with:
+          tag_name: ${{ github.ref }}
+          release_name: Release ${{ github.ref }}
+          draft: false
+          prerelease: false
 
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: artifacts/**/${{ needs.setup.outputs.app_name }}*
+      - name: Display structure of downloaded files
+        run: ls -R artifacts
+
+      - name: Upload Release Assets
         env:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          VERSION: ${{ steps.get_version.outputs.VERSION }}
+          APP_NAME: ${{ needs.setup.outputs.app_name }}
+        run: |
+          gh release upload ${{ github.ref }} artifacts/android-builds/app-arm64-v8a-release.apk#${APP_NAME}-${VERSION}-android-arm64.apk
+          gh release upload ${{ github.ref }} artifacts/android-builds/app-armeabi-v7a-release.apk#${APP_NAME}-${VERSION}-android-armeabi-v7a.apk
+          gh release upload ${{ github.ref }} artifacts/android-builds/app-x86_64-release.apk#${APP_NAME}-${VERSION}-android-x86_64.apk
+          gh release upload ${{ github.ref }} artifacts/linux-build-x64/${APP_NAME}-linux-x64.tar.gz#${APP_NAME}-${VERSION}-linux-x64.tar.gz
+          gh release upload ${{ github.ref }} artifacts/windows-build-x64/${APP_NAME}-windows-x64.zip#${APP_NAME}-${VERSION}-windows-x64.zip
+          gh release upload ${{ github.ref }} artifacts/macos-build/${APP_NAME}-macos.zip#${APP_NAME}-${VERSION}-macos.zip
+          gh release upload ${{ github.ref }} artifacts/ios-build/${APP_NAME}.ipa#${APP_NAME}-${VERSION}-ios.ipa

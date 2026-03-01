@@ -87,7 +87,9 @@ class _MessagesPageState extends State<MessagesPage> {
   @override
   void initState() {
     super.initState();
-    context.read<MessagesBloc>().add(LoadMessages(widget.roomId));
+    if (widget.roomId.isNotEmpty) {
+      context.read<MessagesBloc>().add(LoadMessages(widget.roomId));
+    }
   }
 
   @override
@@ -102,9 +104,11 @@ class _MessagesPageState extends State<MessagesPage> {
     return Builder(builder: (context) {
       return Scaffold(
         appBar: appBar(context, hintText: widget.roomTitle, onRefresh: () {
-          context
-              .read<MessagesBloc>()
-              .add(LoadMessages(widget.roomId, forceRefresh: true));
+          if (widget.roomId.isNotEmpty) {
+            context
+                .read<MessagesBloc>()
+                .add(LoadMessages(widget.roomId, forceRefresh: true));
+          }
         }),
         floatingActionButton: Column(
           mainAxisAlignment: MainAxisAlignment.end,

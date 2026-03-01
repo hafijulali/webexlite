@@ -4,16 +4,16 @@ A lightweight and performant Flutter implementation of a Webex client, focusing 
 
 ## Features
 
-*   **Real-time Messaging**: Send and receive messages in Webex spaces.
-*   **Space Management**: View and interact with your Webex spaces.
-*   **User Authentication**: Secure login via Webex.
-*   **Performance-focused**: Designed for speed and efficiency.
+* **Real-time Messaging**: Send and receive messages in Webex spaces.
+* **Space Management**: View and interact with your Webex spaces.
+* **User Authentication**: Secure login via Webex.
+* **Performance-focused**: Designed for speed and efficiency.
 
 ## Technologies Used
 
-*   **Flutter**: UI toolkit for building natively compiled applications for mobile, web, and desktop from a single codebase.
-*   **Dart**: Programming language optimized for client-side development.
-*   **webexapis**: A custom Flutter package for interacting with Webex APIs.
+* **Flutter**: UI toolkit for building natively compiled applications for mobile, web, and desktop from a single codebase.
+* **Dart**: Programming language optimized for client-side development.
+* **webexapis**: A custom Flutter package for interacting with Webex APIs.
 
 ## Getting Started
 
@@ -21,8 +21,8 @@ Follow these instructions to get a copy of the project up and running on your lo
 
 ### Prerequisites
 
-*   Flutter SDK (stable channel recommended)
-*   Dart SDK
+* Flutter SDK (stable channel recommended)
+* Dart SDK
 
 ### Environment Variables
 
@@ -35,12 +35,15 @@ WEBEX_CLIENT_SECRET=your_webex_client_secret
 
 ### Installation
 
-1.  **Clone the repository:**
+1. **Clone the repository:**
+
     ```bash
-    git clone https://github.com/your-username/webexlite.git
+    git clone https://gitlab.com/hafijulali/webexlite.git
     cd webexlite
     ```
-2.  **Install dependencies:**
+
+2. **Install dependencies:**
+
     ```bash
     flutter pub get
     ```
@@ -71,13 +74,13 @@ flutter test test/widget_test.dart
 
 The core application logic and UI components are located in the `lib/` directory:
 
-*   `lib/main.dart`: The entry point of the application.
-*   `lib/app_shell.dart`: Defines the main application shell and navigation.
-*   `lib/init.dart`: Handles application initialization tasks.
-*   `lib/core/`: Contains core utilities, constants, and services.
-*   `lib/custom/`: Custom widgets and navigation components.
-*   `lib/screens/`: Individual feature screens (e.g., `home_page`, `messages_page`, `login_page`).
-*   `lib/storage/`: Data storage and persistence logic.
+* `lib/main.dart`: The entry point of the application.
+* `lib/app_shell.dart`: Defines the main application shell and navigation.
+* `lib/init.dart`: Handles application initialization tasks.
+* `lib/core/`: Contains core utilities, constants, and services.
+* `lib/custom/`: Custom widgets and navigation components.
+* `lib/screens/`: Individual feature screens (e.g., `home_page`, `messages_page`, `login_page`).
+* `lib/storage/`: Data storage and persistence logic.
 
 ## Contributing
 
