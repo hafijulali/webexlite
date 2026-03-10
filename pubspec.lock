@@ -691,11 +691,9 @@ packages:
   packer:
     dependency: "direct main"
     description:
-      path: "."
-      ref: "v0.2.0"
-      resolved-ref: e2059151b8823898b8de28719b03a526b0677ee5
-      url: "https://gitlab.com/hafijulali/packer"
-    source: git
+      path: "../packer"
+      relative: true
+    source: path
     version: "0.2.0"
   path:
     dependency: "direct main"
@@ -1169,11 +1167,9 @@ packages:
   webexapis:
     dependency: "direct main"
     description:
-      path: "."
-      ref: "v0.0.6"
-      resolved-ref: "5a1dbef7966ba63f4488efda6fd931821517263e"
-      url: "https://gitlab.com/hafijulali/webexapis"
-    source: git
+      path: "../webexapis"
+      relative: true
+    source: path
     version: "0.0.6"
   win32:
     dependency: transitive

@@ -246,7 +246,7 @@ class _MessagesPageState extends State<MessagesPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Container(
-                              padding: const EdgeInsets.all(12),
+                              padding: const EdgeInsets.all(8),
                               decoration: BoxDecoration(
                                 color: Theme.of(context)
                                     .colorScheme
@@ -294,23 +294,25 @@ class _MessagesPageState extends State<MessagesPage> {
               logger?.debug('messages loaded: ${state.messages.length}',
                   source: 'MessagesPage');
 
-              return ListView.builder(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                itemCount: state.messages.length,
-                itemBuilder: (context, index) {
-                  final message = state.messages[index];
+              return PackerCardList<Message>(
+                items: state.messages,
+                itemBuilder: (message) => const SizedBox.shrink(),
+                expandable: true,
+                cardPadding: EdgeInsets.zero,
+                onLongPress: (message) async {
+                  final messageText = message.text ?? "";
+                  await Clipboard.setData(ClipboardData(text: messageText));
+                  showSnackbar('Copied to clipboard');
+                },
+                expansionItemBuilder: (message, isExpanded) {
                   return _MessageCard(
                     message: message,
-                    onTap: () {
+                    isExpanded: isExpanded,
+                    onShowImages: () {
                       final files = message.files;
                       if (files != null && files.isNotEmpty) {
                         showImages(context, files, initialIndex: 0);
                       }
-                    },
-                    onLongPress: () async {
-                      final messageText = message.text ?? "";
-                      await Clipboard.setData(ClipboardData(text: messageText));
-                      showSnackbar('Copied to clipboard');
                     },
                     getPersonDisplayName: _getPersonDisplayName,
                   );
@@ -332,14 +334,16 @@ void showImages(BuildContext context, List<String> urls,
 
 class _MessageCard extends StatelessWidget {
   final Message message;
-  final VoidCallback? onTap;
+  final bool isExpanded;
   final VoidCallback? onLongPress;
+  final VoidCallback? onShowImages;
   final Future<String> Function(String?) getPersonDisplayName;
 
   const _MessageCard({
     required this.message,
-    this.onTap,
+    this.isExpanded = false,
     this.onLongPress,
+    this.onShowImages,
     required this.getPersonDisplayName,
   });
 
@@ -351,165 +355,160 @@ class _MessageCard extends StatelessWidget {
     final bodyText =
         messageText.isEmpty && hasFiles ? files.join(" ") : messageText;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: Card(
-        child: InkWell(
-          onTap: onTap,
-          onLongPress: onLongPress,
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return InkWell(
+      onLongPress: onLongPress,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .primary
-                            .withOpacity(0.1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Icon(
-                        hasFiles ? Icons.attach_file : Icons.message,
-                        color: Theme.of(context).colorScheme.primary,
-                        size: 20,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: FutureBuilder<String>(
-                        future: getPersonDisplayName(message.personEmail),
-                        builder: (context, snapshot) {
-                          final displayName =
-                              snapshot.data ?? message.personEmail ?? 'Unknown';
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                displayName,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .titleMedium
-                                    ?.copyWith(
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                              ),
-                              Text(
-                                _formatDateTime(message.created?.toLocal() ??
-                                    DateTime.now()),
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .bodySmall
-                                    ?.copyWith(
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color:
+                        Theme.of(context).colorScheme.primary.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(
+                    hasFiles ? Icons.attach_file : Icons.message,
+                    color: Theme.of(context).colorScheme.primary,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FutureBuilder<String>(
+                    future: getPersonDisplayName(message.personEmail),
+                    builder: (context, snapshot) {
+                      final displayName =
+                          snapshot.data ?? message.personEmail ?? 'Unknown';
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            displayName,
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          Text(
+                            _formatDateTime(
+                                message.created?.toLocal() ?? DateTime.now()),
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
                                       color: Theme.of(context)
                                           .colorScheme
                                           .onSurface
                                           .withOpacity(0.6),
                                     ),
-                              ),
-                            ],
-                          );
-                        },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+                if (hasFiles)
+                  GestureDetector(
+                    onTap: onShowImages,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.image,
+                            size: 14,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSecondaryContainer,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '${files.length}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSecondaryContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ],
                       ),
                     ),
-                    if (hasFiles)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color:
-                              Theme.of(context).colorScheme.secondaryContainer,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.image,
-                              size: 14,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSecondaryContainer,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              '${files.length}',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .labelSmall
-                                  ?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSecondaryContainer,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-                if (bodyText.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    bodyText,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                    maxLines: 4,
-                    overflow: TextOverflow.ellipsis,
                   ),
-                ],
-                if (hasFiles) ...[
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 4,
-                    runSpacing: 4,
-                    children: files.take(3).map((file) {
-                      return Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.insert_drive_file,
-                              size: 14,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              file.split('/').last,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .labelSmall
-                                  ?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                  ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ],
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                ],
               ],
             ),
-          ),
+            if (bodyText.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                bodyText,
+                style: Theme.of(context).textTheme.bodyMedium,
+                maxLines: isExpanded ? null : 4,
+                overflow: isExpanded ? null : TextOverflow.ellipsis,
+              ),
+            ],
+            if (hasFiles) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: files.take(3).map((file) {
+                  final fileName = file.split('/').last;
+                  final displayName =
+                      fileName.contains('webexapis.com') ? 'Image' : fileName;
+                  return Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color:
+                          Theme.of(context).colorScheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.insert_drive_file,
+                          size: 14,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            displayName,
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ],
         ),
       ),
     );
