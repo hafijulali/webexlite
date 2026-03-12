@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/widgets/wdigets.dart';
+import 'package:packer/widgets/context_menu.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexlite/custom/widgets/overlay.dart';
 import 'package:webexlite/custom/widgets/app_bar.dart';
@@ -52,8 +53,8 @@ class _MessagesPageState extends State<MessagesPage> {
       return "Unknown";
     }
 
-    if (personDatabase != null && personDatabase!.containsKey(personEmail)) {
-      final cachedPersonJson = personDatabase!.get(personEmail);
+    if (peopleDatabase != null && peopleDatabase!.containsKey(personEmail)) {
+      final cachedPersonJson = peopleDatabase!.get(personEmail);
       if (cachedPersonJson != null) {
         final cachedPerson =
             Person.fromJson(Map<String, dynamic>.from(cachedPersonJson));
@@ -71,7 +72,7 @@ class _MessagesPageState extends State<MessagesPage> {
       if (response['items'] != null && (response['items'] as List).isNotEmpty) {
         final person = Person.fromJson(response['items'][0]);
 
-        await personDatabase?.put(personEmail, person.toJson());
+        await peopleDatabase?.put(personEmail, person.toJson());
         logger?.debug(
             'Person fetched from API and cached: ${person.displayName}',
             source: 'MessagesPage');
@@ -299,10 +300,53 @@ class _MessagesPageState extends State<MessagesPage> {
                 itemBuilder: (message) => const SizedBox.shrink(),
                 expandable: true,
                 cardPadding: EdgeInsets.zero,
-                onLongPress: (message) async {
-                  final messageText = message.text ?? "";
-                  await Clipboard.setData(ClipboardData(text: messageText));
-                  showSnackbar('Copied to clipboard');
+                onLongPressWithDetails: (message, details) {
+                  final isOwnMessage = message.personEmail == currentUserEmail;
+
+                  showContextMenu(
+                    context,
+                    items: [
+                      ContextMenuItem(
+                        icon: Icons.copy,
+                        label: 'Copy',
+                        onTap: () async {
+                          final messageText = message.text ?? "";
+                          await Clipboard.setData(
+                              ClipboardData(text: messageText));
+                          showSnackbar('Copied to clipboard');
+                        },
+                      ),
+                      if (isOwnMessage) ...[
+                        ContextMenuItem(
+                          icon: Icons.edit,
+                          label: 'Edit',
+                          onTap: () {
+                            showSnackbar('Edit message - coming soon');
+                          },
+                        ),
+                        ContextMenuItem(
+                          icon: Icons.forward,
+                          label: 'Forward',
+                          onTap: () {
+                            showSnackbar('Forward message - coming soon');
+                          },
+                        ),
+                        ContextMenuItem(
+                          icon: Icons.delete_outline,
+                          label: 'Delete',
+                          iconColor: Colors.red,
+                          labelColor: Colors.red,
+                          onTap: () {
+                            context
+                                .read<MessagesBloc>()
+                                .add(DeleteMessage(message.id));
+                            showSnackbar('Message deleted');
+                          },
+                        ),
+                      ],
+                    ],
+                    details: details,
+                  );
                 },
                 expansionItemBuilder: (message, isExpanded) {
                   return _MessageCard(

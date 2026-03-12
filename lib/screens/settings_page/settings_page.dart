@@ -16,6 +16,7 @@ import '../../core/constants/constants.dart';
 import '../../custom/widgets/app_bar.dart';
 import 'app_theme/app_theme.dart';
 
+import 'blocked_list/blocked_list.dart';
 import 'export_database/export_database.dart';
 import 'export_database/export_json.dart';
 
@@ -202,7 +203,7 @@ class _SettingsPageState extends State<SettingsPage> {
               source: 'SettingsPage');
           await settingsDatabase?.clear();
           await blockDatabase?.clear();
-          await personDatabase?.clear();
+          await peopleDatabase?.clear();
           await searchDatabase?.clear();
           await roomsDatabase?.clear();
           await messagesDatabase?.clear();
@@ -319,6 +320,19 @@ class _SettingsPageState extends State<SettingsPage> {
       _enableDebugLogs(context),
       const SizedBox(height: 16),
       _showSubtitle(context),
+      const SizedBox(height: 16),
+      ListTile(
+        leading: const Icon(Icons.block),
+        title: const Text('Blocked List'),
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => const BlockedListPage(),
+            ),
+          );
+        },
+      ),
       const SizedBox(height: 16),
       const Divider(),
       const SizedBox(height: 16),

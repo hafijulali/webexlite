@@ -8,6 +8,7 @@ import 'package:webexapis/routes/search/model.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
+import '../../screens/profile_page/profile_page.dart';
 
 AppBar appBar(
   BuildContext context, {
@@ -78,6 +79,17 @@ AppBar appBar(
 
 List<IconButton> actions(BuildContext context, {VoidCallback? onRefresh}) {
   return <IconButton>[
+    IconButton(
+      onPressed: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => const ProfilePage(),
+          ),
+        );
+      },
+      icon: const Icon(Icons.person_outline),
+    ),
     IconButton(
       onPressed: onRefresh,
       icon: const Icon(Icons.refresh_outlined),

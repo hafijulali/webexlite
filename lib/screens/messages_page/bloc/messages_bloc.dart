@@ -113,5 +113,26 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
         }
       }
     });
+
+    on<DeleteMessage>((event, emit) async {
+      if (state is MessagesLoaded) {
+        final currentState = state as MessagesLoaded;
+        final updatedMessages = currentState.messages
+            .where((msg) => msg.id != event.messageId)
+            .toList();
+        emit(MessagesLoaded(updatedMessages));
+
+        try {
+          await webexApis.deleteMessage(event.messageId);
+          logger?.debug('Message deleted: ${event.messageId}',
+              source: 'MessagesBloc');
+        } catch (e, st) {
+          logger?.error('Failed to delete message from API',
+              source: 'MessagesBloc',
+              stackTrace: st,
+              extra: {'message_id': event.messageId});
+        }
+      }
+    });
   }
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:packer/widgets/card_list_view.dart';
+import 'package:packer/widgets/context_menu.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
@@ -185,14 +186,24 @@ class _RoomsPageState extends State<RoomsPage> {
                     ),
                   );
                 },
-                onLongPress: (room) async {
+                onLongPressWithDetails: (room, details) {
                   final bloc = context.read<RoomsBloc>();
-                  final result = await showAlertDialog(context,
-                      "Block ${room.title}", "Do you want to block this chat?");
-                  if (result == Constants().ok) {
-                    bloc.add(BlockRoom(room.id));
-                    logger?.debug("Blocked", source: 'RoomsPage');
-                  }
+                  showContextMenu(
+                    context,
+                    items: [
+                      ContextMenuItem(
+                        icon: Icons.block,
+                        label: 'Block',
+                        iconColor: Colors.red,
+                        labelColor: Colors.red,
+                        onTap: () {
+                          bloc.add(BlockRoom(room.id));
+                          logger?.debug("Blocked", source: 'RoomsPage');
+                        },
+                      ),
+                    ],
+                    details: details,
+                  );
                 },
                 itemBuilder: (room) {
                   final isDirect = room.type == 'direct';

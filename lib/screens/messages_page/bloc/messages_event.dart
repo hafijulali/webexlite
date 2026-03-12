@@ -14,5 +14,14 @@ class LoadMessages extends MessagesEvent {
   const LoadMessages(this.roomId, {this.forceRefresh = false});
 
   @override
-  List<Object> get props => [roomId, forceRefresh];
+  List<Object> get props => [roomId];
+}
+
+class DeleteMessage extends MessagesEvent {
+  final String messageId;
+
+  const DeleteMessage(this.messageId);
+
+  @override
+  List<Object> get props => [messageId];
 }

@@ -35,8 +35,9 @@ Map<String, dynamic>? config;
 Box? roomsDatabase;
 Box? messagesDatabase;
 Box? meetingsDatabase;
-Box? personDatabase;
+Box? peopleDatabase;
 Box? searchDatabase;
+Box? currentUserDatabase;
 Box<dynamic>? settingsDatabase;
 Box<dynamic>? blockDatabase;
 // WARN: This `secureDatabase` object is only for compatibility reasons.
@@ -52,10 +53,12 @@ String? messagesDatabaseFilePath;
 String? meetingsDatabaseFilePath;
 String? settingsDatabaseFilePath;
 String? blockDatabaseFilePath;
-String? personDatabaseFilePath;
+String? peopleDatabaseFilePath;
 String? searchDatabaseFilePath;
+String? currentUserDatabaseFilePath;
 Directory? databaseDirectory;
 Token? token;
+String? currentUserEmail;
 PackerLogger? logger;
 
 TextEditingController searchTextController = TextEditingController();
@@ -141,12 +144,22 @@ Future<void> _initDatabase() async {
   }
 
   try {
-    personDatabase = await Hive.openBox<dynamic>(
-      Constants().personDatabaseFileName,
+    peopleDatabase = await Hive.openBox<dynamic>(
+      Constants().peopleDatabaseFileName,
     );
   } catch (e) {
-    logger?.error('Error opening personDatabase: $e', source: 'initDatabase');
-    personDatabase = null;
+    logger?.error('Error opening peopleDatabase: $e', source: 'initDatabase');
+    peopleDatabase = null;
+  }
+
+  try {
+    currentUserDatabase = await Hive.openBox<dynamic>(
+      Constants().currentUserDatabaseFileName,
+    );
+  } catch (e) {
+    logger?.error('Error opening currentUserDatabase: $e',
+        source: 'initDatabase');
+    currentUserDatabase = null;
   }
 
   try {
@@ -196,7 +209,7 @@ Future<void> _initDatabase() async {
   messagesDatabaseFilePath = messagesDatabase?.path.toString();
   meetingsDatabaseFilePath = meetingsDatabase?.path.toString();
   settingsDatabaseFilePath = settingsDatabase?.path.toString();
-  personDatabaseFilePath = personDatabase?.path.toString();
+  peopleDatabaseFilePath = peopleDatabase?.path.toString();
   searchDatabaseFilePath = searchDatabase?.path.toString();
   if (!kIsWeb && roomsDatabaseFilePath != null) {
     databaseDirectory = Directory(roomsDatabaseFilePath!).parent;
@@ -289,6 +302,20 @@ Future<WebexApis?> initServices() async {
         });
     logger?.debug("webexApisInstance created: $webexApisInstance",
         source: 'initServices');
+
+    // Get current user info
+    try {
+      final meResponse = await webexApisInstance.getMe();
+      // getMe returns the person directly, not wrapped in items
+      if (meResponse['id'] != null) {
+        currentUserEmail = meResponse['email'] as String?;
+        currentUserDatabase?.put('me', meResponse);
+        logger?.debug("Current user email: $currentUserEmail",
+            source: 'initServices');
+      }
+    } catch (e) {
+      logger?.error("Failed to get current user: $e", source: 'initServices');
+    }
 
     // Connect to Mercury
     await webexApisInstance.connectMercury();

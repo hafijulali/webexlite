@@ -22,6 +22,7 @@ mixin SettingConstants on BaseSettingConstants {
   @override
   String messageOverlaySettingsKey = 'MessageOverlay';
   String cacheExpiryTimeSettingsKey = 'CacheExpiryTime';
-  String personDatabaseFileName = 'person';
+  String peopleDatabaseFileName = 'people';
   String searchDatabaseFileName = 'search';
+  String currentUserDatabaseFileName = 'currentUser';
 }
