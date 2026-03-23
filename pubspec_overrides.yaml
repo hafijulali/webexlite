@@ -1,6 +1,0 @@
-dependency_overrides:
-  packer:
-    path: ../packer
-
-  webexapis:
-    path: ../webexapis
