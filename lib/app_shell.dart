@@ -11,6 +11,8 @@ import 'screens/rooms_page/bloc/rooms_bloc.dart';
 import 'screens/rooms_page/bloc/rooms_event.dart';
 import 'screens/search_page/bloc/search_bloc.dart';
 import 'screens/search_page/bloc/search_event.dart';
+import 'screens/calls_page/bloc/calls_bloc.dart';
+import 'screens/calls_page/bloc/calls_event.dart';
 
 class AppShell extends StatelessWidget {
   const AppShell({super.key});
@@ -40,6 +42,10 @@ class AppShell extends StatelessWidget {
         BlocProvider<SearchBloc>(
           create: (BuildContext context) =>
               SearchBloc(webexApis: webexApis)..add(const LoadRecentSearches()),
+        ),
+        BlocProvider<CallsBloc>(
+          create: (BuildContext context) =>
+              CallsBloc(webexApis: webexApis)..add(const LoadCalls()),
         ),
       ],
       child: const HomePage(),

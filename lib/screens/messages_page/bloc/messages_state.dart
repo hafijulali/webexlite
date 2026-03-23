@@ -5,7 +5,7 @@ abstract class MessagesState extends Equatable {
   const MessagesState();
 
   @override
-  List<Object> get props => [];
+  List<Object?> get props => [];
 }
 
 class MessagesInitial extends MessagesState {}
@@ -14,11 +14,29 @@ class MessagesLoading extends MessagesState {}
 
 class MessagesLoaded extends MessagesState {
   final List<Message> messages;
+  final bool hasMore;
+  final bool isLoadingMore;
 
-  const MessagesLoaded(this.messages);
+  const MessagesLoaded({
+    required this.messages,
+    this.hasMore = true,
+    this.isLoadingMore = false,
+  });
+
+  MessagesLoaded copyWith({
+    List<Message>? messages,
+    bool? hasMore,
+    bool? isLoadingMore,
+  }) {
+    return MessagesLoaded(
+      messages: messages ?? this.messages,
+      hasMore: hasMore ?? this.hasMore,
+      isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+    );
+  }
 
   @override
-  List<Object> get props => [messages];
+  List<Object?> get props => [messages, hasMore, isLoadingMore];
 }
 
 class MessagesError extends MessagesState {
@@ -27,5 +45,5 @@ class MessagesError extends MessagesState {
   const MessagesError(this.error);
 
   @override
-  List<Object> get props => [error];
+  List<Object?> get props => [error];
 }

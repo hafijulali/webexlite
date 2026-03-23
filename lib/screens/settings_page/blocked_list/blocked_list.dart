@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:packer/widgets/app_bar.dart';
-import 'package:packer/widgets/list_view.dart';
+import 'package:packer/widgets/card_list_view.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 
 import '../../../init.dart';
@@ -67,7 +67,7 @@ class _BlockedListBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final blockedIds = blockDatabase?.keys.toList() ?? [];
+    final blockedIds = (blockDatabase?.keys.toList() ?? []).cast<String>();
 
     if (blockedIds.isEmpty) {
       return const Center(
@@ -92,21 +92,63 @@ class _BlockedListBody extends StatelessWidget {
       );
     }
 
-    return PackerList(
+    return PackerCardList<String>(
       items: blockedIds,
+      cardPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       itemBuilder: (roomId) {
         final roomTitle = getRoomTitle(roomId);
-        return ListTile(
-          leading: const Icon(Icons.block, color: Colors.red),
-          title: Text(roomTitle ?? roomId),
-          subtitle: roomTitle != null ? Text(roomId) : null,
-          trailing: IconButton(
-            icon: const Icon(Icons.delete_outline),
-            onPressed: () {
-              blockDatabase?.delete(roomId);
-              onUnblock();
-            },
-          ),
+        return Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: Colors.red.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(
+                Icons.block,
+                color: Colors.red,
+                size: 20,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    roomTitle ?? roomId,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  if (roomTitle != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      roomId,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.6),
+                          ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.delete_outline),
+              onPressed: () {
+                blockDatabase?.delete(roomId);
+                onUnblock();
+              },
+            ),
+          ],
         );
       },
     );

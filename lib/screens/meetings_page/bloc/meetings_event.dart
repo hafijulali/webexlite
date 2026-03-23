@@ -4,7 +4,7 @@ abstract class MeetingsEvent extends Equatable {
   const MeetingsEvent();
 
   @override
-  List<Object> get props => [];
+  List<Object?> get props => [];
 }
 
 class LoadMeetings extends MeetingsEvent {
@@ -13,5 +13,9 @@ class LoadMeetings extends MeetingsEvent {
   const LoadMeetings({this.forceRefresh = false});
 
   @override
-  List<Object> get props => [forceRefresh];
+  List<Object?> get props => [forceRefresh];
+}
+
+class LoadMoreMeetings extends MeetingsEvent {
+  const LoadMoreMeetings();
 }

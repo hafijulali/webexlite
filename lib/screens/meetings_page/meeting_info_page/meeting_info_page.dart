@@ -1,0 +1,261 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:packer/utils/date_time_utils.dart';
+import 'package:packer/widgets/app_bar.dart';
+import 'package:url_launcher/url_launcher_string.dart';
+import 'package:webexapis/routes/meetings/model.dart';
+import 'package:webexapis/webexapis.dart';
+import 'package:provider/provider.dart';
+
+import '../../../init.dart';
+
+class MeetingInfoPage extends StatefulWidget {
+  final String meetingId;
+
+  const MeetingInfoPage({super.key, required this.meetingId});
+
+  @override
+  State<MeetingInfoPage> createState() => _MeetingInfoPageState();
+}
+
+class _MeetingInfoPageState extends State<MeetingInfoPage> {
+  Meeting? _meeting;
+  bool _isLoading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMeetingDetails();
+  }
+
+  Future<void> _loadMeetingDetails() async {
+    // First try to load from cache
+    try {
+      final cachedMeeting =
+          meetingsDatabase?.get('meeting_${widget.meetingId}');
+      if (cachedMeeting != null) {
+        setState(() {
+          _meeting = Meeting.fromJson(Map<String, dynamic>.from(cachedMeeting));
+        });
+      }
+    } catch (e) {
+      logger?.debug('No cached meeting found: $e', source: 'MeetingInfoPage');
+    }
+
+    // Then fetch from API
+    try {
+      final webexApis = context.read<WebexApis>();
+      final response = await webexApis.getMeeting(widget.meetingId);
+      if (response['id'] != null) {
+        final meeting = Meeting.fromJson(response);
+        // Cache the meeting details
+        await meetingsDatabase?.put('meeting_${widget.meetingId}', response);
+        setState(() {
+          _meeting = meeting;
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      // If we had cached data, show it with error indicator
+      if (_meeting != null) {
+        setState(() {
+          _isLoading = false;
+        });
+        logger?.warn('Failed to refresh meeting, showing cached: $e',
+            source: 'MeetingInfoPage');
+      } else {
+        setState(() {
+          _error = e.toString();
+          _isLoading = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: PackerAppBar(
+        actions: const [],
+        center: const Text('Meeting Details'),
+      ),
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_isLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (_error != null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, size: 48, color: Colors.red),
+            const SizedBox(height: 16),
+            Text('Error: $_error'),
+          ],
+        ),
+      );
+    }
+
+    if (_meeting == null) {
+      return const Center(child: Text('No meeting data'));
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        _buildHeader(),
+        const SizedBox(height: 16),
+        _buildDetails(),
+        if (_meeting!.webLink != null) ...[
+          const SizedBox(height: 16),
+          _buildActions(),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildHeader() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Theme.of(context)
+                    .colorScheme
+                    .primary
+                    .withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                Icons.video_call,
+                color: Theme.of(context).colorScheme.primary,
+                size: 32,
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Text(
+                _meeting!.title,
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDetails() {
+    final items = <Widget>[];
+
+    if (_meeting!.start != null) {
+      items.add(_buildInfoRow(
+        'Start Time',
+        formatDateTime(_meeting!.start),
+        Icons.schedule,
+      ));
+    }
+
+    if (_meeting!.end != null) {
+      items.add(_buildInfoRow(
+        'End Time',
+        formatDateTime(_meeting!.end),
+        Icons.schedule,
+      ));
+    }
+
+    if (_meeting!.sipAddress != null) {
+      items.add(_buildInfoRow(
+        'SIP Address',
+        _meeting!.sipAddress!,
+        Icons.phone,
+        copyable: true,
+      ));
+    }
+
+    if (_meeting!.webLink != null) {
+      items.add(_buildInfoRow(
+        'Web Link',
+        _meeting!.webLink!,
+        Icons.link,
+        copyable: true,
+      ));
+    }
+
+    if (_meeting!.created != null) {
+      items.add(_buildInfoRow(
+        'Created',
+        formatDateTime(_meeting!.created),
+        Icons.calendar_today,
+      ));
+    }
+
+    if (_meeting!.updated != null) {
+      items.add(_buildInfoRow(
+        'Updated',
+        formatDateTime(_meeting!.updated),
+        Icons.update,
+      ));
+    }
+
+    if (items.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Card(
+      child: Column(children: items),
+    );
+  }
+
+  Widget _buildInfoRow(String label, String value, IconData icon,
+      {bool copyable = false}) {
+    return ListTile(
+      leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
+      title: Text(label),
+      subtitle: Text(value),
+      trailing: copyable
+          ? IconButton(
+              icon: const Icon(Icons.copy),
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: value));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('$label copied to clipboard')),
+                );
+              },
+            )
+          : null,
+    );
+  }
+
+  Widget _buildActions() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_meeting!.webLink != null)
+              ElevatedButton.icon(
+                onPressed: () async {
+                  await launchUrlString(_meeting!.webLink!);
+                },
+                icon: const Icon(Icons.video_call),
+                label: const Text('Join Meeting'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}

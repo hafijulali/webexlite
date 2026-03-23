@@ -16,6 +16,10 @@ class LoadRooms extends RoomsEvent {
   List<Object> get props => [forceRefresh];
 }
 
+class LoadMoreRooms extends RoomsEvent {
+  const LoadMoreRooms();
+}
+
 class BlockRoom extends RoomsEvent {
   final String roomId;
 

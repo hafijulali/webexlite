@@ -4,7 +4,7 @@ import '../../../core/constants/constants.dart';
 import '../../../init.dart';
 
 List<DropdownMenuEntry> _dropdownMenuEntries() {
-  final List<dynamic> font = List.generate(100, (index) => index += 10);
+  final List<dynamic> font = List.generate(90, (index) => index += 10);
   final List<DropdownMenuEntry> menuItems = List.empty(growable: true);
   for (final int element in font) {
     menuItems.add(

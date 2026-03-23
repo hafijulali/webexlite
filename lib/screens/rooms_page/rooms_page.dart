@@ -8,7 +8,6 @@ import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
 
-import '../../custom/widgets/alert_dialog.dart';
 import '../../init.dart';
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
@@ -164,6 +163,11 @@ class _RoomsPageState extends State<RoomsPage> {
 
               return PackerCardList<Room>(
                 items: filteredItems,
+                hasMore: state.hasMore,
+                isLoadingMore: state.isLoadingMore,
+                onLoadMore: () {
+                  context.read<RoomsBloc>().add(const LoadMoreRooms());
+                },
                 onTap: (room) {
                   final webexApis = context.read<WebexApis>();
                   Constants().currentPageRoute =
@@ -188,9 +192,30 @@ class _RoomsPageState extends State<RoomsPage> {
                 },
                 onLongPressWithDetails: (room, details) {
                   final bloc = context.read<RoomsBloc>();
+                  final isFavorite =
+                      favoritesDatabase?.containsKey(room.id) ?? false;
                   showContextMenu(
                     context,
                     items: [
+                      ContextMenuItem(
+                        icon: isFavorite ? Icons.star : Icons.star_border,
+                        label: isFavorite
+                            ? 'Remove from Favorites'
+                            : 'Add to Favorites',
+                        iconColor: Colors.amber,
+                        labelColor: isFavorite ? Colors.red : null,
+                        onTap: () {
+                          if (isFavorite) {
+                            favoritesDatabase?.delete(room.id);
+                            logger?.debug("Removed from favorites: ${room.id}",
+                                source: 'RoomsPage');
+                          } else {
+                            favoritesDatabase?.put(room.id, room.toJson());
+                            logger?.debug("Added to favorites: ${room.id}",
+                                source: 'RoomsPage');
+                          }
+                        },
+                      ),
                       ContextMenuItem(
                         icon: Icons.block,
                         label: 'Block',

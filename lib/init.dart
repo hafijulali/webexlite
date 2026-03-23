@@ -23,6 +23,7 @@ import 'screens/messages_page/messages_page.dart';
 import 'screens/messages_page/send_messages_page.dart';
 import 'screens/rooms_page/rooms_page.dart';
 import 'screens/settings_page/settings_page.dart';
+import 'screens/favorites_page/favorites_page.dart';
 
 import 'package:packer/notifications/notifications.dart';
 import 'package:packer/notifications/notifications_service.dart';
@@ -35,6 +36,8 @@ Map<String, dynamic>? config;
 Box? roomsDatabase;
 Box? messagesDatabase;
 Box? meetingsDatabase;
+Box? callsDatabase;
+Box? favoritesDatabase;
 Box? peopleDatabase;
 Box? searchDatabase;
 Box? currentUserDatabase;
@@ -51,6 +54,8 @@ Box<dynamic>? secureDatabase;
 String? roomsDatabaseFilePath;
 String? messagesDatabaseFilePath;
 String? meetingsDatabaseFilePath;
+String? callsDatabaseFilePath;
+String? favoritesDatabaseFilePath;
 String? settingsDatabaseFilePath;
 String? blockDatabaseFilePath;
 String? peopleDatabaseFilePath;
@@ -60,6 +65,11 @@ Directory? databaseDirectory;
 Token? token;
 String? currentUserEmail;
 PackerLogger? logger;
+
+// Current room context for profile page
+String? currentRoomId;
+String? currentRoomTitle;
+String? currentRoomType;
 
 TextEditingController searchTextController = TextEditingController();
 TextEditingController apiKeyTextController = TextEditingController();
@@ -95,6 +105,7 @@ Map<String, WidgetBuilder> routes = <String, WidgetBuilder>{
   Constants().homePageRoute: (_) => const HomePage(),
   Constants().settingsPageRoute: (_) => const SettingsPage(),
   Constants().loginPageRoute: (_) => LoginPage(),
+  Constants().favoritesPageRoute: (_) => const FavoritesPage(),
 };
 
 Map<String, WidgetBuilder> tabs = <String, WidgetBuilder>{
@@ -199,6 +210,25 @@ Future<void> _initDatabase() async {
   }
 
   try {
+    callsDatabase = await Hive.openBox<dynamic>(
+      Constants().callsDatabaseFileName,
+    );
+  } catch (e) {
+    logger?.error('Error opening callsDatabase: $e', source: 'initDatabase');
+    callsDatabase = null;
+  }
+
+  try {
+    favoritesDatabase = await Hive.openBox<dynamic>(
+      Constants().favoritesDatabaseFileName,
+    );
+  } catch (e) {
+    logger?.error('Error opening favoritesDatabase: $e',
+        source: 'initDatabase');
+    favoritesDatabase = null;
+  }
+
+  try {
     await Hive.openBox<dynamic>(Constants().appName);
   } catch (e) {
     logger?.error('Error opening webexlite Hive box: $e',
@@ -208,6 +238,8 @@ Future<void> _initDatabase() async {
   roomsDatabaseFilePath = roomsDatabase?.path.toString();
   messagesDatabaseFilePath = messagesDatabase?.path.toString();
   meetingsDatabaseFilePath = meetingsDatabase?.path.toString();
+  callsDatabaseFilePath = callsDatabase?.path.toString();
+  favoritesDatabaseFilePath = favoritesDatabase?.path.toString();
   settingsDatabaseFilePath = settingsDatabase?.path.toString();
   peopleDatabaseFilePath = peopleDatabase?.path.toString();
   searchDatabaseFilePath = searchDatabase?.path.toString();
@@ -303,19 +335,18 @@ Future<WebexApis?> initServices() async {
     logger?.debug("webexApisInstance created: $webexApisInstance",
         source: 'initServices');
 
-    // Get current user info
-    try {
-      final meResponse = await webexApisInstance.getMe();
-      // getMe returns the person directly, not wrapped in items
-      if (meResponse['id'] != null) {
-        currentUserEmail = meResponse['email'] as String?;
-        currentUserDatabase?.put('me', meResponse);
-        logger?.debug("Current user email: $currentUserEmail",
-            source: 'initServices');
-      }
-    } catch (e) {
-      logger?.error("Failed to get current user: $e", source: 'initServices');
-    }
+    // Get current user info - removed from startup, load on-demand in profile page
+    // try {
+    //   final meResponse = await webexApisInstance.getMe();
+    //   if (meResponse['id'] != null) {
+    //     currentUserEmail = meResponse['email'] as String?;
+    //     currentUserDatabase?.put('me', meResponse);
+    //     logger?.debug("Current user email: $currentUserEmail",
+    //         source: 'initServices');
+    //   }
+    // } catch (e) {
+    //   logger?.error("Failed to get current user: $e", source: 'initServices');
+    // }
 
     // Connect to Mercury
     await webexApisInstance.connectMercury();

@@ -90,7 +90,18 @@ class _MessagesPageState extends State<MessagesPage> {
     super.initState();
     if (widget.roomId.isNotEmpty) {
       context.read<MessagesBloc>().add(LoadMessages(widget.roomId));
+      currentRoomId = widget.roomId;
+      currentRoomTitle = widget.roomTitle;
+      currentRoomType = widget.roomType;
     }
+  }
+
+  @override
+  void dispose() {
+    currentRoomId = null;
+    currentRoomTitle = null;
+    currentRoomType = null;
+    super.dispose();
   }
 
   @override
@@ -104,13 +115,20 @@ class _MessagesPageState extends State<MessagesPage> {
 
     return Builder(builder: (context) {
       return Scaffold(
-        appBar: appBar(context, hintText: widget.roomTitle, onRefresh: () {
-          if (widget.roomId.isNotEmpty) {
-            context
-                .read<MessagesBloc>()
-                .add(LoadMessages(widget.roomId, forceRefresh: true));
-          }
-        }),
+        appBar: appBar(
+          context,
+          hintText: widget.roomTitle,
+          onRefresh: () {
+            if (widget.roomId.isNotEmpty) {
+              context
+                  .read<MessagesBloc>()
+                  .add(LoadMessages(widget.roomId, forceRefresh: true));
+            }
+          },
+          roomId: widget.roomId,
+          roomTitle: widget.roomTitle,
+          roomType: widget.roomType,
+        ),
         floatingActionButton: Column(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
@@ -299,6 +317,11 @@ class _MessagesPageState extends State<MessagesPage> {
                 items: state.messages,
                 itemBuilder: (message) => const SizedBox.shrink(),
                 expandable: true,
+                hasMore: state.hasMore,
+                isLoadingMore: state.isLoadingMore,
+                onLoadMore: () {
+                  context.read<MessagesBloc>().add(const LoadMoreMessages());
+                },
                 cardPadding: EdgeInsets.zero,
                 onLongPressWithDetails: (message, details) {
                   final isOwnMessage = message.personEmail == currentUserEmail;

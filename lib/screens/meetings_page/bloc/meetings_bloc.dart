@@ -23,8 +23,6 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
     });
 
     on<LoadMeetings>((event, emit) async {
-      emit(MeetingsLoading());
-
       if (!event.forceRefresh) {
         try {
           final cachedItems = meetingsDatabase?.get('meetings');
@@ -46,7 +44,10 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
                 })
                 .whereType<Meeting>()
                 .toList();
-            emit(MeetingsLoaded(meetings));
+            emit(MeetingsLoaded(
+              meetings: meetings,
+              hasMore: false,
+            ));
             return;
           }
         } catch (e, st) {
@@ -55,8 +56,10 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
         }
       }
 
+      emit(MeetingsLoading());
+
       try {
-        final response = await webexApis.getMeetings();
+        final response = await webexApis.getMeetings(max: maxItems);
         if (response['items'] != null) {
           final meetings = (response['items'] as List)
               .map((item) {
@@ -76,7 +79,10 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
               .whereType<Meeting>()
               .toList();
           await meetingsDatabase?.put('meetings', response['items']);
-          emit(MeetingsLoaded(meetings));
+          emit(MeetingsLoaded(
+            meetings: meetings,
+            hasMore: meetings.length >= maxItems,
+          ));
         } else {
           emit(MeetingsError(
               response['message'] as String? ?? 'Failed to load meetings.'));
@@ -85,6 +91,68 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
         logger?.error('Error during API call',
             source: 'MeetingsBloc', stackTrace: st);
         emit(MeetingsError(e.toString()));
+      }
+    });
+
+    on<LoadMoreMeetings>((event, emit) async {
+      if (state is! MeetingsLoaded) return;
+      final currentState = state as MeetingsLoaded;
+
+      if (!currentState.hasMore || currentState.isLoadingMore) return;
+
+      emit(currentState.copyWith(isLoadingMore: true));
+
+      try {
+        final lastMeeting = currentState.meetings.isNotEmpty
+            ? currentState.meetings.last
+            : null;
+
+        final response = await webexApis.getMeetings(max: maxItems);
+
+        if (response['items'] != null) {
+          final newMeetings = (response['items'] as List)
+              .map((item) {
+                try {
+                  return Meeting.fromJson(item as Map<String, dynamic>);
+                } catch (e, st) {
+                  logger?.error(
+                    'Error parsing API meeting (load more)',
+                    source: 'MeetingsBloc',
+                    stackTrace: st,
+                    extra: {'json_data': item},
+                    tags: {'parsing_context': 'api_meeting'},
+                  );
+                  return null;
+                }
+              })
+              .whereType<Meeting>()
+              .toList();
+
+          // Skip duplicates
+          final filteredNewMeetings = <Meeting>[];
+          for (final meeting in newMeetings) {
+            if (currentState.meetings.any((m) => m.id == meeting.id)) {
+              continue;
+            }
+            filteredNewMeetings.add(meeting);
+          }
+
+          final allMeetings = [
+            ...currentState.meetings,
+            ...filteredNewMeetings
+          ];
+          emit(MeetingsLoaded(
+            meetings: allMeetings,
+            hasMore: filteredNewMeetings.length >= maxItems,
+            isLoadingMore: false,
+          ));
+        }
+      } catch (e, st) {
+        logger?.error('Error loading more meetings',
+            source: 'MeetingsBloc',
+            stackTrace: st,
+            extra: {'error': e.toString()});
+        emit(currentState.copyWith(isLoadingMore: false));
       }
     });
   }

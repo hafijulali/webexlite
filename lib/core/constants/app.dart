@@ -6,6 +6,8 @@ mixin AppConstants on BaseAppConstants {
   String roomsDatabaseFileName = 'rooms';
   String messagesDatabaseFileName = 'messages';
   String meetingsDatabaseFileName = 'meetings';
+  String callsDatabaseFileName = 'calls';
+  String favoritesDatabaseFileName = 'favorites';
   String blockDatabaseFileName = 'block';
   String secureDatabaseFileName = 'secure';
   String appCodebase = 'https://gitlab.com/hafijulali/webexlite';

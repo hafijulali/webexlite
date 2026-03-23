@@ -4,7 +4,6 @@ import 'package:packer/widgets/alert_dialog.dart';
 import 'package:packer/widgets/snack_bar.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
-import 'package:packer/widgets/app_bar.dart';
 
 import '/init.dart';
 import '../../core/constants/constants.dart';
@@ -77,10 +76,6 @@ class _SendMessagesPageState extends State<SendMessagesPage> {
 
   Widget addForm(BuildContext context) {
     return Scaffold(
-      appBar: PackerAppBar(
-        center: Text(_roomDisplayName ?? 'Send Message'),
-        actions: [],
-      ),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: ListView(children: _formElements(context)),

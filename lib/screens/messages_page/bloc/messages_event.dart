@@ -4,7 +4,7 @@ abstract class MessagesEvent extends Equatable {
   const MessagesEvent();
 
   @override
-  List<Object> get props => [];
+  List<Object?> get props => [];
 }
 
 class LoadMessages extends MessagesEvent {
@@ -14,7 +14,11 @@ class LoadMessages extends MessagesEvent {
   const LoadMessages(this.roomId, {this.forceRefresh = false});
 
   @override
-  List<Object> get props => [roomId];
+  List<Object?> get props => [roomId];
+}
+
+class LoadMoreMessages extends MessagesEvent {
+  const LoadMoreMessages();
 }
 
 class DeleteMessage extends MessagesEvent {
@@ -23,5 +27,5 @@ class DeleteMessage extends MessagesEvent {
   const DeleteMessage(this.messageId);
 
   @override
-  List<Object> get props => [messageId];
+  List<Object?> get props => [messageId];
 }

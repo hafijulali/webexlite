@@ -2,14 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/widgets/card_list_view.dart';
+import 'package:packer/utils/date_time_utils.dart';
 import 'package:webexapis/routes/meetings/model.dart';
 
 import '../../core/constants/constants.dart';
 import 'bloc/meetings_bloc.dart';
 import 'bloc/meetings_event.dart';
 import 'bloc/meetings_state.dart';
-
-import 'package:intl/intl.dart';
+import 'meeting_info_page/meeting_info_page.dart';
 
 class MeetingsPage extends StatefulWidget {
   final VoidCallback onGoToFirstPage;
@@ -151,6 +151,19 @@ class _MeetingsPageState extends State<MeetingsPage> {
 
           return PackerCardList<Meeting>(
             items: state.meetings,
+            hasMore: state.hasMore,
+            isLoadingMore: state.isLoadingMore,
+            onLoadMore: () {
+              context.read<MeetingsBloc>().add(const LoadMoreMeetings());
+            },
+            onTap: (meeting) {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => MeetingInfoPage(meetingId: meeting.id),
+                ),
+              );
+            },
             onLongPress: (meeting) async {
               await Clipboard.setData(ClipboardData(text: meeting.title));
               if (context.mounted) {
@@ -160,10 +173,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
               }
             },
             itemBuilder: (meeting) {
-              final startTime = meeting.start?.toLocal() ?? DateTime.now();
-              final endTime = meeting.end?.toLocal() ?? DateTime.now();
-              final timeString =
-                  '${DateFormat('MMM d, yyyy h:mm a').format(startTime)} - ${DateFormat('h:mm a').format(endTime)}';
+              final timeString = formatDateRange(meeting.start, meeting.end);
 
               return Row(
                 children: [

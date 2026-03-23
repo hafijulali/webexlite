@@ -1,9 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/navigation/navigate.dart';
+import 'package:packer/widgets/dot_menu.dart';
 import 'package:packer/widgets/search_bar.dart';
 import 'package:packer/widgets/snack_bar.dart';
-import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/routes/search/model.dart';
 
 import '../../../init.dart';
@@ -19,22 +18,24 @@ AppBar appBar(
   List<SearchResult>? searchResults,
   bool isSearchLoading = false,
   void Function(SearchResult)? onSearchResultTap,
+  String? roomId,
+  String? roomTitle,
+  String? roomType,
 }) {
-  final webexApis = context.watch<WebexApis?>();
-
-  if (webexApis == null) {
-    return AppBar(
-      title: Text(hintText ?? ''),
-      leading: IconButton(
-        icon: const Icon(Icons.arrow_back_outlined),
-        onPressed: () {
-          safePop(context);
-        },
+  void navigateToProfile() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => ProfilePage(
+          roomId: roomId ?? currentRoomId,
+          personEmail: null,
+        ),
       ),
     );
   }
 
   return AppBar(
+    leadingWidth: 80,
     title: Center(
       child: PackerSearchBar(
         searchTextController: searchController ?? searchTextController,
@@ -67,37 +68,42 @@ AppBar appBar(
         },
       ),
     ),
-    leading: IconButton(
-      icon: const Icon(Icons.arrow_back_outlined),
-      onPressed: () {
-        safePop(context);
-      },
+    leading: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          icon: const Icon(Icons.arrow_back_outlined),
+          onPressed: () {
+            safePop(context);
+          },
+        ),
+      ],
     ),
-    actions: actions(context, onRefresh: onRefresh),
-  );
-}
-
-List<IconButton> actions(BuildContext context, {VoidCallback? onRefresh}) {
-  return <IconButton>[
-    IconButton(
-      onPressed: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => const ProfilePage(),
+    actions: [
+      DotMenu(
+        items: [
+          DotMenuItem(
+            icon: Icons.star_border,
+            label: 'Favorites',
+            onTap: () => safePushNamed(context, Constants().favoritesPageRoute),
           ),
-        );
-      },
-      icon: const Icon(Icons.person_outline),
-    ),
-    IconButton(
-      onPressed: onRefresh,
-      icon: const Icon(Icons.refresh_outlined),
-    ),
-    IconButton(
-      onPressed: () async =>
-          safePushNamed(context, Constants().settingsPageRoute),
-      icon: const Icon(Icons.settings_outlined),
-    ),
-  ];
+          DotMenuItem(
+            icon: Icons.person_outline,
+            label: 'Profile',
+            onTap: navigateToProfile,
+          ),
+          DotMenuItem(
+            icon: Icons.refresh,
+            label: 'Refresh',
+            onTap: onRefresh ?? () {},
+          ),
+          DotMenuItem(
+            icon: Icons.settings_outlined,
+            label: 'Settings',
+            onTap: () => safePushNamed(context, Constants().settingsPageRoute),
+          ),
+        ],
+      ),
+    ],
+  );
 }
