@@ -21,7 +21,7 @@ dependencies:
   packer:
     git:
       url: https://gitlab.com/hafijulali/packer
-      ref: v0.2.0
+      ref: v0.2.1
   path: ^1.9.1
   path_provider: ^2.1.5
   provider: ^6.0.0
@@ -33,7 +33,7 @@ dependencies:
   webexapis:
     git:
       url: https://gitlab.com/hafijulali/webexapis
-      ref: v0.0.6
+      ref: v0.0.7
   intl: any
 
   app_links: ^7.0.0
