@@ -6,4 +6,5 @@ mixin StringConstants on BaseStringConstants {
   String rooms = 'Rooms';
   String messages = 'Messages';
   String meetings = 'Meetings';
+  String calls = 'Calls';
 }

@@ -29,3 +29,13 @@ class DeleteMessage extends MessagesEvent {
   @override
   List<Object?> get props => [messageId];
 }
+
+class SearchMessages extends MessagesEvent {
+  final String roomId;
+  final String query;
+
+  const SearchMessages({required this.roomId, required this.query});
+
+  @override
+  List<Object?> get props => [roomId, query];
+}

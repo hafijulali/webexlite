@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/widgets/wdigets.dart';
-import 'package:packer/widgets/context_menu.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexlite/custom/widgets/overlay.dart';
 import 'package:webexlite/custom/widgets/app_bar.dart';
@@ -46,6 +45,8 @@ class MessagesPage extends StatefulWidget {
 }
 
 class _MessagesPageState extends State<MessagesPage> {
+  final TextEditingController _searchController = TextEditingController();
+
   Future<String> _getPersonDisplayName(String? personEmail) async {
     logger?.debug('_getPersonDisplayName called for email: $personEmail',
         source: 'MessagesPage');
@@ -118,11 +119,20 @@ class _MessagesPageState extends State<MessagesPage> {
         appBar: appBar(
           context,
           hintText: widget.roomTitle,
+          searchController: _searchController,
           onRefresh: () {
             if (widget.roomId.isNotEmpty) {
               context
                   .read<MessagesBloc>()
                   .add(LoadMessages(widget.roomId, forceRefresh: true));
+            }
+          },
+          onSearchEditingComplete: () {
+            final query = _searchController.text;
+            if (query.isNotEmpty) {
+              context
+                  .read<MessagesBloc>()
+                  .add(SearchMessages(roomId: widget.roomId, query: query));
             }
           },
           roomId: widget.roomId,
@@ -187,6 +197,30 @@ class _MessagesPageState extends State<MessagesPage> {
                         const SizedBox(height: 16),
                         Text(
                           'Loading messages...',
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            } else if (state is MessagesSearching) {
+              return Center(
+                child: Card(
+                  margin: const EdgeInsets.all(32),
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 30,
+                          height: 30,
+                          child: CircularProgressIndicator(),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Searching messages...',
                           style: Theme.of(context).textTheme.bodyMedium,
                         ),
                       ],

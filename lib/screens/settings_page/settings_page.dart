@@ -13,7 +13,6 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
-import '../../custom/widgets/app_bar.dart';
 import 'app_theme/app_theme.dart';
 
 import 'blocked_list/blocked_list.dart';
@@ -107,21 +106,6 @@ class _SettingsPageState extends State<SettingsPage> {
           },
         ),
       ),
-    );
-  }
-
-  SwitchListTile _useMaterial3(BuildContext context) {
-    return SwitchListTile(
-      title: const Text('Use Material 3'),
-      value: useMaterial3,
-      onChanged: (bool value) {
-        logger?.debug("toggling Material3 to $value", source: 'SettingsPage');
-        setState(() {
-          settingsDatabase!.put(Constants().material3SettingsKey, value);
-          useMaterial3 = value;
-        });
-      },
-      secondary: const Icon(Icons.design_services_outlined),
     );
   }
 
@@ -238,7 +222,7 @@ class _SettingsPageState extends State<SettingsPage> {
     getAppVersion()
         .then((String version) => setState(() => appVersion = version));
     _useMessageOverlay =
-        settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? false;
+        settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? true;
     _cacheExpiryTime =
         settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ??
             60; // Default to 60 minutes
@@ -300,8 +284,6 @@ class _SettingsPageState extends State<SettingsPage> {
   List<Widget> _widgetsTiles(BuildContext context) {
     return <Widget>[
       appTheme(context),
-      const SizedBox(height: 16),
-      _useMaterial3(context),
       const SizedBox(height: 16),
       _useMessageOverlaySwitchTile(context),
       const SizedBox(height: 16),

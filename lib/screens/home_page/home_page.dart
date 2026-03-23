@@ -9,6 +9,7 @@ import '../../core/constants/constants.dart';
 import '../../custom/widgets/app_bar.dart';
 import '../../custom/widgets/nav_bar.dart';
 import '../../init.dart';
+import '../calls_page/calls_page.dart';
 import '../meetings_page/bloc/meetings_bloc.dart';
 import '../meetings_page/bloc/meetings_event.dart';
 import '../meetings_page/meetings_page.dart';
@@ -102,7 +103,7 @@ class _HomePageState extends State<HomePage> {
       ),
       Builder(
         builder: (context) =>
-            const MessagesPage(roomId: '', roomTitle: '', roomType: ''),
+            CallsPage(onGoToFirstPage: () => pageController.jumpToPage(0)),
       ),
       Builder(
         builder: (context) =>
@@ -135,10 +136,10 @@ class _HomePageState extends State<HomePage> {
                   context.read<SearchBloc>().add(PerformSearch(query));
                 }
               },
-              onSearchResultTap: (result) {
+              onSearchResultTap: (result) async {
                 logger?.debug("Search result tapped: ${result.data}",
                     source: 'HomePage');
-                final data = result.data as Map<String, dynamic>;
+                final data = result.data;
                 final resultType = result.type?.toString() ?? '';
                 String? roomId;
                 String roomTitle = 'Chat';
@@ -158,60 +159,20 @@ class _HomePageState extends State<HomePage> {
                       "Looking for person - id: $personId, email: $personEmail",
                       source: 'HomePage');
 
-                  if (personId != null || personEmail != null) {
-                    final cachedRooms = roomsDatabase?.get('rooms') as List?;
-                    logger?.debug(
-                        "Cached rooms count: ${cachedRooms?.length ?? 0}",
-                        source: 'HomePage');
-
-                    if (cachedRooms != null) {
-                      for (final roomData in cachedRooms) {
-                        final roomMap = Map<String, dynamic>.from(roomData);
-                        logger?.debug(
-                            "Room: ${roomMap['id']} - type: ${roomMap['type']}",
-                            source: 'HomePage');
-
-                        if (roomMap['type'] == 'direct') {
-                          final participants = roomMap['participants'] as List?;
-                          final person = roomMap['personId'] as String?;
-                          final personEmailCached =
-                              roomMap['personEmail'] as String?;
-
-                          logger?.debug(
-                              "Direct room ${roomMap['id']} - personId: $person, personEmail: $personEmailCached",
-                              source: 'HomePage');
-
-                          if (personId != null && person == personId) {
-                            roomId = roomMap['id'] as String?;
-                            roomTitle = roomMap['title'] as String? ?? 'Chat';
-                            roomType = 'direct';
-                            break;
-                          } else if (personEmail != null &&
-                              personEmailCached == personEmail) {
-                            roomId = roomMap['id'] as String?;
-                            roomTitle = roomMap['title'] as String? ?? 'Chat';
-                            roomType = 'direct';
-                            break;
-                          }
-
-                          if (participants != null) {
-                            for (final p in participants) {
-                              final pMap = Map<String, dynamic>.from(p);
-                              if ((personId != null &&
-                                      pMap['id'] == personId) ||
-                                  (personEmail != null &&
-                                      pMap['email'] == personEmail)) {
-                                roomId = roomMap['id'] as String?;
-                                roomTitle =
-                                    roomMap['title'] as String? ?? 'Chat';
-                                roomType = 'direct';
-                                break;
-                              }
-                            }
-                          }
-                        }
-                        if (roomId != null) break;
-                      }
+                  if (personEmail != null) {
+                    final webexApis = context.read<WebexApis>();
+                    final response = await webexApis.getRooms(
+                      type: 'direct',
+                      search: personEmail,
+                    );
+                    final items = response['items'] as List?;
+                    if (items != null && items.isNotEmpty) {
+                      final roomData = items.first as Map<String, dynamic>;
+                      roomId = roomData['id'] as String?;
+                      roomTitle = data['displayName'] as String? ??
+                          data['title'] as String? ??
+                          'Chat';
+                      roomType = 'direct';
                     }
                   }
                 }

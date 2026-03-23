@@ -202,5 +202,52 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
         }
       }
     });
+
+    on<SearchMessages>((event, emit) async {
+      if (state is! MessagesLoaded) return;
+
+      emit(MessagesSearching(event.query));
+
+      try {
+        final response = await webexApis.getMessages(
+          max: 50,
+          roomId: event.roomId,
+        );
+
+        if (response['items'] != null) {
+          final allMessages = (response['items'] as List)
+              .map((item) {
+                try {
+                  return Message.fromJson(item as Map<String, dynamic>);
+                } catch (e, st) {
+                  logger?.error(
+                    'Error parsing message during search',
+                    source: 'MessagesBloc',
+                    stackTrace: st,
+                  );
+                  return null;
+                }
+              })
+              .whereType<Message>()
+              .toList();
+
+          final filteredMessages = allMessages
+              .where((msg) =>
+                  msg.text != null &&
+                  msg.text!.toLowerCase().contains(event.query.toLowerCase()))
+              .toList();
+
+          emit(MessagesLoaded(
+            messages: filteredMessages,
+            hasMore: false,
+            isLoadingMore: false,
+          ));
+        }
+      } catch (e, st) {
+        logger?.error('Error searching messages',
+            source: 'MessagesBloc', stackTrace: st);
+        emit(MessagesError(e.toString()));
+      }
+    });
   }
 }

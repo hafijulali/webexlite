@@ -47,3 +47,12 @@ class MessagesError extends MessagesState {
   @override
   List<Object?> get props => [error];
 }
+
+class MessagesSearching extends MessagesState {
+  final String query;
+
+  const MessagesSearching(this.query);
+
+  @override
+  List<Object?> get props => [query];
+}
