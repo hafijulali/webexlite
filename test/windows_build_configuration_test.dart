@@ -1,11 +1,27 @@
 @TestOn('vm')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Windows permissions plugin does not request legacy coroutine mode', () {
+    final configFile = File('.dart_tool/package_config.json').absolute;
+    final config = jsonDecode(configFile.readAsStringSync()) as Map;
+    final packages = config['packages'] as List;
+    final plugin = packages.cast<Map>().singleWhere(
+        (package) => package['name'] == 'permission_handler_windows');
+    final root = configFile.uri.resolve('${plugin['rootUri']}/');
+    final cmake =
+        File.fromUri(root.resolve('windows/CMakeLists.txt')).readAsStringSync();
+    expect(cmake, isNot(contains('/await')),
+        reason: 'Legacy /await pulls in experimental/coroutine, rejected by '
+            'current Visual Studio. Use the upstream C++20 plugin fix.');
+    expect(cmake, contains('cxx_std_20'));
+  });
+
   test('Windows plugins can configure legacy Firebase policies with CMake 4',
       () async {
     ProcessResult version;
