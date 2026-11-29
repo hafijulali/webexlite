@@ -214,6 +214,7 @@ jobs:
         with:
           name: diagnostics-${{ matrix.platform }}
           path: .artifacts/releases/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
 
