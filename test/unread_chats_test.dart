@@ -1,0 +1,487 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:provider/provider.dart';
+import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/routes/messages/model.dart';
+import 'package:webexapis/routes/rooms/model.dart';
+import 'package:webexlite/core/services/local_unread.dart';
+import 'package:webexlite/core/services/background_sync.dart';
+import 'package:webexlite/core/theme/app_theme.dart';
+import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
+import 'package:webexlite/screens/rooms_page/rooms_page.dart';
+import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
+import 'package:webexlite/screens/messages_page/messages_page.dart';
+import 'package:webexlite/screens/home_page/home_page.dart';
+import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
+import 'package:webexlite/screens/calls_page/bloc/calls_bloc.dart';
+import 'package:webexlite/screens/meetings_page/bloc/meetings_bloc.dart';
+
+import 'local_unread_test.dart' show UnreadApi, unreadMessage, unreadRoom;
+
+class _ChatApi extends UnreadApi {
+  final events = StreamController<Map<String, dynamic>>.broadcast();
+  final roomMessages = <String, List<Message>>{};
+  final roomLoads = <String, int>{};
+  @override
+  Stream<Map<String, dynamic>> get mercuryMessages => events.stream;
+  @override
+  Future<Map<String, dynamic>> getMessages(
+      {int max = 10, String roomId = '', String? before, String? after}) async {
+    roomLoads.update(roomId, (count) => count + 1, ifAbsent: () => 1);
+    final messages = roomMessages[roomId];
+    if (messages == null) {
+      return super
+          .getMessages(max: max, roomId: roomId, before: before, after: after);
+    }
+    return {'items': messages.map((message) => message.toJson()).toList()};
+  }
+
+  @override
+  Future<Map<String, dynamic>> getRooms(
+          {String? teamId,
+          String? type,
+          String? sortBy,
+          int? max,
+          String? search}) async =>
+      {
+        'items': [
+          unreadRoom(3, title: 'Engineering space with a long title').toJson()
+        ],
+      };
+}
+
+void main() {
+  late Directory directory;
+  late _ChatApi api;
+  late LocalUnread unread;
+  late RoomsBloc rooms;
+  setUpAll(() async {
+    final font = Platform.environment['WEBEXLITE_CAPTURE_FONT'];
+    if (font != null) {
+      await (FontLoader('Roboto')
+            ..addFont(Future.value(
+                ByteData.sublistView(await File(font).readAsBytes()))))
+          .load();
+      final icons = File('${File(font).parent.path}/MaterialIcons-Regular.otf');
+      if (await icons.exists()) {
+        await (FontLoader('MaterialIcons')
+              ..addFont(Future.value(
+                  ByteData.sublistView(await icons.readAsBytes()))))
+            .load();
+      }
+    }
+  });
+  setUp(() async {
+    directory = await Directory.systemTemp.createTemp('webex-unread-widget-');
+    Hive.init(directory.path);
+    app.currentAccountGeneration = 0;
+    app.currentPageIndex = 0;
+    app.settingsDatabase = await Hive.openBox<dynamic>('settings');
+    app.favoritesDatabase = await Hive.openBox<dynamic>('favorites');
+    await app.favoritesDatabase!.put('r',
+        unreadRoom(3, title: 'Engineering space with a long title').toJson());
+    api = _ChatApi();
+    unread = LocalUnread(api: api);
+    await unread.observeRooms([unreadRoom(1)]);
+    api.messages = [unreadMessage(3), unreadMessage(2)];
+    await unread.observeRooms([unreadRoom(3)]);
+    rooms = RoomsBloc(webexApis: api)..add(const LoadRooms());
+    await rooms.stream.firstWhere((state) => state is RoomsLoaded);
+  });
+  tearDown(() async {
+    await rooms.close();
+    await api.events.close();
+    unread.dispose();
+    await Hive.close();
+    app.settingsDatabase = null;
+    app.favoritesDatabase = null;
+    await directory.delete(recursive: true);
+  });
+
+  Future<void> mount(WidgetTester tester,
+      {bool dark = false, bool favoritesOnly = false}) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(ChangeNotifierProvider<LocalUnread>.value(
+        value: unread,
+        child: Provider<WebexApis?>.value(
+            value: api,
+            child: BlocProvider<RoomsBloc>.value(
+                value: rooms,
+                child: BackgroundSyncScope(
+                    child: RepaintBoundary(
+                        key: const ValueKey('unread-capture'),
+                        child: MaterialApp(
+                            debugShowCheckedModeBanner: false,
+                            theme: AppTheme.light,
+                            darkTheme: AppTheme.dark,
+                            themeMode: dark ? ThemeMode.dark : ThemeMode.light,
+                            home: Scaffold(
+                                body: RoomsPage(
+                                    favoritesOnly: favoritesOnly,
+                                    onRoomSelected: (_) {})))))))));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> conversation(WidgetTester tester,
+      {bool active = true,
+      GlobalKey<NavigatorState>? navigator,
+      ValueNotifier<bool>? activity}) async {
+    await tester.pumpWidget(ChangeNotifierProvider<LocalUnread>.value(
+        value: unread,
+        child: Provider<WebexApis?>.value(
+            value: api,
+            child: BlocProvider<MessagesBloc>(
+                create: (_) => MessagesBloc(webexApis: api),
+                child: MaterialApp(
+                    navigatorKey: navigator,
+                    home: ValueListenableBuilder<bool>(
+                        valueListenable: activity ?? ValueNotifier(active),
+                        builder: (_, visible, __) => MessagesPage(
+                            roomId: 'r',
+                            roomTitle: 'Space',
+                            roomType: 'group',
+                            isActive: visible)))))));
+    await tester.pump();
+  }
+
+  testWidgets(
+      'saved favorite outside REST page baselines then verifies only targeted live and reconnect activity',
+      (tester) async {
+    final favorite = Room(
+        id: 'saved-room',
+        title: 'Saved elsewhere',
+        type: 'group',
+        creatorId: 'me',
+        created: '',
+        lastActivity: unreadRoom(1).lastActivity);
+    await tester.runAsync(
+        () => app.favoritesDatabase!.put(favorite.id, favorite.toJson()));
+    api.roomMessages[favorite.id] = [unreadMessage(1, room: favorite.id)];
+    await mount(tester, favoritesOnly: true);
+    await tester.runAsync(() async {
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Saved elsewhere'), findsOneWidget);
+    expect(api.roomLoads[favorite.id], 1,
+        reason:
+            'A favorite absent from REST page one still needs a first baseline');
+    expect(find.byKey(ValueKey('unread-${favorite.id}')), findsNothing);
+    final loadedRoomRequests = api.roomLoads['r'];
+    api.roomMessages[favorite.id] = [unreadMessage(2, room: favorite.id)];
+    api.events.add({
+      'data': {
+        'eventType': 'conversation.activity',
+        'activity': {
+          'target': {'id': 'unrelated-room'},
+          'verb': 'post'
+        }
+      }
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(api.roomLoads[favorite.id], 1,
+        reason: 'Unrelated messages must not fetch every favorite');
+    api.events.add({
+      'data': {
+        'eventType': 'conversation.activity',
+        'activity': {
+          'target': {'id': favorite.id},
+          'verb': 'post'
+        }
+      }
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('unread-${favorite.id}')), findsOneWidget);
+    expect(api.roomLoads[favorite.id], 2);
+    unread.acknowledgeRendered(
+        favorite.id, [unreadMessage(2, room: favorite.id)]);
+    api.roomMessages[favorite.id] = [unreadMessage(3, room: favorite.id)];
+    api.events.add({
+      'data': {'eventType': 'mercury.registration_status'}
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('unread-${favorite.id}')), findsOneWidget);
+    expect(api.roomLoads[favorite.id], 3);
+    expect(api.roomLoads['r'], loadedRoomRequests! + 1,
+        reason: 'Readiness verifies known rooms even with an unchanged hint');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  Future<void> home(WidgetTester tester, double width) async {
+    tester.view.physicalSize = Size(width, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(ChangeNotifierProvider<LocalUnread>.value(
+        value: unread,
+        child: Provider<WebexApis?>.value(
+            value: api,
+            child: MultiBlocProvider(
+                providers: [
+                  BlocProvider<RoomsBloc>.value(value: rooms),
+                  BlocProvider<SearchBloc>(
+                      create: (_) => SearchBloc(webexApis: api)),
+                  BlocProvider<CallsBloc>(
+                      create: (_) => CallsBloc(webexApis: api)),
+                  BlocProvider<MeetingsBloc>(
+                      create: (_) => MeetingsBloc(webexApis: api)),
+                ],
+                child: BackgroundSyncScope(
+                    child: MaterialApp(
+                        theme: AppTheme.light, home: const HomePage()))))));
+    await tester.pumpAndSettle();
+  }
+
+  for (final tab in ['Calls', 'Meetings']) {
+    testWidgets('real HomePage hidden $tab tab cannot acknowledge a late load',
+        (tester) async {
+      final held = Completer<Map<String, dynamic>>();
+      api.response = () => held.future;
+      await home(tester, 850);
+      await tester.tap(find.byKey(const ValueKey('room-r')));
+      await tester.pump();
+      await tester.tap(find.text(tab).last);
+      await tester.pump();
+      held.complete({
+        'items': [unreadMessage(3).toJson()]
+      });
+      await tester.pumpAndSettle();
+      expect(unread.hasUnread('r'), isTrue);
+      await tester.tap(find.text('Messages').last);
+      await tester.pumpAndSettle();
+      expect(unread.hasUnread('r'), isFalse);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+      'real mobile back hides conversation before late load and retains dot',
+      (tester) async {
+    final held = Completer<Map<String, dynamic>>();
+    api.response = () => held.future;
+    await home(tester, 390);
+    await tester.tap(find.byKey(const ValueKey('room-r')));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Back to messages'));
+    await tester.pump();
+    held.complete({
+      'items': [unreadMessage(3).toJson()]
+    });
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('unread-r')), findsOneWidget);
+    expect(unread.hasUnread('r'), isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'loading retains dot; successful visible messages acknowledge only their time',
+      (tester) async {
+    final held = Completer<Map<String, dynamic>>();
+    api.response = () => held.future;
+    await conversation(tester);
+    expect(unread.hasUnread('r'), isTrue);
+    held.complete({
+      'items': [unreadMessage(2).toJson()]
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Message 2'), findsOneWidget);
+    expect(unread.hasUnread('r'), isTrue,
+        reason: 'A stale rendered message cannot clear newer incoming time 3');
+    await tester.pumpWidget(const SizedBox.shrink());
+    api.response = null;
+    await conversation(tester);
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('failed message load retains unread', (tester) async {
+    api.response = () async => throw StateError('offline');
+    await conversation(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('Unable to load messages'), findsOneWidget);
+    expect(unread.hasUnread('r'), isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('hidden conversation retains unread after successful load',
+      (tester) async {
+    final activity = ValueNotifier(false);
+    addTearDown(activity.dispose);
+    await conversation(tester, activity: activity);
+    await tester.pumpAndSettle();
+    expect(find.text('Message 3'), findsOneWidget);
+    expect(unread.hasUnread('r'), isTrue);
+    activity.value = true;
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('resume refreshes the open conversation without Mercury events',
+      (tester) async {
+    await conversation(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('Message 4'), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    api.messages = [unreadMessage(4)];
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Message 4'), findsOneWidget);
+    expect(unread.hasUnread('r'), isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('background and covering route retain unread until visible again',
+      (tester) async {
+    final held = Completer<Map<String, dynamic>>();
+    api.response = () => held.future;
+    final navigator = GlobalKey<NavigatorState>();
+    await conversation(tester, navigator: navigator);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    held.complete({
+      'items': [unreadMessage(3).toJson()]
+    });
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isTrue);
+    unawaited(navigator.currentState!.push(MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('Covering settings')))));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isTrue);
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'filtered search does not acknowledge unread even when made active',
+      (tester) async {
+    final activity = ValueNotifier(false);
+    addTearDown(activity.dispose);
+    await conversation(tester, activity: activity);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Search conversation'));
+    await tester.pumpAndSettle();
+    final field = find.widgetWithText(TextField, 'Search this conversation');
+    await tester.enterText(field, 'Message 3');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    activity.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('Message 3'), findsWidgets);
+    expect(unread.hasUnread('r'), isTrue);
+    final loads = api.roomLoads['r'];
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(api.roomLoads['r'], loads,
+        reason: 'Resume preserves the active user search');
+    expect(unread.hasUnread('r'), isTrue);
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+    expect(unread.hasUnread('r'), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final dark in [false, true]) {
+    for (final favorites in [false, true]) {
+      testWidgets(
+          'accessible trailing unread dot, dark=$dark favorites=$favorites',
+          (tester) async {
+        await mount(tester, dark: dark, favoritesOnly: favorites);
+        final semantics = tester.ensureSemantics();
+        expect(find.bySemanticsLabel('Unread messages'), findsOneWidget);
+        final dot = find.byKey(const ValueKey('unread-r'));
+        expect(dot, findsOneWidget);
+        expect(tester.getSize(dot), const Size(8, 8));
+        final room = find.byKey(const ValueKey('room-r'));
+        expect(tester.getRect(dot).right, lessThan(tester.getRect(room).right));
+        expect(find.byIcon(Icons.star_rounded), findsNothing);
+        final container = tester.widget<Container>(dot);
+        final context = tester.element(dot);
+        expect((container.decoration! as BoxDecoration).color,
+            Theme.of(context).colorScheme.primary);
+        expect(tester.takeException(), isNull);
+        unread.acknowledgeRendered('r', [unreadMessage(3)]);
+        await tester.pump();
+        expect(dot, findsNothing);
+        expect(find.bySemanticsLabel('Unread messages'), findsNothing);
+        semantics.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
+
+  testWidgets('capture actual narrow unread light and dark inbox rows',
+      (tester) async {
+    final output =
+        Directory(Platform.environment['WEBEXLITE_UNREAD_CAPTURE_DIR']!);
+    await tester.runAsync(() => output.create(recursive: true));
+    for (final dark in [false, true]) {
+      await mount(tester, dark: dark);
+      expect(find.byKey(const ValueKey('unread-r')), findsOneWidget);
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(const ValueKey('unread-capture')));
+      await tester.runAsync(() async {
+        final rendered = await boundary.toImage(pixelRatio: 1);
+        final bytes = await rendered.toByteData(format: ui.ImageByteFormat.png);
+        await File('${output.path}/unread-${dark ? 'dark' : 'light'}.png')
+            .writeAsBytes(bytes!.buffer.asUint8List());
+        rendered.dispose();
+      });
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  }, skip: Platform.environment['WEBEXLITE_UNREAD_CAPTURE_DIR'] == null);
+}

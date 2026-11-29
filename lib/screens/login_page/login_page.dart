@@ -3,245 +3,377 @@ import 'dart:async';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:packer/navigation/navigate.dart';
-import 'package:pkce/pkce.dart';
-import 'package:webexapis/webexapis.dart';
-import 'package:packer/widgets/app_bar.dart';
 import 'package:webexlite/core/constants/constants.dart';
-import 'package:webexlite/core/constants/oauth.dart';
-import '../../init.dart';
+import 'package:webexlite/custom/widgets/staged_session_transfer.dart';
+import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
 
+import 'login_controller.dart';
+import 'login_gateway.dart';
 import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
 
+// Never expose the developer shortcut in profile or release builds.
+const _developerBackupEnabled = kDebugMode &&
+    bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true);
+
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
+  const LoginPage({super.key, this.controller});
+
+  /// An external controller owns its own lifecycle and callback delivery.
+  final LoginController? controller;
 
   @override
   State<LoginPage> createState() => _LoginPageState();
 }
 
 class _LoginPageState extends State<LoginPage> {
-  final TextEditingController codeController = TextEditingController();
-  late final WebexApis webexApis;
-  final _appLinks = AppLinks();
+  late final LoginController _controller;
   StreamSubscription<Uri>? _linkSubscription;
-  PkcePair? _pkcePair;
+  bool _navigated = false;
+  bool _backupOpen = false;
+  int _logoTaps = 0;
+  Timer? _logoTapReset;
 
   @override
   void initState() {
     super.initState();
-    webexApis = WebexApis(
-      clientId: dotenv.env['CLIENT_ID'],
-      clientSecret: dotenv.env['CLIENT_SECRET'],
-    );
-
-    if (kIsWeb) {
-      final uri = WebHelper.getCurrentUri();
-      logger?.debug("initState - current URL: $uri", source: 'LoginPage');
-      if (uri.queryParameters.containsKey('code')) {
-        final code = uri.queryParameters['code'];
-        codeController.text = code!;
-        logger?.debug(
-          "Code parameter found in URL: $code",
-          source: 'LoginPage',
+    _controller = widget.controller ??
+        LoginController(
+          gateway: WebexLoginGateway(),
         );
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _exchangeCodeForToken();
-        });
-      }
-    } else {
-      _initDeepLinks();
+    _controller.addListener(_onChanged);
+    if (widget.controller == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (kIsWeb) {
+          final uri = WebHelper.getCurrentUri();
+          // Do not leave even a stale/unverified authorization code in browser
+          // history. Validation still uses this captured URI and persisted state.
+          if (uri.queryParameters.containsKey('code') ||
+              uri.queryParameters.containsKey('error')) {
+            WebHelper.clearOAuthCallback();
+          }
+          unawaited(_receiveCallback(uri));
+        } else {
+          unawaited(_listenForDeepLinks());
+        }
+      });
+    }
+  }
+
+  Future<void> _listenForDeepLinks() async {
+    final links = AppLinks();
+    _linkSubscription = links.uriLinkStream.listen(
+      (uri) => unawaited(_receiveCallback(uri)),
+      onError: (_) {/* A fresh sign-in remains available. */},
+    );
+    try {
+      final initial = await links.getInitialLink();
+      if (mounted && initial != null) await _receiveCallback(initial);
+    } catch (_) {/* A missing initial link is normal. */}
+  }
+
+  Future<void> _receiveCallback(Uri uri) async {
+    // A restore and a fresh OAuth exchange must not publish competing accounts.
+    if (_backupOpen) return;
+    await _controller.handleCallback(uri);
+  }
+
+  void _tapLogo() {
+    if (!_developerBackupEnabled || _backupOpen || !_controller.canBegin) {
+      return;
+    }
+    _logoTapReset?.cancel();
+    if (++_logoTaps < 7) {
+      _logoTapReset = Timer(const Duration(seconds: 3), () => _logoTaps = 0);
+      return;
+    }
+    _logoTaps = 0;
+    unawaited(_openBackup());
+  }
+
+  Future<void> _openBackup() async {
+    if (!_developerBackupEnabled) return;
+    setState(() => _backupOpen = true);
+    try {
+      await showDatabaseBackupDialog(context);
+    } finally {
+      if (mounted) setState(() => _backupOpen = false);
+    }
+  }
+
+  void _onChanged() {
+    if (!mounted) return;
+    setState(() {});
+    if (_controller.phase == LoginPhase.success &&
+        !_navigated &&
+        widget.controller == null) {
+      _navigated = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (kIsWeb) {
+          WebHelper.reload();
+        } else {
+          Navigator.of(context)
+              .pushNamedAndRemoveUntil(Constants().homePageRoute, (_) => false);
+        }
+      });
     }
   }
 
   @override
   void dispose() {
-    if (!kIsWeb) {
-      _linkSubscription?.cancel();
-    }
+    _logoTapReset?.cancel();
+    _linkSubscription?.cancel();
+    _controller.removeListener(_onChanged);
+    if (widget.controller == null) _controller.dispose();
     super.dispose();
-  }
-
-  void _initDeepLinks() {
-    _linkSubscription = _appLinks.uriLinkStream.listen((uri) {
-      _handleUri(uri);
-    });
-  }
-
-  void _handleUri(Uri uri) {
-    logger?.debug("_handleUri called with URI: $uri", source: 'LoginPage');
-    logger?.debug("URI scheme: ${uri.scheme}", source: 'LoginPage');
-    logger?.debug("URI host: ${uri.host}", source: 'LoginPage');
-    logger?.debug("URI port: ${uri.port}", source: 'LoginPage');
-    logger?.debug("URI path: ${uri.path}", source: 'LoginPage');
-    logger?.debug("URI query: ${uri.query}", source: 'LoginPage');
-    logger?.debug(
-      "URI query parameters: ${uri.queryParameters}",
-      source: 'LoginPage',
-    );
-    if (uri.queryParameters.containsKey('code')) {
-      final code = uri.queryParameters['code'];
-      codeController.text = code!;
-      logger?.debug("Code parameter found: $code", source: 'LoginPage');
-      _exchangeCodeForToken();
-    } else {
-      logger?.debug("Code parameter NOT found in URI.", source: 'LoginPage');
-    }
   }
 
   @override
   Widget build(BuildContext context) {
-    logger?.debug("Building", source: 'LoginPage');
-    return Scaffold(
-      appBar: PackerAppBar(
-        center: const Text('Login'),
-        actions: <IconButton>[
-          IconButton(
-            onPressed: () {},
-            icon: const Icon(Icons.refresh_outlined),
-          ),
-        ],
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
+    final colors = Theme.of(context).colorScheme;
+    return StagedSessionTransfer(
+        signedIn: false,
+        enabled: _controller.canBegin && !_backupOpen,
+        child: AbsorbPointer(
+            absorbing: _backupOpen,
+            child: Scaffold(
+              backgroundColor: colors.surfaceContainerLowest,
+              body: SafeArea(
+                child: LayoutBuilder(builder: (context, constraints) {
+                  final wide = constraints.maxWidth >= 900;
+                  return SingleChildScrollView(
+                    padding: EdgeInsets.all(wide ? 48 : 24),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                          minHeight: (constraints.maxHeight - (wide ? 96 : 48))
+                              .clamp(0, double.infinity)),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 1080),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: colors.surface,
+                              borderRadius: BorderRadius.circular(28),
+                              border: Border.all(
+                                  color: colors.outlineVariant
+                                      .withValues(alpha: .7)),
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(27),
+                              child: wide
+                                  ? IntrinsicHeight(
+                                      child: Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                          Expanded(child: _story(context)),
+                                          Expanded(
+                                              child: Padding(
+                                                  padding:
+                                                      const EdgeInsets.all(48),
+                                                  child: _signIn(context))),
+                                        ]))
+                                  : Padding(
+                                      padding: const EdgeInsets.all(24),
+                                      child: _signIn(context)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ),
+            )));
+  }
+
+  Widget _brand(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Row(children: [
+      GestureDetector(
+          onTap: _developerBackupEnabled ? _tapLogo : null,
+          behavior: HitTestBehavior.opaque,
+          child: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+                color: colors.primary, borderRadius: BorderRadius.circular(13)),
+            child: Icon(Icons.forum_rounded, size: 23, color: colors.onPrimary),
+          )),
+      const SizedBox(width: 11),
+      Flexible(
+          child: Text('WebexLite',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -.5))),
+    ]);
+  }
+
+  Widget _story(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(48),
+      color: colors.primaryContainer.withValues(alpha: .45),
+      child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisAlignment: MainAxisAlignment.center,
-          children: _formElements(context),
-        ),
-      ),
+          children: [
+            _brand(context),
+            const SizedBox(height: 64),
+            Text('Your conversations.\nA lighter workspace.',
+                style: theme.textTheme.displaySmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    height: 1.15,
+                    letterSpacing: -1.3)),
+            const SizedBox(height: 22),
+            Text(
+                'Messages, spaces, and the people you work with. A focused home for your Webex conversations.',
+                style: theme.textTheme.bodyLarge
+                    ?.copyWith(color: colors.onSurfaceVariant, height: 1.7)),
+            const SizedBox(height: 48),
+            Wrap(spacing: 10, runSpacing: 10, children: [
+              _feature(
+                  context, Icons.chat_bubble_outline_rounded, 'Stay connected'),
+              _feature(context, Icons.bolt_rounded, 'Keep it simple'),
+            ]),
+          ]),
     );
   }
 
-  Widget _action(BuildContext context, String text) {
-    return ElevatedButton(
-      onPressed: () async {
-        logger?.debug("action pressed - $text", source: 'LoginPage');
-        await _launchAuthorizationUrl();
-      },
-      child: Text(text),
+  Widget _feature(BuildContext context, IconData icon, String label) {
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: .65),
+          borderRadius: BorderRadius.circular(20)),
+      child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, size: 16, color: colors.primary),
+            const SizedBox(width: 7),
+            Text(label, style: Theme.of(context).textTheme.labelMedium),
+          ])),
     );
   }
 
-  ElevatedButton _cancel(BuildContext context) {
-    return ElevatedButton(
-      child: const Text('SKIP'),
-      onPressed: () async {
-        logger?.debug("skip pressed", source: 'LoginPage');
-        safePushNamed(context, Constants().homePageRoute);
-      },
-    );
-  }
-
-  List<Widget> _formElements(BuildContext context) {
-    return <Widget>[
-      Form(child: Column(children: _inputFields(context))),
-      Row(children: _inputButtons(context)),
-    ];
-  }
-
-  List<Widget> _inputButtons(BuildContext context) {
-    return <Widget>[
-      _action(context, 'SIGNIN'),
-      const SizedBox(width: 16),
-      const SizedBox(width: 16),
-      _cancel(context),
-    ];
-  }
-
-  List<Widget> _inputFields(BuildContext context) {
-    return <Widget>[_codeField(), const SizedBox(height: 16), _submitButton()];
-  }
-
-  TextFormField _codeField() {
-    return TextFormField(
-      decoration: const InputDecoration(
-        labelText: 'Authorization Code',
-        border: OutlineInputBorder(),
-      ),
-      controller: codeController,
-    );
-  }
-
-  ElevatedButton _submitButton() {
-    return ElevatedButton(
-      onPressed: () async {
-        await _exchangeCodeForToken();
-      },
-      child: const Text('SUBMIT CODE'),
-    );
-  }
-
-  Future<void> _launchAuthorizationUrl() async {
-    logger?.debug("_launchAuthorizationUrl called", source: 'LoginPage');
-    final scopes = [
-      'spark:people_read',
-      'spark:people_write',
-      'spark:rooms_write',
-      'spark:messages_read',
-      'spark-compliance:rooms_read',
-      'spark-compliance:team_memberships_write',
-      'spark:kms',
-      'spark:rooms_read',
-      'spark-admin:messages_read',
-      'spark:messages_write',
-      'spark-compliance:teams_read',
-      'spark:teams_read',
-      'spark-compliance:messages_read',
-      'meeting:schedules_write',
-      'meeting:schedules_read',
-    ];
-    _pkcePair = webexApis.generatePKCEPair();
-    await settingsDatabase?.put('code_verifier', _pkcePair!.codeVerifier);
-    await webexApis.launchAuthorizationUrl(
-      redirectUri: OAuthConstants.getRedirectUri(),
-      state: 'set_state_here',
-      scopes: scopes,
-      codeChallenge: _pkcePair!.codeChallenge,
-    );
-  }
-
-  Future<void> _exchangeCodeForToken() async {
-    logger?.debug("_exchangeCodeForToken called", source: 'LoginPage');
-    try {
-      final codeVerifier = await settingsDatabase?.get('code_verifier');
-      logger?.debug("codeVerifier from db: $codeVerifier", source: 'LoginPage');
-      final newToken = await webexApis.exchangeCodeForToken(
-        code: codeController.text,
-        redirectUri: OAuthConstants.getRedirectUri(),
-        codeVerifier: codeVerifier,
-      );
-      logger?.debug("newToken received: $newToken", source: 'LoginPage');
-
-      token = newToken;
-      accessToken = newToken.accessToken;
-      if (token != null) {
-        logger?.debug("Saving token with key: Token", source: 'LoginPage');
-        logger?.debug(
-          "Token content to save: ${token!.toJson()}",
-          source: 'LoginPage',
-        );
-        await settingsDatabase?.put(
-          Constants().tokenSettingsKey,
-          token!.toJson(),
-        );
-        logger?.debug(
-          "LoginPage: Token saved to settingsDatabase. Key: ${Constants().tokenSettingsKey}, Value: ${token!.toJson()}",
-        );
-      }
-
-      if (!mounted) return;
-      logger?.debug("Navigating to HomePage.", source: 'LoginPage');
-      if (kIsWeb) {
-        WebHelper.reload();
-      } else {
-        Navigator.of(context).pushNamedAndRemoveUntil(
-          Constants().homePageRoute,
-          (route) => false,
-        );
-      }
-    } catch (e) {
-      logger?.error('Error exchanging code for token: $e', source: 'LoginPage');
-    }
+  Widget _signIn(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final phase = _controller.phase;
+    final pending = phase == LoginPhase.signingIn ||
+        phase == LoginPhase.exchanging ||
+        phase == LoginPhase.success;
+    final heading = switch (phase) {
+      LoginPhase.signingIn => 'Waiting for Webex…',
+      LoginPhase.exchanging => 'Completing sign-in…',
+      LoginPhase.success => 'Loading your workspace…',
+      _ => 'Welcome to WebexLite',
+    };
+    final detail = switch (phase) {
+      LoginPhase.signingIn =>
+        'Complete sign-in with Webex. Your workspace will be ready when you return.',
+      LoginPhase.exchanging =>
+        'Finishing your Webex sign-in. This can take a moment.',
+      LoginPhase.success =>
+        'You’re signed in. Bringing your conversations together.',
+      _ => 'Sign in with your Webex account to get started.',
+    };
+    return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (MediaQuery.sizeOf(context).width < 900) ...[
+            _brand(context),
+            const SizedBox(height: 48)
+          ],
+          Text('A LITTLE LESS NOISE',
+              style: theme.textTheme.labelSmall?.copyWith(
+                  color: colors.primary,
+                  letterSpacing: 1.8,
+                  fontWeight: FontWeight.w700)),
+          const SizedBox(height: 14),
+          Text(heading,
+              style: theme.textTheme.headlineMedium
+                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -.8)),
+          const SizedBox(height: 14),
+          Text(detail,
+              style: theme.textTheme.bodyLarge
+                  ?.copyWith(color: colors.onSurfaceVariant, height: 1.6)),
+          const SizedBox(height: 32),
+          if (_controller.message != null) ...[
+            Semantics(
+                liveRegion: true,
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                      color: colors.errorContainer,
+                      borderRadius: BorderRadius.circular(14)),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(Icons.info_outline_rounded,
+                            color: colors.onErrorContainer, size: 22),
+                        const SizedBox(height: 8),
+                        Text(_controller.message!,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                                color: colors.onErrorContainer, height: 1.5)),
+                      ]),
+                )),
+            const SizedBox(height: 20),
+          ],
+          SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: _controller.canBegin
+                    ? () => unawaited(_controller.begin())
+                    : null,
+                style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 20, vertical: 18),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12))),
+                child:
+                    Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  if (pending) ...[
+                    SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: colors.onSurfaceVariant)),
+                    const SizedBox(width: 12)
+                  ],
+                  Flexible(
+                      child: Text(
+                          phase == LoginPhase.error
+                              ? 'Start a fresh sign-in'
+                              : pending
+                                  ? 'Signing in…'
+                                  : 'Continue with Webex',
+                          textAlign: TextAlign.center)),
+                  if (!pending) ...[
+                    const SizedBox(width: 12),
+                    const Icon(Icons.arrow_forward_rounded, size: 19)
+                  ],
+                ]),
+              )),
+          if (phase == LoginPhase.signingIn) ...[
+            const SizedBox(height: 8),
+            Center(
+                child: TextButton(
+                    onPressed: _controller.canCancel
+                        ? () => unawaited(_controller.cancel())
+                        : null,
+                    child: const Text('Cancel sign-in'))),
+          ],
+          const SizedBox(height: 32),
+          Divider(color: colors.outlineVariant),
+          const SizedBox(height: 16),
+          Text('Your conversations, with room to focus.',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant)),
+        ]);
   }
 }

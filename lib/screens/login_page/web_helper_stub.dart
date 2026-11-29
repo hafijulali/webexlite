@@ -1,4 +1,5 @@
 class WebHelper {
+  static void clearOAuthCallback() {}
   static Uri getCurrentUri() {
     throw UnimplementedError(
         'WebHelper.getCurrentUri is only available on web');

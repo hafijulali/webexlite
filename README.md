@@ -1,91 +1,31 @@
 # WebexLite
 
-A lightweight and performant Flutter implementation of a Webex client, focusing on core functionalities and an optimized user experience. This application leverages the `webexapis` Flutter package for seamless integration with Webex services.
+A lightweight Webex client focused on messaging, spaces and an adaptive workspace
+for phones and larger screens.
 
 ## Features
 
-* **Real-time Messaging**: Send and receive messages in Webex spaces.
-* **Space Management**: View and interact with your Webex spaces.
-* **User Authentication**: Secure login via Webex.
-* **Performance-focused**: Designed for speed and efficiency.
+- Send and receive messages in Webex spaces.
+- Browse conversations and keep local favorites close at hand.
+- See local unread indicators and refresh conversations when reconnecting.
+- View meetings and recent Webex Calling history, subject to account access.
+- Switch between light and dark themes, with split-pane conversations on larger
+  screens and full-screen chat on phones.
 
-## Technologies Used
+Right-click or long-press a conversation to add or remove a favorite.
 
-* **Flutter**: UI toolkit for building natively compiled applications for mobile, web, and desktop from a single codebase.
-* **Dart**: Programming language optimized for client-side development.
-* **webexapis**: A custom Flutter package for interacting with Webex APIs.
+## Availability
 
-## Getting Started
+The project targets Android, iOS, macOS, Windows, Linux and web. Availability and
+sign-in capabilities depend on the platform and Webex account.
 
-Follow these instructions to get a copy of the project up and running on your local machine for development and testing purposes.
+Updates synchronize while the app is running, not after it has been closed.
+Unread indicators and favorites are local to this app; unread indicators do not
+change Webex read receipts. Recent call history requires a compatible Webex
+Calling account and is not the Webex App's full conversation-call history.
 
-### Prerequisites
-
-* Flutter SDK (stable channel recommended)
-* Dart SDK
-
-### Environment Variables
-
-This project uses environment variables for sensitive information like API keys. Create a `.env` file in the root of the project with the following content:
-
-```
-WEBEX_CLIENT_ID=your_webex_client_id
-WEBEX_CLIENT_SECRET=your_webex_client_secret
-```
-
-### Installation
-
-1. **Clone the repository:**
-
-    ```bash
-    git clone https://gitlab.com/hafijulali/webexlite.git
-    cd webexlite
-    ```
-
-2. **Install dependencies:**
-
-    ```bash
-    flutter pub get
-    ```
-
-### Running the App
-
-To run the application on a connected device or emulator:
-
-```bash
-flutter run
-```
-
-### Running Tests
-
-To run all tests:
-
-```bash
-flutter test
-```
-
-To run a specific test file:
-
-```bash
-flutter test test/widget_test.dart
-```
-
-## Project Structure
-
-The core application logic and UI components are located in the `lib/` directory:
-
-* `lib/main.dart`: The entry point of the application.
-* `lib/app_shell.dart`: Defines the main application shell and navigation.
-* `lib/init.dart`: Handles application initialization tasks.
-* `lib/core/`: Contains core utilities, constants, and services.
-* `lib/custom/`: Custom widgets and navigation components.
-* `lib/screens/`: Individual feature screens (e.g., `home_page`, `messages_page`, `login_page`).
-* `lib/storage/`: Data storage and persistence logic.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit pull requests or open issues.
+[Developer documentation](docs/development.md)
 
 ## License
 
-This project is licensed under the terms of the [LICENSE](LICENSE) file.
+See [LICENSE](LICENSE).

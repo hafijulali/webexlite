@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Referenced by name across the Dart/native plugin boundary. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/res_notification_icon" />

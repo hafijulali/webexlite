@@ -1,35 +1,25 @@
 import 'package:flutter/material.dart';
-import 'package:packer/utils/theme_utils.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:packer/widgets/scaffold_key.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
-import 'package:awesome_notifications/awesome_notifications.dart';
 
 import 'app_shell.dart';
 import 'init.dart';
 import 'screens/login_page/login_page.dart';
 import 'core/constants/constants.dart';
-import 'package:webexapis/core/apicontract.dart';
+import 'core/theme/app_theme.dart';
+import 'custom/widgets/staged_session_transfer.dart';
+
+Future<void> configureContextMenus() async {
+  if (kIsWeb) await BrowserContextMenu.disableContextMenu();
+}
 
 Future<dynamic> main() async {
   await initApp();
+  await configureContextMenus();
   final initialWebexApis = await initServices();
-
-  AwesomeNotifications().initialize(
-    // set the icon to null if you want to use the default app icon
-    null,
-    [
-      NotificationChannel(
-        channelGroupKey: 'basic_test',
-        channelKey: 'basic_channel',
-        channelName: 'Basic notifications',
-        channelDescription: 'Notification channel for basic tests',
-        defaultColor: Color(0xFF9D50F3),
-        ledColor: Colors.white,
-      )
-    ],
-    debug: true,
-  );
 
   logger?.debug(
       'before runApp - settingsDatabase is null: ${settingsDatabase == null}',
@@ -41,18 +31,9 @@ Future<dynamic> main() async {
               ?.watch(key: Constants().tokenSettingsKey)
               .asyncExpand((event) async* {
             logger?.debug(
-                'StreamBuilder - event received: ${event.value != null ? "token changed" : "token removed"}',
+                'StreamBuilder - event received: ${!event.deleted && event.value != null ? "token changed" : "token removed"}',
                 source: 'main');
-            if (event.value != null) {
-              final storedToken = Map<String, dynamic>.from(event.value);
-              token = Token.fromStorage(storedToken);
-              accessToken = token!.accessToken;
-              yield await initServices();
-            } else {
-              token = null;
-              accessToken = null;
-              yield null;
-            }
+            yield await applyStoredTokenChange(event);
           }) ??
           Stream.value(
               null), // Provide a default stream if settingsDatabase is null
@@ -63,15 +44,21 @@ Future<dynamic> main() async {
             source: 'main');
 
         if (currentWebexApis != null) {
-          return Provider<WebexApis?>(
-            create: (_) => currentWebexApis,
+          return Provider<WebexApis?>.value(
+            value: currentWebexApis,
             child: const MyApp(),
           );
         } else {
-          return MaterialApp(
-            scaffoldMessengerKey: rootScaffoldMessengerKey,
-            home: const LoginPage(),
-            theme: getTheme(appThemeNotifier.value),
+          return ValueListenableBuilder<String>(
+            valueListenable: appThemeNotifier,
+            builder: (context, setting, _) => MaterialApp(
+              debugShowCheckedModeBanner: false,
+              scaffoldMessengerKey: rootScaffoldMessengerKey,
+              home: const LoginPage(),
+              theme: AppTheme.lightFor(setting),
+              darkTheme: AppTheme.darkFor(setting),
+              themeMode: AppTheme.modeFor(setting),
+            ),
           );
         }
       },
@@ -88,10 +75,13 @@ class MyApp extends StatelessWidget {
       valueListenable: appThemeNotifier,
       builder: (context, themeMode, _) {
         return MaterialApp(
+          debugShowCheckedModeBanner: false,
           scaffoldMessengerKey: rootScaffoldMessengerKey,
-          home: const AppShell(),
+          home: const StagedSessionTransfer(signedIn: true, child: AppShell()),
           routes: routes,
-          theme: getTheme(themeMode),
+          theme: AppTheme.lightFor(themeMode),
+          darkTheme: AppTheme.darkFor(themeMode),
+          themeMode: AppTheme.modeFor(themeMode),
         );
       },
     );

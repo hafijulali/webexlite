@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:webexapis/core/apiexception.dart';
+import 'package:webexapis/routes/calls/api.dart';
 import 'package:webexapis/routes/calls/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
@@ -12,145 +14,77 @@ import 'calls_state.dart';
 class CallsBloc extends Bloc<CallsEvent, CallsState> {
   final WebexApis webexApis;
   Timer? _timer;
+  int _generation = 0;
 
   CallsBloc({required this.webexApis}) : super(CallsInitial()) {
     final cacheExpiryTime = settingsDatabase
             ?.get(Constants().cacheExpiryTimeSettingsKey, defaultValue: 60) ??
         60;
-    _timer = Timer.periodic(Duration(minutes: cacheExpiryTime), (timer) {
-      logger?.debug('Cache expired, forcing refresh', source: 'CallsBloc');
+    _timer = Timer.periodic(Duration(minutes: cacheExpiryTime), (_) {
       add(const LoadCalls(forceRefresh: true));
     });
 
     on<LoadCalls>((event, emit) async {
+      final generation = ++_generation;
       if (!event.forceRefresh) {
         try {
-          final cachedItems = callsDatabase?.get('calls');
-          if (cachedItems != null) {
-            final calls = (cachedItems as List)
-                .map((item) {
-                  try {
-                    return Call.fromJson(Map<String, dynamic>.from(item));
-                  } catch (e, st) {
-                    logger?.error(
-                      'Error parsing cached call',
-                      source: 'CallsBloc',
-                      stackTrace: st,
-                      extra: {'json_data': item},
-                      tags: {'parsing_context': 'cached_call'},
-                    );
-                    return null;
-                  }
-                })
-                .whereType<Call>()
-                .toList();
-            emit(CallsLoaded(calls: calls, hasMore: false));
+          final items = callsDatabase?.get('calls');
+          final cachedAt = callsDatabase?.get('calls_cached_at') as int?;
+          if (items is List &&
+              callsDatabase?.get('calls_history_schema') == 1 &&
+              cachedAt != null &&
+              DateTime.now().millisecondsSinceEpoch - cachedAt <
+                  Duration(minutes: cacheExpiryTime).inMilliseconds) {
+            emit(CallsLoaded(calls: _parseCalls(items), hasMore: false));
             return;
           }
         } catch (e, st) {
-          logger?.error('Failed to load calls from cache',
+          logger?.error('Failed to read call history cache',
               source: 'CallsBloc', stackTrace: st);
         }
       }
 
       emit(CallsLoading());
-
       try {
-        final response = await webexApis.getCalls(max: maxItems);
-        if (response['items'] != null) {
-          final calls = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Call.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing API call',
-                    source: 'CallsBloc',
-                    stackTrace: st,
-                    extra: {'json_data': item},
-                    tags: {'parsing_context': 'api_call'},
-                  );
-                  return null;
-                }
-              })
-              .whereType<Call>()
-              .toList();
-          await callsDatabase?.put('calls', response['items']);
-          emit(CallsLoaded(
-            calls: calls,
-            hasMore: calls.length >= maxItems,
-          ));
-        } else {
-          emit(CallsError(
-              response['message'] as String? ?? 'Failed to load calls.'));
+        final response = await webexApis.getCalls();
+        if (emit.isDone || generation != _generation) return;
+        final items = response['items'];
+        if (items is! List) {
+          throw const FormatException('Missing call history records');
         }
+        final calls = _parseCalls(items)
+          ..sort((a, b) => (b.created ?? DateTime(1970))
+              .compareTo(a.created ?? DateTime(1970)));
+        await callsDatabase?.putAll({
+          'calls': calls.map((call) => call.toJson()).toList(),
+          'calls_cached_at': DateTime.now().millisecondsSinceEpoch,
+          'calls_history_schema': 1,
+        });
+        if (emit.isDone || generation != _generation) return;
+        emit(CallsLoaded(calls: calls, hasMore: false));
       } catch (e, st) {
-        logger?.error('Error during API call',
+        logger?.error('Could not load call history',
             source: 'CallsBloc', stackTrace: st);
-        emit(CallsError(e.toString()));
-      }
-    });
-
-    on<LoadMoreCalls>((event, emit) async {
-      if (state is! CallsLoaded) return;
-      final currentState = state as CallsLoaded;
-
-      if (!currentState.hasMore || currentState.isLoadingMore) return;
-
-      emit(currentState.copyWith(isLoadingMore: true));
-
-      try {
-        final lastCall =
-            currentState.calls.isNotEmpty ? currentState.calls.last : null;
-
-        final response = await webexApis.getCalls(
-          max: maxItems,
-          before: lastCall?.created?.toIso8601String(),
-        );
-
-        if (response['items'] != null) {
-          final newCalls = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Call.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing API call (load more)',
-                    source: 'CallsBloc',
-                    stackTrace: st,
-                    extra: {'json_data': item},
-                    tags: {'parsing_context': 'api_call'},
-                  );
-                  return null;
-                }
-              })
-              .whereType<Call>()
-              .toList();
-
-          // Skip duplicates
-          final filteredNewCalls = <Call>[];
-          for (final call in newCalls) {
-            if (currentState.calls.any((c) => c.id == call.id)) {
-              continue;
-            }
-            filteredNewCalls.add(call);
-          }
-
-          final allCalls = [...currentState.calls, ...filteredNewCalls];
-          emit(CallsLoaded(
-            calls: allCalls,
-            hasMore: filteredNewCalls.length >= maxItems,
-            isLoadingMore: false,
-          ));
+        if (!emit.isDone && generation == _generation) {
+          emit(e is CallHistoryAuthorizationException
+              ? CallsError(e.message,
+                  title: 'Call history access not authorized',
+                  retryLabel: 'Check access again')
+              : CallsError(e is ApiException
+                  ? e.message
+                  : 'Could not load call history. Please try again.'));
         }
-      } catch (e, st) {
-        logger?.error('Error loading more calls',
-            source: 'CallsBloc',
-            stackTrace: st,
-            extra: {'error': e.toString()});
-        emit(currentState.copyWith(isLoadingMore: false));
       }
     });
+
+    // Kept for existing callers; recent call history is not paginated.
+    on<LoadMoreCalls>((event, emit) {});
+  }
+
+  List<Call> _parseCalls(List<dynamic> items) {
+    return items
+        .map((item) => Call.fromJson(Map<String, dynamic>.from(item as Map)))
+        .toList();
   }
 
   @override

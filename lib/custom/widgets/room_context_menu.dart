@@ -48,7 +48,10 @@ class RoomContextMenu {
     showContextMenu(
       context,
       items: items,
-      details: details,
+      details: LongPressStartDetails(
+        globalPosition: details.globalPosition,
+        localPosition: details.localPosition,
+      ),
     );
   }
 }

@@ -12,6 +12,8 @@ import 'meetings_state.dart';
 class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   final WebexApis webexApis;
   Timer? _timer;
+  int _generation = 0;
+  final _visitedPageLinks = <String>{};
 
   MeetingsBloc({required this.webexApis}) : super(MeetingsInitial()) {
     final cacheExpiryTime = settingsDatabase
@@ -23,11 +25,18 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
     });
 
     on<LoadMeetings>((event, emit) async {
+      final generation = ++_generation;
+      _visitedPageLinks.clear();
       if (!event.forceRefresh) {
         try {
           final cachedItems = meetingsDatabase?.get('meetings');
-          if (cachedItems != null) {
-            final meetings = (cachedItems as List)
+          final cachedAt = meetingsDatabase?.get('meetings_cached_at') as int?;
+          if (cachedItems is List &&
+              cachedAt != null &&
+              DateTime.now().millisecondsSinceEpoch - cachedAt <
+                  Duration(minutes: cacheExpiryTime).inMilliseconds &&
+              meetingsDatabase!.containsKey('meetings_next_link')) {
+            final meetings = cachedItems
                 .map((item) {
                   try {
                     return Meeting.fromJson(Map<String, dynamic>.from(item));
@@ -46,7 +55,8 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
                 .toList();
             emit(MeetingsLoaded(
               meetings: meetings,
-              hasMore: false,
+              hasMore: meetingsDatabase!.get('meetings_next_link') != null,
+              nextLink: meetingsDatabase!.get('meetings_next_link') as String?,
             ));
             return;
           }
@@ -60,6 +70,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
 
       try {
         final response = await webexApis.getMeetings(max: maxItems);
+        if (emit.isDone || generation != _generation) return;
         if (response['items'] != null) {
           final meetings = (response['items'] as List)
               .map((item) {
@@ -78,10 +89,13 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
               })
               .whereType<Meeting>()
               .toList();
-          await meetingsDatabase?.put('meetings', response['items']);
+          final nextLink = response['nextLink'] as String?;
+          await _cacheMeetings(meetings, nextLink);
+          if (emit.isDone || generation != _generation) return;
           emit(MeetingsLoaded(
             meetings: meetings,
-            hasMore: meetings.length >= maxItems,
+            hasMore: nextLink != null,
+            nextLink: nextLink,
           ));
         } else {
           emit(MeetingsError(
@@ -90,7 +104,9 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
       } catch (e, st) {
         logger?.error('Error during API call',
             source: 'MeetingsBloc', stackTrace: st);
-        emit(MeetingsError(e.toString()));
+        if (!emit.isDone && generation == _generation) {
+          emit(MeetingsError('Could not load meetings. Please try again.'));
+        }
       }
     });
 
@@ -99,17 +115,22 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
       final currentState = state as MeetingsLoaded;
 
       if (!currentState.hasMore || currentState.isLoadingMore) return;
+      if (currentState.nextLink == null) return;
 
-      emit(currentState.copyWith(isLoadingMore: true));
+      final generation = _generation;
+      final loadingState = currentState.copyWith(isLoadingMore: true);
+      emit(loadingState);
 
       try {
-        final lastMeeting = currentState.meetings.isNotEmpty
-            ? currentState.meetings.last
-            : null;
+        final response =
+            await webexApis.getMeetingsFromLink(currentState.nextLink!);
+        if (emit.isDone ||
+            generation != _generation ||
+            !identical(state, loadingState)) {
+          return;
+        }
 
-        final response = await webexApis.getMeetings(max: maxItems);
-
-        if (response['items'] != null) {
+        if (response['items'] is List) {
           final newMeetings = (response['items'] as List)
               .map((item) {
                 try {
@@ -129,31 +150,57 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
               .toList();
 
           // Skip duplicates
+          final seen =
+              currentState.meetings.map((meeting) => meeting.id).toSet();
           final filteredNewMeetings = <Meeting>[];
           for (final meeting in newMeetings) {
-            if (currentState.meetings.any((m) => m.id == meeting.id)) {
-              continue;
-            }
-            filteredNewMeetings.add(meeting);
+            if (seen.add(meeting.id)) filteredNewMeetings.add(meeting);
           }
 
           final allMeetings = [
             ...currentState.meetings,
             ...filteredNewMeetings
           ];
+          _visitedPageLinks.add(currentState.nextLink!);
+          final returnedLink = response['nextLink'] as String?;
+          final nextLink =
+              _visitedPageLinks.contains(returnedLink) ? null : returnedLink;
+          await _cacheMeetings(allMeetings, nextLink);
+          if (emit.isDone ||
+              generation != _generation ||
+              !identical(state, loadingState)) {
+            return;
+          }
           emit(MeetingsLoaded(
             meetings: allMeetings,
-            hasMore: filteredNewMeetings.length >= maxItems,
+            hasMore: nextLink != null,
             isLoadingMore: false,
+            nextLink: nextLink,
           ));
+        } else {
+          throw StateError('Missing meeting page items');
         }
       } catch (e, st) {
         logger?.error('Error loading more meetings',
             source: 'MeetingsBloc',
             stackTrace: st,
             extra: {'error': e.toString()});
-        emit(currentState.copyWith(isLoadingMore: false));
+        if (!emit.isDone &&
+            generation == _generation &&
+            identical(state, loadingState)) {
+          emit(currentState.copyWith(
+              isLoadingMore: false,
+              paginationError: 'Could not load more meetings.'));
+        }
       }
+    });
+  }
+
+  Future<void> _cacheMeetings(List<Meeting> meetings, String? nextLink) async {
+    await meetingsDatabase?.putAll({
+      'meetings': meetings.map((meeting) => meeting.toJson()).toList(),
+      'meetings_next_link': nextLink,
+      'meetings_cached_at': DateTime.now().millisecondsSinceEpoch,
     });
   }
 

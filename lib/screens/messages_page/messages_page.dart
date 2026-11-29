@@ -1,615 +1,756 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:packer/navigation/navigate.dart';
 import 'package:packer/widgets/wdigets.dart';
 import 'package:webexapis/routes/messages/model.dart';
-import 'package:webexlite/custom/widgets/overlay.dart';
-import 'package:webexlite/custom/widgets/app_bar.dart';
-
+import 'package:webexapis/routes/people/model.dart';
+import 'package:webexapis/webexapis.dart';
 import '../../core/constants/constants.dart';
-import 'package:packer/navigation/navigate.dart';
+import '../../core/services/mercury_events.dart';
+import '../../core/services/local_unread.dart';
+import '../../core/services/message_notifications.dart';
+import '../../custom/widgets/overlay.dart';
+import '../../init.dart';
+import '../profile_page/profile_page.dart';
 import 'bloc/messages_bloc.dart';
 import 'bloc/messages_event.dart';
 import 'bloc/messages_state.dart';
-import 'send_messages_page.dart';
+import 'widgets/message_composer.dart';
+import 'widgets/message_attachments.dart';
+import 'thread_model.dart';
 
-import 'package:webexapis/routes/people/model.dart';
-import 'package:webexapis/webexapis.dart';
-import '../../init.dart';
-import 'package:packer/notifications/models.dart';
-
-String _formatDateTime(DateTime dateTime) {
-  final year = dateTime.year;
-  final month = dateTime.month.toString().padLeft(2, '0');
-  final day = dateTime.day.toString().padLeft(2, '0');
-  final hour = dateTime.hour.toString().padLeft(2, '0');
-  final minute = dateTime.minute.toString().padLeft(2, '0');
-
-  return '$year-$month-$day $hour:$minute';
-}
+String _date(DateTime value) =>
+    '${value.year}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
+String _time(DateTime value) =>
+    '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
 
 class MessagesPage extends StatefulWidget {
   final String roomId;
   final String roomTitle;
   final String roomType;
-
-  const MessagesPage({
-    required this.roomId,
-    required this.roomTitle,
-    required this.roomType,
-    super.key,
-  });
-
+  final bool embedded;
+  final bool isActive;
+  final VoidCallback? onBack;
+  final MessageNotifications? notifications;
+  const MessagesPage(
+      {required this.roomId,
+      required this.roomTitle,
+      required this.roomType,
+      this.embedded = false,
+      this.isActive = true,
+      this.onBack,
+      this.notifications,
+      super.key});
   @override
   State<MessagesPage> createState() => _MessagesPageState();
 }
 
-class _MessagesPageState extends State<MessagesPage> {
-  final TextEditingController _searchController = TextEditingController();
-
-  Future<String> _getPersonDisplayName(String? personEmail) async {
-    logger?.debug('_getPersonDisplayName called for email: $personEmail',
-        source: 'MessagesPage');
-    if (personEmail == null || personEmail.isEmpty) {
-      return "Unknown";
-    }
-
-    if (peopleDatabase != null && peopleDatabase!.containsKey(personEmail)) {
-      final cachedPersonJson = peopleDatabase!.get(personEmail);
-      if (cachedPersonJson != null) {
-        final cachedPerson =
-            Person.fromJson(Map<String, dynamic>.from(cachedPersonJson));
-        logger?.debug('Person found in cache: ${cachedPerson.displayName}',
-            source: 'MessagesPage');
-        return cachedPerson.displayName ?? personEmail;
-      }
-    }
-
-    try {
-      final webexApis = context.read<WebexApis>();
-      final response = await webexApis.getPeople(email: personEmail);
-      logger?.debug('getPeople API response for $personEmail: $response',
-          source: 'MessagesPage');
-      if (response['items'] != null && (response['items'] as List).isNotEmpty) {
-        final person = Person.fromJson(response['items'][0]);
-
-        await peopleDatabase?.put(personEmail, person.toJson());
-        logger?.debug(
-            'Person fetched from API and cached: ${person.displayName}',
-            source: 'MessagesPage');
-        return person.displayName ?? personEmail;
-      }
-    } catch (e) {
-      logger?.error('Error fetching person details for $personEmail: $e',
-          source: 'MessagesPage');
-    }
-    return personEmail;
-  }
+class _MessagesPageState extends State<MessagesPage>
+    with WidgetsBindingObserver {
+  final _searchController = TextEditingController();
+  final _scrollController = ScrollController();
+  final _people = <String, Future<String>>{};
+  StreamSubscription<Map<String, dynamic>>? _mercurySubscription;
+  Map<String, dynamic>? _account;
+  int? _verifiedAccountGeneration;
+  bool _accountRequested = false;
+  bool _searching = false;
+  String? _submittedQuery;
+  late MessageThreads _threads;
+  LocalUnread? _unread;
+  final _renderedMessages = <String, Message>{};
+  MessagesLoaded? _renderedState;
+  bool _readScheduled = false;
+  AppLifecycleState? _lifecycle;
+  late final MessageNotifications _notifications;
 
   @override
   void initState() {
     super.initState();
+    _lifecycle = WidgetsBinding.instance.lifecycleState;
+    WidgetsBinding.instance.addObserver(this);
+    _notifications = widget.notifications ?? messageNotifications;
+    _notifications.trackVisibleRoom(
+        this,
+        () => mounted &&
+                widget.isActive &&
+                (_lifecycle == null ||
+                    _lifecycle == AppLifecycleState.resumed) &&
+                (ModalRoute.of(context)?.isCurrent ?? true)
+            ? widget.roomId
+            : null);
+    _createThreads();
+    _scrollController.addListener(_loadOlderIfNeeded);
+    _mercurySubscription =
+        context.read<WebexApis?>()?.mercuryMessages.listen((frame) {
+      if (mounted && mercuryEventAffectsRoom(frame, widget.roomId)) {
+        _refresh(refreshThreads: false);
+      }
+    });
+    _loadRoom();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final unread = context.read<LocalUnread?>();
+    if (!identical(_unread, unread)) {
+      _unread?.removeListener(_scheduleRead);
+      _unread = unread;
+      _unread?.addListener(_scheduleRead);
+    }
+    _scheduleRead();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lifecycle = state;
+    if (state == AppLifecycleState.resumed) {
+      // Resume may follow a missed socket interval. Do not replace a user's
+      // active search or refresh an off-screen conversation.
+      if (widget.isActive &&
+          _submittedQuery == null &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _refresh();
+      }
+      _scheduleRead();
+    }
+  }
+
+  void _scheduleRead() {
+    if (!mounted || _readScheduled || _unread == null) return;
+    _readScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScheduled = false;
+      if (!mounted ||
+          !widget.isActive ||
+          _submittedQuery != null ||
+          (_lifecycle != null && _lifecycle != AppLifecycleState.resumed) ||
+          !(ModalRoute.of(context)?.isCurrent ?? true) ||
+          _renderedState == null ||
+          !identical(context.read<MessagesBloc>().state, _renderedState)) {
+        return;
+      }
+      _unread?.acknowledgeRendered(widget.roomId, _renderedMessages.values);
+    });
+    // Notifications can arrive between frames (identity/message verification).
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _createThreads() {
+    _threads =
+        MessageThreads(api: context.read<WebexApis>(), roomId: widget.roomId)
+          ..addListener(_threadChanged);
+  }
+
+  void _threadChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _loadOlderIfNeeded() {
+    if (!mounted ||
+        _submittedQuery != null ||
+        !_scrollController.hasClients ||
+        _scrollController.position.extentAfter > 240) {
+      return;
+    }
+    final bloc = context.read<MessagesBloc>();
+    final state = bloc.state;
+    if (!bloc.isClosed &&
+        state is MessagesLoaded &&
+        state.hasMore &&
+        !state.isLoadingMore &&
+        state.paginationError == null) {
+      bloc.add(const LoadMoreMessages());
+    }
+  }
+
+  Future<void> _loadAccount() async {
+    final generation = currentAccountGeneration;
+    final api = context.read<WebexApis>();
+    // A legacy cached identity is not proof of the current authenticated user.
+    try {
+      final account = await api.getMe();
+      if (!mounted ||
+          generation != currentAccountGeneration ||
+          !identical(api, context.read<WebexApis>()) ||
+          account['id'] == null) {
+        return;
+      }
+      setState(() {
+        _account = account;
+        _verifiedAccountGeneration = generation;
+      });
+    } catch (_) {/* Unconfirmed senders remain incoming. */}
+  }
+
+  bool _isOwn(Message message) {
+    if (_verifiedAccountGeneration != currentAccountGeneration) return false;
+    final id = _account?['id'];
+    if (id is String && id.isNotEmpty && message.personId == id) return true;
+    final email = message.personEmail?.trim().toLowerCase();
+    if (email == null || email.isEmpty) return false;
+    final emails = <String>[
+      if (_account?['email'] is String) _account!['email'] as String,
+      ...((_account?['emails'] as List?) ?? []).whereType<String>(),
+    ];
+    return emails.any((value) => value.trim().toLowerCase() == email);
+  }
+
+  Future<String> _getPersonDisplayName(String? email) {
+    if (email == null || email.isEmpty) return Future.value('Unknown sender');
+    return _people.putIfAbsent(email, () async {
+      final cached = peopleDatabase?.get(email);
+      if (cached is Map) {
+        return Person.fromJson(Map<String, dynamic>.from(cached)).displayName ??
+            email;
+      }
+      try {
+        final response =
+            await context.read<WebexApis>().getPeople(email: email);
+        if (response['items'] is List &&
+            (response['items'] as List).isNotEmpty) {
+          final person = Person.fromJson(response['items'][0]);
+          await peopleDatabase?.put(email, person.toJson());
+          return person.displayName ?? email;
+        }
+      } catch (_) {}
+      return email;
+    });
+  }
+
+  void _loadRoom() {
+    if (widget.roomId.isEmpty) return;
+    context.read<MessagesBloc>().add(LoadMessages(widget.roomId));
+    currentRoomId = widget.roomId;
+    currentRoomTitle = widget.roomTitle;
+    currentRoomType = widget.roomType;
+  }
+
+  void _refresh({bool refreshThreads = true}) {
     if (widget.roomId.isNotEmpty) {
-      context.read<MessagesBloc>().add(LoadMessages(widget.roomId));
-      currentRoomId = widget.roomId;
-      currentRoomTitle = widget.roomTitle;
-      currentRoomType = widget.roomType;
+      if (refreshThreads) _threads.refresh();
+      final query = _submittedQuery;
+      context.read<MessagesBloc>().add(query == null
+          ? LoadMessages(widget.roomId, forceRefresh: true)
+          : SearchMessages(roomId: widget.roomId, query: query));
     }
   }
 
   @override
+  void didUpdateWidget(covariant MessagesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.roomId != widget.roomId) {
+      _renderedMessages.clear();
+      _renderedState = null;
+      _threads.dispose();
+      _createThreads();
+      _searchController.clear();
+      _searching = false;
+      _submittedQuery = null;
+      _loadRoom();
+    }
+    _scheduleRead();
+  }
+
+  @override
   void dispose() {
-    currentRoomId = null;
-    currentRoomTitle = null;
-    currentRoomType = null;
+    _notifications.untrackVisibleRoom(this);
+    WidgetsBinding.instance.removeObserver(this);
+    _unread?.removeListener(_scheduleRead);
+    _mercurySubscription?.cancel();
+    _threads.dispose();
+    _searchController.dispose();
+    _scrollController.dispose();
+    // An old keyed room may dispose after the new room takes ownership.
+    if (currentRoomId == widget.roomId) {
+      currentRoomId = null;
+      currentRoomTitle = null;
+      currentRoomType = null;
+    }
     super.dispose();
+  }
+
+  void _messageMenu(Message message, LongPressStartDetails details) {
+    final colors = Theme.of(context).colorScheme;
+    showContextMenu(context, details: details, items: [
+      ContextMenuItem(
+          icon: Icons.copy,
+          label: 'Copy',
+          onTap: () async {
+            await Clipboard.setData(
+                ClipboardData(text: message.text ?? message.markdown ?? ''));
+            if (mounted) showSnackbar('Copied to clipboard');
+          }),
+      if (_isOwn(message))
+        ContextMenuItem(
+            icon: Icons.delete_outline,
+            label: 'Delete',
+            iconColor: colors.error,
+            labelColor: colors.error,
+            onTap: () => context
+                .read<MessagesBloc>()
+                .add(DeleteMessage(message.id, message: message))),
+    ]);
+  }
+
+  AppBar _header() {
+    final colors = Theme.of(context).colorScheme;
+    return AppBar(
+      automaticallyImplyLeading: false,
+      leading: widget.embedded
+          ? null
+          : IconButton(
+              tooltip: 'Back to messages',
+              onPressed: widget.onBack ?? () => Navigator.maybePop(context),
+              icon: const Icon(Icons.arrow_back_outlined)),
+      titleSpacing: widget.embedded ? 20 : 0,
+      title: Row(children: [
+        Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+                color: colors.primaryContainer,
+                borderRadius: BorderRadius.circular(12)),
+            child: Icon(
+                widget.roomType == 'direct'
+                    ? Icons.person_outline
+                    : Icons.group_outlined,
+                size: 20,
+                color: colors.onPrimaryContainer)),
+        const SizedBox(width: 10),
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(widget.roomTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w600)),
+          Text('Conversation',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant)),
+        ])),
+      ]),
+      actions: [
+        IconButton(
+            tooltip: 'Search conversation',
+            icon: const Icon(Icons.search),
+            onPressed: () => setState(() => _searching = !_searching)),
+        PopupMenuButton<String>(
+            tooltip: 'Conversation options',
+            onSelected: (action) {
+              if (action == 'refresh') _refresh();
+              if (action == 'profile') {
+                Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                        builder: (_) => ProfilePage(roomId: widget.roomId)));
+              }
+              if (action == 'favorites') {
+                safePushNamed(context, Constants().favoritesPageRoute);
+              }
+              if (action == 'settings') {
+                safePushNamed(context, Constants().settingsPageRoute);
+              }
+            },
+            itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'refresh', child: Text('Refresh')),
+                  PopupMenuItem(value: 'profile', child: Text('Room details')),
+                  PopupMenuItem(value: 'favorites', child: Text('Favorites')),
+                  PopupMenuItem(value: 'settings', child: Text('Settings')),
+                ]),
+      ],
+      bottom: PreferredSize(
+          preferredSize: Size.fromHeight(_searching ? 65 : 1),
+          child: Column(children: [
+            if (_searching)
+              Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: TextField(
+                    controller: _searchController,
+                    autofocus: true,
+                    textInputAction: TextInputAction.search,
+                    decoration: InputDecoration(
+                        hintText: 'Search this conversation',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: IconButton(
+                            tooltip: 'Clear search',
+                            icon: const Icon(Icons.close),
+                            onPressed: () {
+                              _searchController.clear();
+                              _submittedQuery = null;
+                              setState(() => _searching = false);
+                              _refresh();
+                            })),
+                    onSubmitted: (query) {
+                      setState(() => _submittedQuery =
+                          query.trim().isEmpty ? null : query.trim());
+                      _refresh();
+                    },
+                  )),
+            Divider(height: 1, color: colors.outlineVariant),
+          ])),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    // Depend on route visibility, including a covering route being popped.
+    ModalRoute.isCurrentOf(context);
+    _renderedMessages.clear();
+    _renderedState = null;
     Constants().currentPageRoute =
-        "${Constants().messagesPageRoute} ${widget.roomTitle}";
-
-    logger?.debug(
-        "Building room: ${widget.roomTitle} roomType: ${widget.roomType} roomId: ${widget.roomId}",
-        source: 'MessagesPage');
-
-    return Builder(builder: (context) {
-      return Scaffold(
-        appBar: appBar(
-          context,
-          hintText: widget.roomTitle,
-          searchController: _searchController,
-          onRefresh: () {
-            if (widget.roomId.isNotEmpty) {
-              context
-                  .read<MessagesBloc>()
-                  .add(LoadMessages(widget.roomId, forceRefresh: true));
-            }
-          },
-          onSearchEditingComplete: () {
-            final query = _searchController.text;
-            if (query.isNotEmpty) {
-              context
-                  .read<MessagesBloc>()
-                  .add(SearchMessages(roomId: widget.roomId, query: query));
-            }
-          },
-          roomId: widget.roomId,
-          roomTitle: widget.roomTitle,
-          roomType: widget.roomType,
-        ),
-        floatingActionButton: Column(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            FloatingActionButton(
-              heroTag: 'test_notification_fab', // Unique tag
-              onPressed: () {
-                notificationService?.showNotification(
-                  LocalNotification(
-                    id: 0,
-                    title: 'New Message from ${widget.roomTitle}',
-                    body: 'You have a new message in ${widget.roomTitle}.',
-                    payload: 'new_message_from_${widget.roomId}',
-                  ),
-                );
-                logger?.debug('Test notification sent', source: 'MessagesPage');
-              },
-              child: const Icon(Icons.notifications),
-            ),
-            const SizedBox(height: 16),
-            FloatingActionButton(
-              heroTag: 'message_fab_${widget.roomId}', // Unique tag
-              onPressed: () {
-                final useOverlay = settingsDatabase
-                        ?.get(Constants().messageOverlaySettingsKey) ??
-                    false;
-                if (useOverlay) {
-                  openSendMessagesOverlay(context, widget.roomId);
-                } else {
-                  Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                          builder: (context) =>
-                              SendMessagesPage(roomId: widget.roomId)));
-                }
-              },
-              child: const Icon(Icons.message),
-            ),
-          ],
-        ),
-        body: BlocBuilder<MessagesBloc, MessagesState>(
-          builder: (context, state) {
-            if (state is MessagesLoading || state is MessagesInitial) {
-              return Center(
-                child: Card(
-                  margin: const EdgeInsets.all(32),
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const SizedBox(
-                          width: 30,
-                          height: 30,
-                          child: CircularProgressIndicator(),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'Loading messages...',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            } else if (state is MessagesSearching) {
-              return Center(
-                child: Card(
-                  margin: const EdgeInsets.all(32),
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const SizedBox(
-                          width: 30,
-                          height: 30,
-                          child: CircularProgressIndicator(),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'Searching messages...',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            } else if (state is MessagesError) {
-              return Center(
-                child: Card(
-                  margin: const EdgeInsets.all(32),
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.red.withOpacity(0.1),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(
-                            Icons.error_outline,
-                            color: Colors.red,
-                            size: 32,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'Error Loading Messages',
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          state.error,
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withOpacity(0.7),
-                                  ),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 16),
-                        ElevatedButton.icon(
-                          onPressed: () {
-                            context.read<MessagesBloc>().add(
-                                  LoadMessages(widget.roomId,
-                                      forceRefresh: true),
-                                );
-                          },
-                          icon: const Icon(Icons.refresh),
-                          label: const Text('Retry'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            } else if (state is MessagesLoaded) {
-              if (state.messages.isEmpty) {
-                return Center(
-                  child: Card(
-                    margin: const EdgeInsets.all(32),
-                    child: InkWell(
-                      onTap: () => safePop(context),
-                      borderRadius: BorderRadius.circular(12),
-                      child: Padding(
-                        padding: const EdgeInsets.all(32),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .primary
-                                    .withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Icon(
-                                Icons.inbox,
-                                color: Theme.of(context).colorScheme.primary,
-                                size: 32,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              'No Messages',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleMedium
-                                  ?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'No messages found in this conversation.\nTap here to go back.',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodyMedium
-                                  ?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withOpacity(0.7),
-                                  ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ],
-                        ),
+        '${Constants().messagesPageRoute} ${widget.roomTitle}';
+    return Scaffold(
+        appBar: _header(),
+        body: Column(children: [
+          Expanded(child: BlocBuilder<MessagesBloc, MessagesState>(
+              builder: (context, state) {
+            if (state is MessagesLoaded) {
+              _renderedState = state;
+              _scheduleRead();
+              WidgetsBinding.instance
+                  .addPostFrameCallback((_) => _loadOlderIfNeeded());
+              return Column(children: [
+                if (state.deleteError != null)
+                  MaterialBanner(
+                    content: Text(state.deleteError!),
+                    actions: [
+                      TextButton(
+                        onPressed: state.failedDeleteMessageId == null
+                            ? null
+                            : () => context.read<MessagesBloc>().add(
+                                DeleteMessage(state.failedDeleteMessageId!)),
+                        child: const Text('Retry delete'),
                       ),
-                    ),
-                  ),
-                );
-              }
-              logger?.debug('messages loaded: ${state.messages.length}',
-                  source: 'MessagesPage');
-
-              return PackerCardList<Message>(
-                items: state.messages,
-                itemBuilder: (message) => const SizedBox.shrink(),
-                expandable: true,
-                hasMore: state.hasMore,
-                isLoadingMore: state.isLoadingMore,
-                onLoadMore: () {
-                  context.read<MessagesBloc>().add(const LoadMoreMessages());
-                },
-                cardPadding: EdgeInsets.zero,
-                onLongPressWithDetails: (message, details) {
-                  final isOwnMessage = message.personEmail == currentUserEmail;
-
-                  showContextMenu(
-                    context,
-                    items: [
-                      ContextMenuItem(
-                        icon: Icons.copy,
-                        label: 'Copy',
-                        onTap: () async {
-                          final messageText = message.text ?? "";
-                          await Clipboard.setData(
-                              ClipboardData(text: messageText));
-                          showSnackbar('Copied to clipboard');
-                        },
-                      ),
-                      if (isOwnMessage) ...[
-                        ContextMenuItem(
-                          icon: Icons.edit,
-                          label: 'Edit',
-                          onTap: () {
-                            showSnackbar('Edit message - coming soon');
-                          },
-                        ),
-                        ContextMenuItem(
-                          icon: Icons.forward,
-                          label: 'Forward',
-                          onTap: () {
-                            showSnackbar('Forward message - coming soon');
-                          },
-                        ),
-                        ContextMenuItem(
-                          icon: Icons.delete_outline,
-                          label: 'Delete',
-                          iconColor: Colors.red,
-                          labelColor: Colors.red,
-                          onTap: () {
-                            context
-                                .read<MessagesBloc>()
-                                .add(DeleteMessage(message.id));
-                            showSnackbar('Message deleted');
-                          },
-                        ),
-                      ],
                     ],
-                    details: details,
-                  );
-                },
-                expansionItemBuilder: (message, isExpanded) {
-                  return _MessageCard(
-                    message: message,
-                    isExpanded: isExpanded,
-                    onShowImages: () {
-                      final files = message.files;
-                      if (files != null && files.isNotEmpty) {
-                        showImages(context, files, initialIndex: 0);
-                      }
-                    },
-                    getPersonDisplayName: _getPersonDisplayName,
-                  );
-                },
-              );
+                  ),
+                Expanded(child: _thread(state)),
+              ]);
             }
-            return Container(); // Should not happen
-          },
+            if (state is MessagesError) {
+              return Center(
+                  child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        const Icon(Icons.error_outline),
+                        const SizedBox(height: 12),
+                        const Text('Unable to load messages'),
+                        const SizedBox(height: 8),
+                        Text(state.error, textAlign: TextAlign.center),
+                        TextButton.icon(
+                            onPressed: _refresh,
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Retry')),
+                      ])));
+            }
+            return Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              Text(state is MessagesSearching
+                  ? 'Searching messages…'
+                  : 'Loading messages…')
+            ]));
+          })),
+          MessageComposer(
+              key: ValueKey('composer-${widget.roomId}'),
+              roomId: widget.roomId,
+              roomTitle: widget.roomTitle,
+              onSent: _refresh),
+        ]));
+  }
+
+  Widget _thread(MessagesLoaded state) {
+    _threads.updateMessages(state.messages,
+        deletedIds: state.deletedMessageIds);
+    final groups = _threads.groups;
+    if (!_accountRequested &&
+        groups
+            .expand((group) =>
+                [if (group.original != null) group.original!, ...group.replies])
+            .any((message) =>
+                message.personId?.isNotEmpty == true ||
+                message.personEmail?.isNotEmpty == true)) {
+      _accountRequested = true;
+      _loadAccount();
+    }
+    if (state.messages.isEmpty) {
+      return Center(
+          child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.chat_bubble_outline,
+                    size: 34, color: Theme.of(context).colorScheme.primary),
+                const SizedBox(height: 16),
+                Text(_submittedQuery == null
+                    ? 'Start the conversation'
+                    : 'No matching messages'),
+                const SizedBox(height: 8),
+                Text(_submittedQuery == null
+                    ? 'Send the first message to ${widget.roomTitle}.'
+                    : 'Try a different search or clear the search.'),
+              ])));
+    }
+    return ListView.builder(
+        key: PageStorageKey('thread-${widget.roomId}'),
+        controller: _scrollController,
+        reverse: true,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        itemCount: groups.length + 1,
+        itemBuilder: (context, index) {
+          if (index == groups.length) {
+            return state.hasMore
+                ? Center(
+                    child: state.isLoadingMore
+                        ? const Padding(
+                            padding: EdgeInsets.all(16),
+                            child: CircularProgressIndicator())
+                        : state.paginationError != null
+                            ? TextButton.icon(
+                                onPressed: () => context
+                                    .read<MessagesBloc>()
+                                    .add(const LoadMoreMessages()),
+                                icon: const Icon(Icons.history),
+                                label: const Text('Retry loading messages'))
+                            : const SizedBox(height: 24))
+                : const SizedBox.shrink();
+          }
+          final group = groups[index];
+          final created =
+              (group.original?.created ?? group.replies.lastOrNull?.created)
+                  ?.toLocal();
+          final older = index + 1 < groups.length
+              ? (groups[index + 1].original?.created ??
+                      groups[index + 1].replies.lastOrNull?.created)
+                  ?.toLocal()
+              : null;
+          final showDate = created != null &&
+              (older == null || _date(created) != _date(older));
+          return Column(key: ValueKey('message-thread-${group.id}'), children: [
+            if (showDate)
+              Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  child: Row(children: [
+                    const Expanded(child: Divider()),
+                    Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Text(_date(created),
+                            style: Theme.of(context).textTheme.labelSmall)),
+                    const Expanded(child: Divider()),
+                  ])),
+            _threadGroup(group),
+          ]);
+        });
+  }
+
+  Widget _bubble(Message message) {
+    _renderedMessages[message.id] = message;
+    _scheduleRead();
+    final own = _isOwn(message);
+    return _MessageBubble(
+        message: message,
+        isOwn: own,
+        senderName: own && _account?['displayName'] is String
+            ? Future.value(_account!['displayName'] as String)
+            : _getPersonDisplayName(message.personEmail),
+        onMenu: (details) => _messageMenu(message, details));
+  }
+
+  Widget _threadGroup(MessageThreadGroup group) {
+    final thread = _threads.thread(group.id);
+    if (group.original == null &&
+        !thread.loadingParent &&
+        thread.parentError == null) {
+      final threads = _threads;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(threads, _threads)) {
+          threads.loadParent(group.id);
+        }
+      });
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (group.original != null)
+        _bubble(group.original!)
+      else
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Row(children: [
+            const Icon(Icons.chat_bubble_outline, size: 18),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('Original message unavailable')),
+            if (thread.parentError != null)
+              TextButton(
+                  onPressed: () => _threads.loadParent(group.id),
+                  child: const Text('Retry original')),
+          ]),
         ),
-      );
-    });
+      if (thread.expanded || _threads.hasThread(group.id))
+        Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => _threads.open(group.id),
+              icon: Icon(
+                  thread.expanded ? Icons.expand_less : Icons.forum_outlined,
+                  size: 18),
+              label: Text(thread.expanded ? 'Hide replies' : 'View replies'),
+            )),
+      if (thread.expanded)
+        Padding(
+          padding: const EdgeInsets.only(left: 24, bottom: 12),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+                border: Border(
+                    left: BorderSide(
+                        color: Theme.of(context).colorScheme.outlineVariant))),
+            child: Padding(
+                padding: const EdgeInsets.only(left: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (thread.loading) const LinearProgressIndicator(),
+                    if (thread.loaded &&
+                        thread.nextLink == null &&
+                        thread.error == null &&
+                        !thread.loading &&
+                        group.replies.isEmpty)
+                      const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: Text('No replies')),
+                    if (thread.error != null) ...[
+                      Text(thread.error!),
+                      Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                              onPressed: thread.loading
+                                  ? null
+                                  : () => _threads.loadReplies(group.id,
+                                      more: thread.retryMore),
+                              child: const Text('Retry replies'))),
+                    ] else if (thread.nextLink != null)
+                      Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                              onPressed: thread.loading
+                                  ? null
+                                  : () => _threads.loadReplies(group.id,
+                                      more: true),
+                              child: const Text('Load older replies'))),
+                    for (final reply in group.replies) _bubble(reply),
+                  ],
+                )),
+          ),
+        ),
+    ]);
   }
 }
 
 void showImages(BuildContext context, List<String> urls,
-    {int initialIndex = 0}) {
-  openOverlay(context, urls, initialIndex: initialIndex);
-}
+        {int initialIndex = 0}) =>
+    openOverlay(context, urls, initialIndex: initialIndex);
 
-class _MessageCard extends StatelessWidget {
+class _MessageBubble extends StatelessWidget {
   final Message message;
-  final bool isExpanded;
-  final VoidCallback? onLongPress;
-  final VoidCallback? onShowImages;
-  final Future<String> Function(String?) getPersonDisplayName;
-
-  const _MessageCard({
-    required this.message,
-    this.isExpanded = false,
-    this.onLongPress,
-    this.onShowImages,
-    required this.getPersonDisplayName,
-  });
+  final bool isOwn;
+  final Future<String> senderName;
+  final ValueChanged<LongPressStartDetails> onMenu;
+  const _MessageBubble(
+      {required this.message,
+      required this.isOwn,
+      required this.senderName,
+      required this.onMenu});
 
   @override
   Widget build(BuildContext context) {
-    final messageText = message.text ?? "";
-    final files = message.files;
-    final hasFiles = files != null && files.isNotEmpty;
-    final bodyText =
-        messageText.isEmpty && hasFiles ? files.join(" ") : messageText;
-
-    return InkWell(
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(12),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color:
-                        Theme.of(context).colorScheme.primary.withOpacity(0.1),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Icon(
-                    hasFiles ? Icons.attach_file : Icons.message,
-                    color: Theme.of(context).colorScheme.primary,
-                    size: 20,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FutureBuilder<String>(
-                    future: getPersonDisplayName(message.personEmail),
-                    builder: (context, snapshot) {
-                      final displayName =
-                          snapshot.data ?? message.personEmail ?? 'Unknown';
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            displayName,
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                          ),
-                          Text(
-                            _formatDateTime(
-                                message.created?.toLocal() ?? DateTime.now()),
-                            style:
-                                Theme.of(context).textTheme.bodySmall?.copyWith(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurface
-                                          .withOpacity(0.6),
-                                    ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-                if (hasFiles)
-                  GestureDetector(
-                    onTap: onShowImages,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.secondaryContainer,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.image,
-                            size: 14,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSecondaryContainer,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '${files.length}',
-                            style: Theme.of(context)
-                                .textTheme
-                                .labelSmall
-                                ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSecondaryContainer,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            if (bodyText.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                bodyText,
-                style: Theme.of(context).textTheme.bodyMedium,
-                maxLines: isExpanded ? null : 4,
-                overflow: isExpanded ? null : TextOverflow.ellipsis,
-              ),
-            ],
-            if (hasFiles) ...[
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 4,
-                runSpacing: 4,
-                children: files.take(3).map((file) {
-                  final fileName = file.split('/').last;
-                  final displayName =
-                      fileName.contains('webexapis.com') ? 'Image' : fileName;
-                  return Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color:
-                          Theme.of(context).colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.insert_drive_file,
-                          size: 14,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 4),
-                        Flexible(
-                          child: Text(
-                            displayName,
-                            style: Theme.of(context)
-                                .textTheme
-                                .labelSmall
-                                ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant,
-                                ),
-                            overflow: TextOverflow.ellipsis,
-                            maxLines: 1,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }).toList(),
-              ),
-            ],
-          ],
+    final colors = Theme.of(context).colorScheme;
+    final body = message.text ?? message.markdown ?? '';
+    final files = message.files ?? const <String>[];
+    return Align(
+      key: ValueKey('${isOwn ? 'own' : 'incoming'}-message-${message.id}'),
+      alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
+      child: FractionallySizedBox(
+        widthFactor: .9,
+        alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
+        child: Align(
+          alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
+          child: Padding(
+              padding: const EdgeInsets.only(bottom: 20),
+              child: GestureDetector(
+                onLongPressStart: onMenu,
+                onSecondaryTapDown: (details) => onMenu(LongPressStartDetails(
+                    globalPosition: details.globalPosition,
+                    localPosition: details.localPosition)),
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: isOwn
+                        ? CrossAxisAlignment.end
+                        : CrossAxisAlignment.start,
+                    children: [
+                      FutureBuilder<String>(
+                          future: senderName,
+                          builder: (context, snapshot) => Padding(
+                              padding:
+                                  const EdgeInsets.only(left: 2, bottom: 6),
+                              child: Text(
+                                  snapshot.data ??
+                                      message.personEmail ??
+                                      'Unknown sender',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelMedium
+                                      ?.copyWith(
+                                          fontWeight: FontWeight.w600,
+                                          color: colors.onSurfaceVariant)))),
+                      Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                              color: isOwn
+                                  ? colors.primaryContainer
+                                  : colors.surfaceContainerHigh,
+                              borderRadius: BorderRadius.only(
+                                  topLeft: Radius.circular(isOwn ? 14 : 4),
+                                  topRight: Radius.circular(isOwn ? 4 : 14),
+                                  bottomLeft: const Radius.circular(14),
+                                  bottomRight: const Radius.circular(14))),
+                          child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (body.isNotEmpty)
+                                  Text(body,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.copyWith(
+                                              height: 1.55,
+                                              color: isOwn
+                                                  ? colors.onPrimaryContainer
+                                                  : colors.onSurface)),
+                                if (files.isNotEmpty)
+                                  Padding(
+                                      padding: EdgeInsets.only(
+                                          top: body.isEmpty ? 0 : 10),
+                                      child: MessageAttachments(files: files)),
+                              ])),
+                      if (message.created != null)
+                        Padding(
+                            padding: const EdgeInsets.only(
+                                top: 6, left: 2, right: 2),
+                            child: Text(_time(message.created!.toLocal()),
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelSmall
+                                    ?.copyWith(
+                                        color: colors.onSurfaceVariant))),
+                    ]),
+              )),
         ),
       ),
     );

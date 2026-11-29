@@ -1,5 +1,5 @@
 name: webexlite
-version: 0.1.2
+version: 0.2.0+2002
 publish_to: none
 environment:
   sdk: ">=3.1.3 <4.0.0"
@@ -7,6 +7,7 @@ description: Reimplimentation of webex app in flutter, designed for performance
 dependencies:
   archive: ^4.0.7
   cupertino_icons: ^1.0.8
+  cryptography: ^2.9.0
   dio: ^5.9.0
   equatable: ^2.0.5
   file_picker: ^10.3.3
@@ -21,7 +22,7 @@ dependencies:
   packer:
     git:
       url: https://gitlab.com/hafijulali/packer
-      ref: v0.2.1
+      ref: a0fee955e4c9bf3dab3aa5dbde9e32eb2c32be0a
   path: ^1.9.1
   path_provider: ^2.1.5
   provider: ^6.0.0
@@ -33,7 +34,7 @@ dependencies:
   webexapis:
     git:
       url: https://gitlab.com/hafijulali/webexapis
-      ref: v0.0.7
+      ref: f200671d9cd085dc8befa4eb976bb9a08559ce98
   intl: any
 
   app_links: ^7.0.0
@@ -42,6 +43,7 @@ dependencies:
 
   web: any
 dev_dependencies:
+  logger: ^2.7.0
   build_runner: ^2.8.0
   flutter_launcher_icons: ^0.14.4
   flutter_lints: ^6.0.0

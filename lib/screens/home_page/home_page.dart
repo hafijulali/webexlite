@@ -1,19 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:packer/widgets/nav_bar.dart';
-import 'package:packer/widgets/snack_bar.dart';
+import 'package:webexapis/core/apiexception.dart';
+import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/routes/search/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
-import '../../custom/widgets/app_bar.dart';
-import '../../custom/widgets/nav_bar.dart';
+import '../../core/services/message_notifications.dart';
 import '../../init.dart';
 import '../calls_page/calls_page.dart';
+import '../calls_page/bloc/calls_bloc.dart';
+import '../calls_page/bloc/calls_event.dart';
 import '../meetings_page/bloc/meetings_bloc.dart';
 import '../meetings_page/bloc/meetings_event.dart';
 import '../meetings_page/meetings_page.dart';
-
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
 import '../rooms_page/bloc/rooms_bloc.dart';
@@ -24,208 +24,562 @@ import '../search_page/bloc/search_event.dart';
 import '../search_page/bloc/search_state.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.notifications});
+  final MessageNotifications? notifications;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
-  late final PageController pageController;
-  final TextEditingController _searchController = TextEditingController();
-  Map<int, GlobalKey<NavigatorState>> navigatorKey =
-      <int, GlobalKey<NavigatorState>>{
-    0: GlobalKey<NavigatorState>(),
-    1: GlobalKey<NavigatorState>(),
-    2: GlobalKey<NavigatorState>(),
-  };
+  final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
+  final _searchMenuController = MenuController();
+  final _pageStorage = PageStorageBucket();
+  final _visited = <int>{0};
+  Room? _selectedRoom;
+  late int _index;
+  bool _favoritesOnly = false;
+  bool _mobileConversation = false;
+  int _selectionGeneration = 0;
+  late MessageNotifications _notifications;
 
   @override
   void initState() {
     super.initState();
-    pageController = PageController(initialPage: currentPageIndex);
-    logger?.debug("initState", source: 'HomePage');
-    if (accessToken == null || accessToken!.isEmpty) {
-      PackerSnackBar(content: Constants().apiKeyNotSet).show();
-    } else {}
+    _index = currentPageIndex.clamp(0, 2);
+    _visited.add(_index);
+    _notifications = widget.notifications ?? messageNotifications;
+    _notifications.addListener(_notificationClicked);
+    _notificationClicked();
   }
 
   @override
   void dispose() {
-    logger?.debug("dispose", source: 'HomePage');
-    pageController.dispose();
+    _notifications.removeListener(_notificationClicked);
     _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
-  void _onItemTapped(int gotoIndex) {
-    setState(() {
-      currentPageIndex = gotoIndex;
-      currentPath = routes.keys.toList().elementAt(currentPageIndex);
-      pageController.jumpToPage(currentPageIndex);
+  void _notificationClicked() {
+    final intent = _notifications.pending;
+    // Logout also invalidates pending navigation before any await completes.
+    final selection = ++_selectionGeneration;
+    if (intent == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && selection == _selectionGeneration) {
+        _openNotification(intent, selection);
+      }
     });
-    logger?.debug("bottom nav tapped, index: $gotoIndex $currentPath",
-        source: 'HomePage');
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _onRefresh(BuildContext refreshContext) {
-    logger?.debug("refreshing page $currentPageIndex", source: 'HomePage');
-    switch (currentPageIndex) {
+  Future<void> _openNotification(
+      NotificationIntent intent, int selection) async {
+    final api = context.read<WebexApis?>();
+    if (api == null || !_notifications.isCurrent(intent, api)) return;
+    _notifications.consume(intent);
+    final room = await _notifications.resolveRoom(intent, api);
+    if (!mounted ||
+        selection != _selectionGeneration ||
+        !identical(api, context.read<WebexApis?>()) ||
+        !_notifications.isCurrent(intent, api)) {
+      return;
+    }
+    if (room == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Could not open this conversation.'),
+      ));
+      return;
+    }
+    // Keep a single responsive workspace; dismiss Settings/profile/dialog routes
+    // above it rather than pushing an unrelated standalone MessagesPage.
+    final shellRoute = ModalRoute.of(context);
+    Navigator.of(context).popUntil((route) => identical(route, shellRoute));
+    _clearSearch();
+    _navigate(0);
+    _openRoom(room);
+  }
+
+  void _navigate(int index) {
+    ++_selectionGeneration;
+    if (index == 3) {
+      Navigator.pushNamed(context, Constants().settingsPageRoute);
+      return;
+    }
+    setState(() {
+      _index = index;
+      _visited.add(index);
+      currentPageIndex = index;
+    });
+  }
+
+  void _refresh() {
+    switch (_index) {
       case 0:
-        logger?.debug("refreshing rooms", source: 'HomePage');
-        refreshContext
-            .read<RoomsBloc>()
-            .add(const LoadRooms(forceRefresh: true));
+        context.read<RoomsBloc>().add(const LoadRooms(forceRefresh: true));
         break;
       case 1:
-        logger?.debug("skipping refresh for messages page", source: 'HomePage');
+        context.read<CallsBloc>().add(const LoadCalls(forceRefresh: true));
         break;
       case 2:
-        logger?.debug("refreshing meetings", source: 'HomePage');
-        refreshContext
+        context
             .read<MeetingsBloc>()
             .add(const LoadMeetings(forceRefresh: true));
         break;
     }
-    logger?.debug("refresh complete", source: 'HomePage');
   }
 
-  @override
-  Widget build(BuildContext context) {
-    logger?.debug("Building", source: 'HomePage');
-    final webexApis = context.read<WebexApis?>();
-    logger?.debug("webexApis is null: ${webexApis == null}",
-        source: 'HomePage');
-
-    final tabs = [
-      Builder(
-        builder: (context) => RoomsPage(),
+  Widget _conversation(Room room,
+      {required bool embedded, required bool active}) {
+    final api = context.read<WebexApis?>()!;
+    return BlocProvider<MessagesBloc>(
+      key: ValueKey(room.id),
+      create: (_) => MessagesBloc(webexApis: api),
+      child: MessagesPage(
+        key: ValueKey('messages-${room.id}'),
+        roomId: room.id,
+        roomTitle: room.title,
+        roomType: room.type,
+        embedded: embedded,
+        isActive: active,
+        notifications: _notifications,
+        onBack: () {
+          ++_selectionGeneration;
+          setState(() => _mobileConversation = false);
+        },
       ),
-      Builder(
-        builder: (context) =>
-            CallsPage(onGoToFirstPage: () => pageController.jumpToPage(0)),
-      ),
-      Builder(
-        builder: (context) =>
-            MeetingsPage(onGoToFirstPage: () => pageController.jumpToPage(0)),
-      ),
-    ];
-
-    return BlocBuilder<SearchBloc, SearchState>(
-      builder: (context, searchState) {
-        List<SearchResult> searchResults = [];
-        bool isSearchLoading = false;
-
-        if (searchState is SearchLoaded) {
-          searchResults = searchState.results;
-        } else if (searchState is SearchLoading) {
-          isSearchLoading = true;
-        }
-
-        return Scaffold(
-          appBar: appBar(context,
-              onRefresh: () => _onRefresh(context),
-              searchController: _searchController,
-              searchResults: searchResults,
-              isSearchLoading: isSearchLoading,
-              onSearchEditingComplete: () {
-                logger?.debug("onSearchEditingComplete triggered",
-                    source: 'HomePage');
-                final query = _searchController.text;
-                if (query.isNotEmpty) {
-                  context.read<SearchBloc>().add(PerformSearch(query));
-                }
-              },
-              onSearchResultTap: (result) async {
-                logger?.debug("Search result tapped: ${result.data}",
-                    source: 'HomePage');
-                final data = result.data;
-                final resultType = result.type?.toString() ?? '';
-                String? roomId;
-                String roomTitle = 'Chat';
-                String roomType = '';
-
-                if (resultType == 'room') {
-                  roomId = data['id'] as String?;
-                  roomTitle = data['title'] as String? ?? 'Chat';
-                  roomType = data['type'] as String? ?? '';
-                } else if (resultType == 'person') {
-                  final personId = data['id'] as String?;
-                  final emailsList = data['emails'] as List?;
-                  final personEmail = emailsList?.isNotEmpty == true
-                      ? emailsList!.first.toString()
-                      : null;
-                  logger?.debug(
-                      "Looking for person - id: $personId, email: $personEmail",
-                      source: 'HomePage');
-
-                  if (personEmail != null) {
-                    final webexApis = context.read<WebexApis>();
-                    final response = await webexApis.getRooms(
-                      type: 'direct',
-                      search: personEmail,
-                    );
-                    final items = response['items'] as List?;
-                    if (items != null && items.isNotEmpty) {
-                      final roomData = items.first as Map<String, dynamic>;
-                      roomId = roomData['id'] as String?;
-                      roomTitle = data['displayName'] as String? ??
-                          data['title'] as String? ??
-                          'Chat';
-                      roomType = 'direct';
-                    }
-                  }
-                }
-
-                if (roomId != null) {
-                  final webexApis = context.read<WebexApis>();
-                  final currentRoomId = roomId;
-                  Constants().currentPageRoute =
-                      "${Constants().messagesPageRoute} $roomTitle";
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => RepositoryProvider.value(
-                        value: webexApis,
-                        child: BlocProvider(
-                          create: (context) =>
-                              MessagesBloc(webexApis: webexApis),
-                          child: MessagesPage(
-                            roomTitle: roomTitle,
-                            roomId: currentRoomId,
-                            roomType: roomType,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-              }),
-          body: PageView(
-            controller: pageController,
-            children: tabs,
-            onPageChanged: (value) {
-              logger?.debug("page changed to $value", source: 'HomePage');
-              setState(() {
-                currentPageIndex = value;
-                currentPath = routes.keys.toList().elementAt(currentPageIndex);
-              });
-            },
-          ),
-          bottomNavigationBar: PackerNavBar(
-            items: navBarsItems(),
-            currentIndex: currentPageIndex,
-            onItemTapped: _onItemTapped,
-          ),
-        );
-      },
     );
   }
 
-  Navigator navigateTo() => Navigator(
-        key: navigatorKey[currentPageIndex],
-        onGenerateRoute: (RouteSettings settings) => MaterialPageRoute(
-          builder: routes.values.toList().elementAt(currentPageIndex),
+  void _openRoom(Room room) {
+    ++_selectionGeneration;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _selectedRoom = room;
+      _mobileConversation = true;
+    });
+  }
+
+  void _clearSearch() {
+    _searchMenuController.close();
+    setState(_searchController.clear);
+    context.read<SearchBloc>().add(const PerformSearch(''));
+  }
+
+  Future<void> _openSearchResult(SearchResult result) async {
+    final selection = ++_selectionGeneration;
+    final data = result.data;
+    String? id;
+    String title = data['title'] as String? ?? 'Conversation';
+    String type = data['type'] as String? ?? 'group';
+    if (result.type.toString() == 'room') {
+      id = data['id'] as String?;
+    } else if (result.type.toString() == 'person') {
+      final personId = data['id'] as String?;
+      final displayName = data['displayName'] as String?;
+      if (personId == null || displayName == null) return;
+      try {
+        final room = await context.read<WebexApis?>()!.findDirectRoom(
+              personId: personId,
+              displayName: displayName,
+            );
+        if (!mounted || selection != _selectionGeneration) return;
+        if (room == null) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content:
+                Text('No existing direct conversation found for this person.'),
+          ));
+          return;
+        }
+        id = room['id'] as String?;
+        title = displayName;
+        type = 'direct';
+      } catch (error) {
+        if (!mounted || selection != _selectionGeneration) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text(error is ApiException
+                  ? error.message
+                  : 'Could not open this conversation. Try again.')),
+        );
+        return;
+      }
+    }
+    if (id == null || !mounted || selection != _selectionGeneration) return;
+    _navigate(0);
+    _openRoom(
+        Room(id: id, title: title, type: type, creatorId: '', created: ''));
+  }
+
+  Widget _inbox() {
+    final scheme = Theme.of(context).colorScheme;
+    return ColoredBox(
+      color: scheme.surfaceContainerLow,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 8, 12),
+          child: Row(children: [
+            Expanded(
+                child: Text('Messages',
+                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -.6,
+                        ))),
+            IconButton(
+                tooltip: 'Refresh spaces',
+                onPressed: _refresh,
+                icon: const Icon(Icons.refresh_rounded, size: 20)),
+            PopupMenuButton<String>(
+              tooltip: 'Workspace options',
+              icon: const Icon(Icons.more_horiz),
+              onSelected: (value) {
+                ++_selectionGeneration;
+                Navigator.pushNamed(context, value);
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                    value: Constants().favoritesPageRoute,
+                    child: const Text('Favorites')),
+                PopupMenuItem(
+                    value: Constants().settingsPageRoute,
+                    child: const Text('Settings')),
+              ],
+            ),
+          ]),
         ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: BlocConsumer<SearchBloc, SearchState>(
+            listener: (context, state) {
+              final query = switch (state) {
+                SearchLoading() => state.query,
+                SearchLoaded() => state.query,
+                SearchError() => state.query,
+                _ => '',
+              };
+              if (_searchFocusNode.hasFocus &&
+                  query.isNotEmpty &&
+                  query == _searchController.text.trim()) {
+                _searchMenuController.open();
+              } else {
+                _searchMenuController.close();
+              }
+            },
+            builder: (context, state) => LayoutBuilder(
+              builder: (context, constraints) => MenuAnchor(
+                controller: _searchMenuController,
+                childFocusNode: _searchFocusNode,
+                style: MenuStyle(
+                  minimumSize:
+                      WidgetStatePropertyAll(Size(constraints.maxWidth, 0)),
+                  maximumSize:
+                      WidgetStatePropertyAll(Size(constraints.maxWidth, 300)),
+                ),
+                menuChildren: [
+                  if (state is SearchError)
+                    Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(state.error)),
+                  if (state is SearchLoaded && state.results.isEmpty)
+                    const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text('No spaces or people found')),
+                  if (state is SearchLoaded && state.incomplete)
+                    const Padding(
+                        padding: EdgeInsets.all(16),
+                        child:
+                            Text('Some results are unavailable. Try again.')),
+                  if (state is SearchLoading)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(
+                        child: SizedBox.square(
+                          dimension: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                    ),
+                  if (state is SearchLoaded)
+                    for (final result in state.results)
+                      MenuItemButton(
+                        leadingIcon: Icon(result.type == 'person'
+                            ? Icons.person_outline
+                            : Icons.chat_bubble_outline),
+                        onPressed: () {
+                          _clearSearch();
+                          _openSearchResult(result);
+                        },
+                        child: Text(
+                          (result.data['title'] ??
+                                  result.data['displayName'] ??
+                                  result.data['text'] ??
+                                  'Result')
+                              .toString(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                ],
+                child: SizedBox(
+                  height: 50,
+                  child: TextField(
+                    controller: _searchController,
+                    focusNode: _searchFocusNode,
+                    textAlign: TextAlign.start,
+                    textAlignVertical: TextAlignVertical.center,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                    onChanged: (value) {
+                      _searchMenuController.close();
+                      context.read<SearchBloc>().add(PerformSearch(value));
+                      setState(() {});
+                    },
+                    onEditingComplete: () {
+                      final query = _searchController.text.trim();
+                      if (query.isNotEmpty) {
+                        context.read<SearchBloc>().add(PerformSearch(query));
+                      }
+                    },
+                    decoration: InputDecoration(
+                      hintText: 'Find a space or person',
+                      prefixIcon: const Icon(Icons.search, size: 20),
+                      suffixIcon: _searchController.text.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: 'Clear search',
+                              icon: const Icon(Icons.clear, size: 18),
+                              onPressed: _clearSearch,
+                            ),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 14),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: scheme.outlineVariant),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: Wrap(spacing: 8, children: [
+            ChoiceChip(
+                label: const Text('All'),
+                selected: !_favoritesOnly,
+                onSelected: (_) => setState(() => _favoritesOnly = false)),
+            ChoiceChip(
+                label: const Text('Favorites'),
+                selected: _favoritesOnly,
+                onSelected: (_) => setState(() => _favoritesOnly = true)),
+          ]),
+        ),
+        Expanded(
+            child: RoomsPage(
+          key: const PageStorageKey('workspace-inbox'),
+          selectedRoomId: _selectedRoom?.id,
+          favoritesOnly: _favoritesOnly,
+          onRoomSelected: _openRoom,
+        )),
+      ]),
+    );
+  }
+
+  Widget _emptyConversation() => ColoredBox(
+        color: Theme.of(context).colorScheme.surface,
+        child: Center(
+            child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Icon(Icons.forum_outlined,
+                  size: 38, color: Theme.of(context).colorScheme.primary),
+            ),
+            const SizedBox(height: 22),
+            Text('Select a conversation',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleLarge
+                    ?.copyWith(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            Text('Choose a space or person to pick up where you left off.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          ]),
+        )),
       );
+
+  Widget _messages(bool split) =>
+      LayoutBuilder(builder: (context, constraints) {
+        return Stack(children: [
+          Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: split ? 320 : constraints.maxWidth,
+              child: Offstage(
+                  offstage: !split && _mobileConversation,
+                  child: TickerMode(
+                      enabled: split || !_mobileConversation,
+                      child: _inbox()))),
+          Positioned(
+              left: split ? 320 : 0,
+              top: 0,
+              bottom: 0,
+              right: 0,
+              child: Offstage(
+                  offstage: !split && !_mobileConversation,
+                  child: TickerMode(
+                      enabled: split || _mobileConversation,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                            border: split
+                                ? Border(
+                                    left: BorderSide(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .outlineVariant))
+                                : null),
+                        child: _selectedRoom == null
+                            ? _emptyConversation()
+                            : _conversation(_selectedRoom!,
+                                embedded: split,
+                                active: _index == 0 &&
+                                    (split || _mobileConversation)),
+                      )))),
+        ]);
+      });
+
+  @override
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, constraints) {
+        final desktop = constraints.maxWidth >= 1100;
+        final split = constraints.maxWidth >= 700;
+        final scheme = Theme.of(context).colorScheme;
+        final mobileChat = !split && _mobileConversation && _index == 0;
+        return PopScope(
+            canPop: !mobileChat,
+            onPopInvokedWithResult: (didPop, result) {
+              if (!didPop && mobileChat) {
+                ++_selectionGeneration;
+                setState(() => _mobileConversation = false);
+              }
+            },
+            child: Scaffold(
+              body: SafeArea(
+                  child: Row(children: [
+                if (desktop) ...[
+                  NavigationRail(
+                    selectedIndex: _index,
+                    onDestinationSelected: _navigate,
+                    minWidth: 88,
+                    labelType: NavigationRailLabelType.all,
+                    leading: Padding(
+                        padding: const EdgeInsets.only(top: 12, bottom: 24),
+                        child: Semantics(
+                            label: 'WebexLite',
+                            child: Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                  color: scheme.primary,
+                                  borderRadius: BorderRadius.circular(13)),
+                              alignment: Alignment.center,
+                              child: Text('w',
+                                  style: TextStyle(
+                                      color: scheme.onPrimary,
+                                      fontSize: 26,
+                                      fontWeight: FontWeight.w700)),
+                            ))),
+                    trailing: Expanded(
+                        child: Align(
+                            alignment: Alignment.bottomCenter,
+                            child: Padding(
+                                padding: const EdgeInsets.only(bottom: 20),
+                                child: IconButton(
+                                    tooltip: 'Settings',
+                                    onPressed: () => _navigate(3),
+                                    icon:
+                                        const Icon(Icons.settings_outlined))))),
+                    destinations: const [
+                      NavigationRailDestination(
+                          icon: Icon(Icons.chat_bubble_outline_rounded),
+                          selectedIcon: Icon(Icons.chat_bubble_rounded),
+                          label: Text('Messages')),
+                      NavigationRailDestination(
+                          icon: Icon(Icons.call_outlined),
+                          selectedIcon: Icon(Icons.call),
+                          label: Text('Calls')),
+                      NavigationRailDestination(
+                          icon: Icon(Icons.calendar_month_outlined),
+                          selectedIcon: Icon(Icons.calendar_month),
+                          label: Text('Meetings')),
+                    ],
+                  ),
+                  const VerticalDivider(width: 1),
+                ],
+                Expanded(
+                    key: const ValueKey('workspace'),
+                    child: PageStorage(
+                      bucket: _pageStorage,
+                      child: IndexedStack(index: _index, children: [
+                        _messages(split),
+                        if (_visited.contains(1))
+                          _secondary('Calls',
+                              CallsPage(onGoToFirstPage: () => _navigate(0)))
+                        else
+                          const SizedBox.shrink(),
+                        if (_visited.contains(2))
+                          _secondary('Meetings',
+                              MeetingsPage(onGoToFirstPage: () => _navigate(0)))
+                        else
+                          const SizedBox.shrink(),
+                      ]),
+                    )),
+              ])),
+              bottomNavigationBar: desktop || mobileChat
+                  ? null
+                  : NavigationBar(
+                      selectedIndex: _index,
+                      onDestinationSelected: _navigate,
+                      destinations: const [
+                        NavigationDestination(
+                            icon: Icon(Icons.chat_bubble_outline_rounded),
+                            selectedIcon: Icon(Icons.chat_bubble_rounded),
+                            label: 'Messages'),
+                        NavigationDestination(
+                            icon: Icon(Icons.call_outlined),
+                            selectedIcon: Icon(Icons.call),
+                            label: 'Calls'),
+                        NavigationDestination(
+                            icon: Icon(Icons.calendar_month_outlined),
+                            selectedIcon: Icon(Icons.calendar_month),
+                            label: 'Meetings'),
+                        NavigationDestination(
+                            icon: Icon(Icons.settings_outlined),
+                            label: 'Settings'),
+                      ],
+                    ),
+            ));
+      });
+
+  Widget _secondary(String title, Widget child) => Column(children: [
+        AppBar(title: Text(title), automaticallyImplyLeading: false, actions: [
+          IconButton(
+              tooltip: 'Refresh $title',
+              onPressed: _refresh,
+              icon: const Icon(Icons.refresh))
+        ]),
+        Expanded(child: child),
+      ]);
 }

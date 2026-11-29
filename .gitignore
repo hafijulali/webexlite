@@ -183,3 +183,11 @@ android-prod.keystore
 
 # Pub override
 pubspec_overrides.yaml
+
+# Local agent plans and design notes
+/docs/superpowers/
+!.env.example
+
+# Portable account credentials and one-time ADB transfer requests
+*.webexsession
+session-export.request.json

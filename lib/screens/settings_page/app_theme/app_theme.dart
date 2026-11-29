@@ -18,10 +18,14 @@ List<_ThemeOption> _getThemeOptions() {
         icon: Icons.brightness_auto),
     _ThemeOption(Constants().lightTheme, Colors.amber, icon: Icons.light_mode),
     _ThemeOption(Constants().darkTheme, Colors.indigo, icon: Icons.dark_mode),
-    ...PackerThemes.presetData.map((preset) => _ThemeOption(
-          preset.name,
-          preset.color,
-        )),
+    ...PackerThemes.presetData
+        .map((preset) => _ThemeOption(
+              preset.name,
+              preset.color,
+            ))
+        .where((option) =>
+            option.name != Constants().lightTheme &&
+            option.name != Constants().darkTheme),
   ];
 }
 
@@ -55,14 +59,16 @@ ListTile appTheme(BuildContext context) {
   return ListTile(
     leading: const Icon(Icons.font_download_outlined),
     title: const Text('App Theme'),
-    subtitle: const Text('Theme to use across app'),
+    subtitle: const Text('Follow your device or choose a color theme'),
     trailing: SizedBox(
       width: 160,
       child: ValueListenableBuilder<String>(
         valueListenable: appThemeNotifier,
         builder: (context, currentTheme, _) {
           return DropdownButton<dynamic>(
-            value: currentTheme,
+            value: themeOptions.any((option) => option.name == currentTheme)
+                ? currentTheme
+                : Constants().systemTheme,
             underline: const SizedBox(),
             isExpanded: true,
             items: themeOptions.map((option) {
@@ -74,7 +80,7 @@ ListTile appTheme(BuildContext context) {
             onChanged: (value) {
               logger?.debug("app theme changed to $value", source: 'AppTheme');
               appThemeNotifier.value = value;
-              settingsDatabase!.put(Constants().appThemeSettingsKey, value);
+              settingsDatabase?.put(Constants().appThemeSettingsKey, value);
             },
           );
         },

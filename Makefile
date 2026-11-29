@@ -16,6 +16,9 @@ DEV_DEVICE ?= macos # Default device for 'run'
 LAST_LOG_LINES ?= 25 # Default number of lines for 'logs'
 WEB_PORT_FILE = .web_port
 LAST_RUN_COMMAND_FILE = .last_run_command
+FLUTTER ?= flutter
+BUILD_ARGS ?=
+RELEASE_ROOT ?= .artifacts/releases
 
 # Define color codes for output
 INFO := [0;32m
@@ -134,39 +137,61 @@ fix: ## Apply dart fixes
 # ==============================================================================
 # Building
 # ==============================================================================
+# Every invocation gets its own diagnostics directory, including incremental builds.
+# BUILD_ARGS is shell syntax: quote individual arguments containing spaces.
+define _RELEASE_DIRECTORY
+version=$$(awk '/^version:/{printf "%s", $$2; exit}' pubspec.yaml | tr -c 'A-Za-z0-9._+-' '_'); \
+root="$(RELEASE_ROOT)/$(1)"; \
+mkdir -p "$$root"; \
+release_dir=$$(mktemp -d "$$root/$${version}-$$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX");
+endef
+
+define _BUILD_NATIVE
+@set -eu; \
+$(call _RELEASE_DIRECTORY,$(1)) \
+echo "Building $(APP_NAME) release for $(1); diagnostics: $$release_dir"; \
+"$(FLUTTER)" build $(2) --release $(3) --split-debug-info="$$release_dir/symbols" $(BUILD_ARGS); \
+case "$(1)" in apk|aab) \
+	if [ ! -f build/app/outputs/mapping/release/mapping.txt ]; then \
+		echo "ERROR: Missing mandatory Android R8 mapping; release diagnostics incomplete." >&2; exit 1; \
+	fi; \
+	cp build/app/outputs/mapping/release/mapping.txt "$$release_dir/r8-mapping.txt" ;; \
+esac; \
+echo "Release build complete: $(4); archive matching package and $$release_dir privately."
+endef
+
 build: ## Build for a specific platform. Usage: make build PLATFORM=linux
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for $(PLATFORM)..."
-	@flutter build $(PLATFORM)
+	@case "$(PLATFORM)" in \
+		android|apk) target=apk ;; \
+		appbundle|aab) target=aab ;; \
+		ios|macos|linux|windows|web) target="$(PLATFORM)" ;; \
+		*) echo "ERROR: Set PLATFORM=android|apk|appbundle|aab|ios|macos|linux|windows|web" >&2; exit 1 ;; \
+	esac; \
+	$(MAKE) --no-print-directory "build-$$target"
 
-build-apk: clean install ## Build Android APK
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) apk..."
-	@flutter build apk --release --split-per-abi --split-debug-info .debug
-	@echo "$(INFO)[INFO]$(RESET) App is built in build/app/outputs/flutter-apk/"
+build-apk: ## Build release Android APKs, split per ABI
+	$(call _BUILD_NATIVE,apk,apk,--split-per-abi,build/app/outputs/flutter-apk/)
 
-build-aab: clean install ## Build Android App Bundle
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) appbundle..."
-	@flutter build appbundle --release --split-debug-info .debug
-	@echo "$(INFO)[INFO]$(RESET) App is built in build/app/outputs/bundle/release/"
+build-aab: ## Build release Android App Bundle
+	$(call _BUILD_NATIVE,aab,appbundle,,build/app/outputs/bundle/release/)
 
-build-ios: clean install ## Build iOS app
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for iOS..."
-	@flutter build ios --release --no-codesign
+build-ios: ## Build unsigned release iOS .app (not an installable IPA)
+	$(call _BUILD_NATIVE,ios,ios,--no-codesign,build/ios/iphoneos/)
 
-build-web: clean install ## Build web app
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for web..."
-	@flutter build web
+build-web: ## Build isolated release web bundle without source maps
+	@set -eu; \
+	$(call _RELEASE_DIRECTORY,web) \
+	"$(FLUTTER)" build web --release --no-source-maps --output="$$release_dir/bundle" $(BUILD_ARGS); \
+	echo "Release build complete: $$release_dir/bundle (no upload or deployment)."
 
-build-linux: clean install ## Build Linux app
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for Linux..."
-	@flutter build linux --release
+build-linux: ## Build release Linux app on a Linux host
+	$(call _BUILD_NATIVE,linux,linux,,build/linux/<architecture>/release/bundle/)
 
-build-macos: clean install ## Build macOS app
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for macOS..."
-	@flutter build macos --release
+build-macos: ## Build release macOS app on a macOS host
+	$(call _BUILD_NATIVE,macos,macos,,build/macos/Build/Products/Release/)
 
-build-windows: ## Build Windows app
-	@echo "$(INFO)[INFO]$(RESET) Building $(APP_NAME) for Windows..."
-	@flutter build windows --release
+build-windows: ## Build release Windows app on a Windows host
+	$(call _BUILD_NATIVE,windows,windows,,build/windows/<architecture>/runner/Release/)
 
 # ==============================================================================
 # Platform Management

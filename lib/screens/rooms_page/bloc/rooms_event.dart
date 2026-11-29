@@ -9,11 +9,12 @@ abstract class RoomsEvent extends Equatable {
 
 class LoadRooms extends RoomsEvent {
   final bool forceRefresh;
+  final bool background;
 
-  const LoadRooms({this.forceRefresh = false});
+  const LoadRooms({this.forceRefresh = false, this.background = false});
 
   @override
-  List<Object> get props => [forceRefresh];
+  List<Object> get props => [forceRefresh, background];
 }
 
 class LoadMoreRooms extends RoomsEvent {

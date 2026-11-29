@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:webexapis/routes/search/model.dart';
 import 'package:webexapis/webexapis.dart';
@@ -9,104 +11,132 @@ import 'search_state.dart';
 
 class SearchBloc extends Bloc<SearchEvent, SearchState> {
   final WebexApis webexApis;
+  int _generation = 0;
+  Timer? _debounce;
+  Completer<void>? _waiting;
+  static const _schema = 2;
+
+  List<String> _recentSearches() =>
+      searchDatabase?.keys
+          .whereType<String>()
+          .where(
+              (key) => !key.endsWith('_cached_at') && !key.endsWith('_schema'))
+          .toList() ??
+      [];
+
+  List<SearchResult> _parse(dynamic items) => (items as List).map((item) {
+        final json = Map<String, dynamic>.from(item as Map);
+        return SearchResult(
+            type: json['type'] as String,
+            data: Map<String, dynamic>.from(json['data'] as Map));
+      }).toList();
 
   SearchBloc({required this.webexApis}) : super(SearchInitial()) {
     on<PerformSearch>((event, emit) async {
-      emit(SearchLoading());
+      final generation = ++_generation;
+      _cancelDebounce();
+      final query = event.query.trim();
+      bool obsolete() => generation != _generation || emit.isDone;
+      if (query.isEmpty) {
+        emit(SearchLoaded(recentSearches: _recentSearches()));
+        return;
+      }
+      emit(SearchLoading(query: query));
+      // Coalesce keystrokes, and invalidate older work immediately on each edit.
+      final waiting = Completer<void>();
+      _waiting = waiting;
+      _debounce = Timer(const Duration(milliseconds: 300), () {
+        if (!waiting.isCompleted) waiting.complete();
+      });
+      await waiting.future;
+      if (obsolete()) return;
 
-      final cacheKey = event.query.toLowerCase().trim();
-      final cacheExpiryTime = settingsDatabase?.get(
-            Constants().cacheExpiryTimeSettingsKey,
-            defaultValue: 60,
-          ) as int? ??
+      final cacheKey = query.toLowerCase();
+      final expiry = settingsDatabase?.get(
+              Constants().cacheExpiryTimeSettingsKey,
+              defaultValue: 60) as int? ??
           60;
-
-      final cachedData = searchDatabase?.get(cacheKey);
-      if (cachedData != null) {
+      try {
+        final cached = searchDatabase?.get(cacheKey);
         final cachedAt = searchDatabase?.get('${cacheKey}_cached_at') as int?;
-        final now = DateTime.now().millisecondsSinceEpoch;
-
-        if (cachedAt != null &&
-            (now - cachedAt) < (cacheExpiryTime * 60 * 1000)) {
-          logger?.debug('Returning cached search results for: $cacheKey',
-              source: 'SearchBloc');
-          final results = (cachedData as List<dynamic>?)
-                  ?.whereType<Map<String, dynamic>>()
-                  .map((item) {
-                    try {
-                      return SearchResult.fromJson(item);
-                    } catch (e) {
-                      return null;
-                    }
-                  })
-                  .whereType<SearchResult>()
-                  .toList() ??
-              [];
-          final recentSearches =
-              searchDatabase?.keys.cast<String>().toList() ?? [];
-          emit(SearchLoaded(results: results, recentSearches: recentSearches));
+        // Older searches contain unfiltered room lists. Never reuse those.
+        if (searchDatabase?.get('${cacheKey}_schema') == _schema &&
+            cached is List &&
+            cachedAt != null &&
+            DateTime.now().millisecondsSinceEpoch - cachedAt < expiry * 60000) {
+          final results = _parse(cached);
+          if (!obsolete()) {
+            emit(SearchLoaded(
+                query: query,
+                results: results,
+                recentSearches: _recentSearches()));
+          }
           return;
-        } else {
-          logger?.debug('Cache expired for: $cacheKey', source: 'SearchBloc');
         }
+      } catch (_) {
+        // A damaged cache is not a failed network search.
       }
 
       try {
-        final response = await webexApis.search(query: event.query);
-        logger?.debug('API search response: $response', source: 'SearchBloc');
-        if (response['items'] != null) {
-          final results = (response['items'] as List<dynamic>?)
-                  ?.whereType<Map<String, dynamic>>()
-                  .map((item) {
-                    try {
-                      return SearchResult.fromJson(item);
-                    } catch (e) {
-                      logger?.error(
-                        'Error parsing search result',
-                        source: 'SearchBloc',
-                      );
-                      return null;
-                    }
-                  })
-                  .whereType<SearchResult>()
-                  .toList() ??
-              [];
-          logger?.debug('Mapped results count: ${results.length}',
-              source: 'SearchBloc');
-
-          await searchDatabase?.put(cacheKey, response['items']);
-          await searchDatabase?.put(
-              '${cacheKey}_cached_at', DateTime.now().millisecondsSinceEpoch);
-          final recentSearches = searchDatabase?.keys
-                  .cast<String>()
-                  .where((key) => !key.endsWith('_cached_at'))
-                  .toList() ??
-              [];
-          emit(SearchLoaded(results: results, recentSearches: recentSearches));
-        } else {
-          logger?.debug(
-              'API search response has no items. Emitting SearchError.',
-              source: 'SearchBloc');
-          emit(SearchError(response['message'] ?? 'Failed to perform search.'));
+        final response = await webexApis.search(query: query);
+        if (obsolete()) return;
+        final results = _parse(response['items']);
+        final incomplete = (response['errors'] as List? ?? []).isNotEmpty;
+        if (incomplete && results.isEmpty) {
+          emit(
+              SearchError('Could not search. Please try again.', query: query));
+          return;
         }
-      } catch (e) {
-        logger?.error('Error during API call: $e', source: 'SearchBloc');
-        emit(SearchError(e.toString()));
+        if (!incomplete) {
+          try {
+            await searchDatabase?.putAll({
+              cacheKey: results.map((item) => item.toJson()).toList(),
+              '${cacheKey}_cached_at': DateTime.now().millisecondsSinceEpoch,
+              '${cacheKey}_schema': _schema,
+            });
+          } catch (_) {
+            // Search results remain usable when local persistence is unavailable.
+          }
+        }
+        if (!obsolete()) {
+          emit(SearchLoaded(
+              query: query,
+              results: results,
+              recentSearches: _recentSearches(),
+              incomplete: incomplete));
+        }
+      } catch (_) {
+        if (!obsolete()) {
+          emit(
+              SearchError('Could not search. Please try again.', query: query));
+        }
       }
     });
 
-    on<LoadRecentSearches>((event, emit) async {
-      final recentSearches = searchDatabase?.keys
-              .cast<String>()
-              .where((key) => !key.endsWith('_cached_at'))
-              .toList() ??
-          [];
-      emit(SearchLoaded(recentSearches: recentSearches));
+    on<LoadRecentSearches>((event, emit) {
+      if (state is SearchInitial) {
+        emit(SearchLoaded(recentSearches: _recentSearches()));
+      }
     });
-
     on<ClearRecentSearches>((event, emit) async {
+      ++_generation;
+      _cancelDebounce();
       await searchDatabase?.clear();
-      emit(const SearchLoaded(recentSearches: []));
+      if (!emit.isDone) emit(const SearchLoaded());
     });
+  }
+
+  void _cancelDebounce() {
+    _debounce?.cancel();
+    final waiting = _waiting;
+    if (waiting != null && !waiting.isCompleted) waiting.complete();
+    _waiting = null;
+  }
+
+  @override
+  Future<void> close() {
+    ++_generation;
+    _cancelDebounce();
+    return super.close();
   }
 }

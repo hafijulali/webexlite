@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import 'package:webexapis/routes/messages/model.dart';
 
 abstract class MessagesEvent extends Equatable {
   const MessagesEvent();
@@ -23,8 +24,10 @@ class LoadMoreMessages extends MessagesEvent {
 
 class DeleteMessage extends MessagesEvent {
   final String messageId;
+  // Expanded replies may not belong to the currently loaded room-history page.
+  final Message? message;
 
-  const DeleteMessage(this.messageId);
+  const DeleteMessage(this.messageId, {this.message});
 
   @override
   List<Object?> get props => [messageId];

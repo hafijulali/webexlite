@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
   <!--
@@ -18,13 +18,15 @@
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="A new Flutter project.">
+  <meta name="description" content="WebexLite — your conversations, in focus.">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="opentodo">
+  <meta name="apple-mobile-web-app-title" content="WebexLite">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
@@ -39,64 +41,46 @@
       left: 0;
       right: 0;
       bottom: 0;
-      background-color: #f0f0f0;
+      background-color: #f8fafc;
+      color: #1e293b;
+      font: 16px system-ui, sans-serif;
       display: flex;
       align-items: center;
       z-index: 10000;
-      align-content: space-around;
       flex-direction: column;
-      flex-wrap: wrap;
       justify-content: center;
+      gap: 16px;
     }
 
-    .spinner {
-      border: 5px solid #f3f3f3;
-      border-top: 5px solid #3498db;
-      border-radius: 50%;
-      width: 50px;
-      height: 50px;
-      -webkit-animation: spin 2s linear infinite;
-      animation: spin 2s linear infinite;
+    #loading-screen h1, #loading-screen p {
+      margin: 0;
     }
-
-    @-webkit-keyframes spin {
-      0% {
-        -webkit-transform: rotate(0deg);
-      }
-
-      100% {
-        -webkit-transform: rotate(360deg);
-      }
+    #loading-screen progress {
+      width: 160px;
+      accent-color: #4f46e5;
     }
-
-    @keyframes spin {
-      0% {
-        transform: rotate(0deg);
+    @media (prefers-color-scheme: dark) {
+      #loading-screen {
+        background-color: #0f172a;
+        color: #e8ecf7;
       }
-
-      100% {
-        transform: rotate(360deg);
-      }
+      #loading-screen progress { accent-color: #a5b4fc; }
     }
   </style>
 </head>
 
 <body>
-  <div id="loading-screen">
+  <div id="loading-screen" role="status" aria-live="polite">
     <h1>WebexLite</h1>
-    <div class='app-logo'><img src='icons/Icon-512.png'></div>
-    <div class="spinner"></div>
-    <h4>Loading app... Please wait</h4>
+    <progress aria-label="Loading WebexLite"></progress>
+    <p>Getting your workspace ready…</p>
   </div>
-  <script src="flutter_bootstrap.js" async></script>
   <script>
-    window.addEventListener('load', function () {
-      const loadingScreen = document.getElementById('loading-screen');
-      setTimeout(() => {
-        loadingScreen.style.display = 'none';
-      }, 3000);
-    });
+    window.addEventListener('flutter-first-frame', function () {
+      document.getElementById('loading-screen')?.remove();
+    }, { once: true });
   </script>
+  <script src="flutter_bootstrap.js" async></script>
 </body>
 
 </html>

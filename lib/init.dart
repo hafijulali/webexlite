@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/services.dart';
 
@@ -17,6 +18,10 @@ import 'package:webexapis/webexapis.dart';
 import 'package:packer/logging/logging.dart';
 
 import 'core/constants/constants.dart';
+import 'core/services/webex_service_session.dart';
+import 'core/services/message_notifications.dart';
+import 'core/services/notification_platform.dart';
+import 'core/services/app_logging.dart';
 import 'screens/home_page/home_page.dart';
 import 'screens/login_page/login_page.dart';
 import 'screens/messages_page/messages_page.dart';
@@ -24,10 +29,6 @@ import 'screens/messages_page/send_messages_page.dart';
 import 'screens/rooms_page/rooms_page.dart';
 import 'screens/settings_page/settings_page.dart';
 import 'screens/favorites_page/favorites_page.dart';
-
-import 'package:packer/notifications/notifications.dart';
-import 'package:packer/notifications/notifications_service.dart';
-import 'package:packer/notifications/models.dart';
 
 final ValueNotifier<String> appThemeNotifier =
     ValueNotifier<String>('System Theme');
@@ -48,7 +49,11 @@ Box<dynamic>? blockDatabase;
 // Flutter Secure Storage doesn't work well on Web, which is a deal-breaker.
 // Web version of this app is hosted publicly, and needs secure way to login and access data.
 
-NotificationsService? notificationService;
+final messageNotifications = MessageNotifications(
+  platform: createNotificationPlatform(),
+  onDiagnostic: (message) => unawaited(
+      logger?.warn(message, source: 'notifications').catchError((Object _) {})),
+);
 
 Box<dynamic>? secureDatabase;
 String? roomsDatabaseFilePath;
@@ -64,6 +69,17 @@ String? currentUserDatabaseFilePath;
 Directory? databaseDirectory;
 Token? token;
 String? currentUserEmail;
+// Identity requests must capture this value and ignore responses crossing an
+// account boundary. Legacy unbound `me` records are not proof of identity.
+int currentAccountGeneration = 0;
+
+Future<void> clearCurrentAccountIdentity() async {
+  ++currentAccountGeneration;
+  messageNotifications.endSession();
+  currentUserEmail = null;
+  await currentUserDatabase?.delete('me');
+}
+
 PackerLogger? logger;
 
 // Current room context for profile page
@@ -251,32 +267,15 @@ Future<void> _initDatabase() async {
 Future<void> initApp() async {
   WidgetsFlutterBinding.ensureInitialized();
   await _initConfig();
-  logger = PackerLoggerFactory.create(LoggingBackend.file);
+  logger = await createAppLogger(debugEnabled: () => enableDebug);
   logger?.debug("start", source: 'initApp');
   await dotenv.load(fileName: ".env");
   logger?.debug("dotenv loaded", source: 'initApp');
   await _initDatabase(); // Call _initDatabase first
   logger?.debug("database initialized", source: 'initApp');
 
-  // Initialize notification service
-  notificationService = PackerNotifications.instance;
-  await notificationService?.initialize(
-    onDidReceiveNotificationResponse: (response) {
-      logger?.debug('Notification tapped: ${response.payload}',
-          source: 'initApp');
-      if (response.payload != null &&
-          response.payload!.startsWith('new_message_from_')) {
-        final roomId = response.payload!.substring('new_message_from_'.length);
-        // This assumes you have a NavigatorKey or a way to access the Navigator outside of a Widget
-        // For simplicity, we'll just log for now, but in a real app, you'd navigate.
-        // Example: navigatorKey.currentState?.pushNamed(Constants().messagesPageRoute, arguments: roomId);
-        logger?.debug('Navigating to messages for roomId: $roomId',
-            source: 'initApp');
-      }
-    },
-  );
-  await notificationService?.requestPermissions(); // Request permissions here
-  logger?.debug("notification service initialized", source: 'initApp');
+  // Never request browser/OS permission without an explicit Settings gesture.
+  await messageNotifications.initialize();
 
   // Initialize theme notifier
   appThemeNotifier.value = settingsDatabase?.get(
@@ -285,110 +284,103 @@ Future<void> initApp() async {
       ) ??
       Constants().systemTheme;
 
-  await initServices();
-  logger?.debug("services initialized", source: 'initApp');
   await _initCloud();
+  await logger?.log('Application initialized', source: 'initApp');
   logger?.debug("cloud initialized", source: 'initApp');
 }
 
 Future<void> _initCloud() async {}
 
 Future<WebexApis?> initServices() async {
-  logger?.debug('start', source: 'initServices');
-  logger?.debug('settingsDatabase is null: ${settingsDatabase == null}',
-      source: 'initServices');
-  if (settingsDatabase != null) {
-    logger?.debug(
-        'settingsDatabase contains tokenSettingsKey: ${settingsDatabase!.containsKey(Constants().tokenSettingsKey)}',
-        source: 'initServices');
-  }
-  logger?.debug('Retrieving token with key: ${Constants().tokenSettingsKey}',
-      source: 'initServices');
   final storedToken = settingsDatabase?.get(Constants().tokenSettingsKey);
-  logger?.debug('storedToken (raw): $storedToken', source: 'initServices');
+  return applyStoredToken(storedToken);
+}
+
+/// Hive deletion events contain the removed value, not a null credential.
+/// Honor deletion before parsing the snapshot so logout cannot replay its token.
+Future<WebexApis?> applyStoredTokenChange(BoxEvent event,
+        {WebexServiceSession? services}) =>
+    applyStoredToken(event.deleted ? null : event.value, services: services);
+
+/// Apply the event's exact snapshot so queued logout/login events keep order.
+Future<WebexApis?> applyStoredToken(dynamic storedToken,
+    {WebexServiceSession? services}) async {
+  token = null;
+  accessToken = null;
   if (storedToken != null) {
     try {
       token = Token.fromStorage(Map<String, dynamic>.from(storedToken));
-      accessToken = token!.accessToken; // Initialize accessToken here
-      logger?.debug('token loaded from storage successfully',
-          source: 'initServices');
-    } catch (e) {
-      logger?.error("Failed to load token from storage: $e",
+      accessToken = token!.accessToken;
+    } catch (_) {
+      logger?.warn('Invalid stored credentials; sign-in required',
           source: 'initServices');
       await settingsDatabase?.delete(Constants().tokenSettingsKey);
-      logger?.debug('tokenSettingsKey deleted from settingsDatabase',
-          source: 'initServices');
     }
   }
-
-  if (token != null) {
-    final webexApisInstance = WebexApis(
-        token: token,
-        clientId: dotenv.env['CLIENT_ID']!,
-        clientSecret: dotenv.env['CLIENT_SECRET']!,
-        onTokenRefreshed: (newToken) async {
-          token = newToken;
-          accessToken = newToken.accessToken;
-          await settingsDatabase?.put(
-              Constants().tokenSettingsKey, newToken.toJson());
-        });
-    logger?.debug("webexApisInstance created: $webexApisInstance",
-        source: 'initServices');
-
-    // Get current user info - removed from startup, load on-demand in profile page
-    // try {
-    //   final meResponse = await webexApisInstance.getMe();
-    //   if (meResponse['id'] != null) {
-    //     currentUserEmail = meResponse['email'] as String?;
-    //     currentUserDatabase?.put('me', meResponse);
-    //     logger?.debug("Current user email: $currentUserEmail",
-    //         source: 'initServices');
-    //   }
-    // } catch (e) {
-    //   logger?.error("Failed to get current user: $e", source: 'initServices');
-    // }
-
-    // Connect to Mercury
-    await webexApisInstance.connectMercury();
-    logger?.debug("Connected to Mercury", source: 'initServices');
-
-    // Listen for Mercury messages
-    webexApisInstance.mercuryMessages.listen((message) {
-      logger?.debug('Mercury message received: $message',
-          source: 'initServices');
-      // Parse the Mercury message to extract new message details
-      final eventType = message['data']?['eventType'];
-
-      if (eventType == 'message') {
-        final actorDisplayName =
-            message['data']?['actor']?['displayName'] ?? 'Unknown Sender';
-        final messageContent = message['data']?['activity']?['object']
-                ?['content'] ??
-            'New message';
-        final roomDisplayName = message['data']?['activity']?['target']
-                ?['displayName'] ??
-            'Unknown Room';
-        final roomId = message['data']?['activity']?['target']?['id'];
-
-        notificationService?.showNotification(
-          LocalNotification(
-            id: DateTime.now().millisecondsSinceEpoch,
-            title: '$actorDisplayName in $roomDisplayName',
-            body: messageContent,
-            payload: roomId != null ? 'new_message_from_$roomId' : null,
-          ),
-        );
-      }
-    });
-
-    tz_latest.initializeTimeZones();
-    tz.setLocalLocation(tz.getLocation('Asia/Kolkata'));
-    return webexApisInstance;
-  }
-  logger?.debug("token is null, returning null WebexApis",
-      source: 'initServices');
-
   tz_latest.initializeTimeZones();
   tz.setLocalLocation(tz.getLocation('Asia/Kolkata'));
-  return null;
+  if (token == null) messageNotifications.endSession();
+  final activeServices = services ?? _serviceSession;
+  final generation = currentAccountGeneration;
+  final api = await activeServices.update(token);
+  if (generation != currentAccountGeneration) return null;
+  if (api != null && identical(activeServices.current, api)) {
+    messageNotifications.bind(api);
+  }
+  return api;
 }
+
+Future<void> signOutServices({WebexServiceSession? services}) async {
+  // Invalidate identity synchronously, before asynchronous transport teardown.
+  // Attach error handling now so failed cache deletion cannot become unhandled
+  // while the socket is still disconnecting. Credential deletion still runs.
+  final identityCleanup = clearCurrentAccountIdentity().catchError((Object _) {
+    logger?.warn('Identity cache cleanup failed during sign-out',
+        source: 'initServices');
+  });
+  try {
+    await (services ?? _serviceSession).update(null);
+  } catch (_) {
+    // Transport cleanup cannot prevent local logout and credential revocation.
+    logger?.warn('Real-time cleanup failed during sign-out',
+        source: 'initServices');
+  } finally {
+    token = null;
+    accessToken = null;
+    // Attempt both independently: failed token storage cleanup must not leave
+    // the previous identity available, and vice versa. Preserve local favorites.
+    await identityCleanup;
+    await settingsDatabase?.delete(Constants().tokenSettingsKey);
+  }
+}
+
+final WebexServiceSession _serviceSession = WebexServiceSession(
+  createApi: (initialToken) {
+    late final WebexApis api;
+    api = WebexApis(
+      token: initialToken,
+      clientId: dotenv.env['CLIENT_ID'],
+      clientSecret: dotenv.env['CLIENT_SECRET'],
+      onTokenRefreshed: (newToken) async {
+        // An in-flight REST refresh from a signed-out instance must not log in again.
+        if (!identical(_serviceSession.current, api)) return;
+        api.setToken(newToken);
+        token = newToken;
+        accessToken = newToken.accessToken;
+        await settingsDatabase?.put(
+            Constants().tokenSettingsKey, newToken.toJson());
+      },
+    );
+    return api;
+  },
+  onEvent: (frame) {
+    final api = _serviceSession.current;
+    if (api == null || !messageNotifications.isBoundTo(api)) return;
+    // The coordinator contains REST/platform failures and bounds event work.
+    unawaited(messageNotifications.handleEvent(frame));
+  },
+  onConnectionError: () {
+    logger?.warn('Real-time connection unavailable; REST remains available',
+        source: 'initServices');
+  },
+);

@@ -39,54 +39,57 @@ class _CallsPageState extends State<CallsPage> {
           );
         } else if (state is CallsError) {
           return Center(
-            child: Card(
-              margin: const EdgeInsets.all(32),
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(12),
+            child: SingleChildScrollView(
+              child: Card(
+                margin: const EdgeInsets.all(32),
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.withValues(alpha: 0.1),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.error_outline,
+                          color: Colors.red,
+                          size: 32,
+                        ),
                       ),
-                      child: const Icon(
-                        Icons.error_outline,
-                        color: Colors.red,
-                        size: 32,
+                      const SizedBox(height: 16),
+                      Text(
+                        state.title,
+                        style:
+                            Theme.of(context).textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Error Loading Calls',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      state.error,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurface
-                                .withValues(alpha: 0.7),
-                          ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                    ElevatedButton.icon(
-                      onPressed: () {
-                        context.read<CallsBloc>().add(
-                              const LoadCalls(forceRefresh: true),
-                            );
-                      },
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Retry'),
-                    ),
-                  ],
+                      const SizedBox(height: 8),
+                      Text(
+                        state.error,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurface
+                                  .withValues(alpha: 0.7),
+                            ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        onPressed: () {
+                          context.read<CallsBloc>().add(
+                                const LoadCalls(forceRefresh: true),
+                              );
+                        },
+                        icon: const Icon(Icons.refresh),
+                        label: Text(state.retryLabel),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -121,7 +124,7 @@ class _CallsPageState extends State<CallsPage> {
                         ),
                         const SizedBox(height: 16),
                         Text(
-                          'No Calls',
+                          'No recent calls',
                           style:
                               Theme.of(context).textTheme.titleMedium?.copyWith(
                                     fontWeight: FontWeight.w600,
@@ -129,7 +132,7 @@ class _CallsPageState extends State<CallsPage> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          'No calls found.\nClick here to open a room.',
+                          'No recent Webex Calling history was returned.',
                           style:
                               Theme.of(context).textTheme.bodyMedium?.copyWith(
                                     color: Theme.of(context)
@@ -149,14 +152,22 @@ class _CallsPageState extends State<CallsPage> {
 
           return PackerCardList<Call>(
             items: state.calls,
-            hasMore: state.hasMore,
-            isLoadingMore: state.isLoadingMore,
-            onLoadMore: () {
-              context.read<CallsBloc>().add(const LoadMoreCalls());
-            },
-            onTap: (call) {},
+            hasMore: false,
             itemBuilder: (call) {
               final timeString = formatDateTime(call.created);
+              final party = call.privacyEnabled
+                  ? 'Private caller'
+                  : call.name?.trim().isNotEmpty == true
+                      ? call.name!
+                      : call.number?.trim().isNotEmpty == true
+                          ? call.number!
+                          : call.personEmail ?? 'Unknown caller';
+              final kind = switch (call.type) {
+                'placed' => 'Outgoing call',
+                'received' => 'Incoming call',
+                'missed' => 'Missed call',
+                _ => call.status ?? 'Call',
+              };
 
               return Row(
                 children: [
@@ -170,10 +181,14 @@ class _CallsPageState extends State<CallsPage> {
                       borderRadius: BorderRadius.circular(10),
                     ),
                     child: Icon(
-                      call.direction == 'inbound'
-                          ? Icons.call_received
-                          : Icons.call_made,
-                      color: Theme.of(context).colorScheme.primary,
+                      call.type == 'missed'
+                          ? Icons.call_missed
+                          : call.direction == 'inbound'
+                              ? Icons.call_received
+                              : Icons.call_made,
+                      color: call.type == 'missed'
+                          ? Theme.of(context).colorScheme.error
+                          : Theme.of(context).colorScheme.primary,
                       size: 24,
                     ),
                   ),
@@ -183,7 +198,7 @@ class _CallsPageState extends State<CallsPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          call.personEmail ?? call.id,
+                          party,
                           style:
                               Theme.of(context).textTheme.titleMedium?.copyWith(
                                     fontWeight: FontWeight.w600,
@@ -192,8 +207,13 @@ class _CallsPageState extends State<CallsPage> {
                           overflow: TextOverflow.ellipsis,
                         ),
                         const SizedBox(height: 4),
+                        if (!call.privacyEnabled &&
+                            call.number?.isNotEmpty == true &&
+                            call.number != party)
+                          Text(call.number!,
+                              style: Theme.of(context).textTheme.bodySmall),
                         Text(
-                          '${call.status ?? 'Unknown'} • ${call.formattedDuration}',
+                          kind,
                           style:
                               Theme.of(context).textTheme.bodySmall?.copyWith(
                                     color: Theme.of(context)
@@ -202,17 +222,10 @@ class _CallsPageState extends State<CallsPage> {
                                         .withValues(alpha: 0.7),
                                   ),
                         ),
+                        Text(timeString,
+                            style: Theme.of(context).textTheme.bodySmall),
                       ],
                     ),
-                  ),
-                  Text(
-                    timeString,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurface
-                              .withValues(alpha: 0.5),
-                        ),
                   ),
                 ],
               );

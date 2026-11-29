@@ -30,6 +30,10 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
   }
 
   Future<void> _loadMeetingDetails() async {
+    setState(() {
+      _isLoading = _meeting == null;
+      _error = null;
+    });
     // First try to load from cache
     try {
       final cachedMeeting =
@@ -37,6 +41,7 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
       if (cachedMeeting != null) {
         setState(() {
           _meeting = Meeting.fromJson(Map<String, dynamic>.from(cachedMeeting));
+          _isLoading = false;
         });
       }
     } catch (e) {
@@ -47,16 +52,21 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
     try {
       final webexApis = context.read<WebexApis>();
       final response = await webexApis.getMeeting(widget.meetingId);
+      if (!mounted) return;
       if (response['id'] != null) {
         final meeting = Meeting.fromJson(response);
         // Cache the meeting details
         await meetingsDatabase?.put('meeting_${widget.meetingId}', response);
+        if (!mounted) return;
         setState(() {
           _meeting = meeting;
           _isLoading = false;
         });
+      } else {
+        throw const FormatException('Missing meeting details');
       }
     } catch (e) {
+      if (!mounted) return;
       // If we had cached data, show it with error indicator
       if (_meeting != null) {
         setState(() {
@@ -66,7 +76,7 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
             source: 'MeetingInfoPage');
       } else {
         setState(() {
-          _error = e.toString();
+          _error = 'Could not load meeting details.';
           _isLoading = false;
         });
       }
@@ -97,6 +107,12 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
             const Icon(Icons.error_outline, size: 48, color: Colors.red),
             const SizedBox(height: 16),
             Text('Error: $_error'),
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
+              onPressed: _loadMeetingDetails,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Retry'),
+            ),
           ],
         ),
       );

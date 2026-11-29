@@ -10,23 +10,35 @@ abstract class SearchState extends Equatable {
 
 class SearchInitial extends SearchState {}
 
-class SearchLoading extends SearchState {}
+class SearchLoading extends SearchState {
+  final String query;
+  const SearchLoading({this.query = ''});
+  @override
+  List<Object> get props => [query];
+}
 
 class SearchLoaded extends SearchState {
   final List<SearchResult> results;
   final List<String> recentSearches;
+  final String query;
+  final bool incomplete;
 
-  const SearchLoaded({this.results = const [], this.recentSearches = const []});
+  const SearchLoaded(
+      {this.results = const [],
+      this.recentSearches = const [],
+      this.query = '',
+      this.incomplete = false});
 
   @override
-  List<Object> get props => [results, recentSearches];
+  List<Object> get props => [results, recentSearches, query, incomplete];
 }
 
 class SearchError extends SearchState {
   final String error;
+  final String query;
 
-  const SearchError(this.error);
+  const SearchError(this.error, {this.query = ''});
 
   @override
-  List<Object> get props => [error];
+  List<Object> get props => [error, query];
 }

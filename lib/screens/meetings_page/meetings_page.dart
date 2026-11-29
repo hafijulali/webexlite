@@ -21,11 +21,31 @@ class MeetingsPage extends StatefulWidget {
 
 class _MeetingsPageState extends State<MeetingsPage> {
   bool _showAllMeetings = false;
+  final _scrollController = ScrollController();
 
   @override
   void initState() {
     super.initState();
     context.read<MeetingsBloc>().add(const LoadMeetings());
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _fillViewport() {
+    if (!mounted || !_showAllMeetings || !_scrollController.hasClients) return;
+    final bloc = context.read<MeetingsBloc>();
+    final state = bloc.state;
+    if (state is MeetingsLoaded &&
+        state.hasMore &&
+        !state.isLoadingMore &&
+        state.paginationError == null &&
+        _scrollController.position.extentAfter < 200) {
+      bloc.add(const LoadMoreMeetings());
+    }
   }
 
   List<Meeting> _getTodayMeetings(List<Meeting> meetings) {
@@ -109,6 +129,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
             ),
           );
         } else if (state is MeetingsLoaded) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => _fillViewport());
           final todayMeetings = _getTodayMeetings(state.meetings);
           final displayedMeetings =
               _showAllMeetings ? state.meetings : todayMeetings;
@@ -174,21 +195,19 @@ class _MeetingsPageState extends State<MeetingsPage> {
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  child: Row(
+                  child: Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
                     children: [
-                      Expanded(
-                        child: Text(
-                          todayMeetings.isNotEmpty
-                              ? 'Today\'s Meetings (${todayMeetings.length})'
-                              : 'All Meetings',
-                          style:
-                              Theme.of(context).textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                    color: todayMeetings.isNotEmpty
-                                        ? Theme.of(context).colorScheme.primary
-                                        : null,
-                                  ),
-                        ),
+                      Text(
+                        'Today\'s Meetings (${todayMeetings.length})',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: todayMeetings.isNotEmpty
+                                  ? Theme.of(context).colorScheme.primary
+                                  : null,
+                            ),
                       ),
                       TextButton.icon(
                         onPressed: () {
@@ -206,16 +225,16 @@ class _MeetingsPageState extends State<MeetingsPage> {
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  child: Row(
+                  child: Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
                     children: [
-                      Expanded(
-                        child: Text(
-                          'All Meetings',
-                          style:
-                              Theme.of(context).textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                        ),
+                      Text(
+                        'All Meetings',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
                       ),
                       TextButton.icon(
                         onPressed: () {
@@ -269,8 +288,11 @@ class _MeetingsPageState extends State<MeetingsPage> {
                         ),
                       )
                     : PackerCardList<Meeting>(
+                        controller: _scrollController,
                         items: displayedMeetings,
-                        hasMore: _showAllMeetings ? state.hasMore : false,
+                        hasMore: _showAllMeetings &&
+                            state.hasMore &&
+                            state.paginationError == null,
                         isLoadingMore: state.isLoadingMore,
                         onLoadMore: () {
                           context
@@ -370,6 +392,17 @@ class _MeetingsPageState extends State<MeetingsPage> {
                         },
                       ),
               ),
+              if (_showAllMeetings && state.paginationError != null)
+                Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: TextButton.icon(
+                    onPressed: () => context
+                        .read<MeetingsBloc>()
+                        .add(const LoadMoreMeetings()),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry loading meetings'),
+                  ),
+                ),
             ],
           );
         }

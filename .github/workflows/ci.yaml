@@ -38,6 +38,11 @@ jobs:
       - name: Install Dependencies
         run: flutter pub get
 
+      - name: Run tests
+        run: |
+          cp .env.example .env
+          flutter test
+
   build_android:
     name: Build Android
     runs-on: ubuntu-latest
@@ -57,17 +62,9 @@ jobs:
           PROP: ${{ secrets.PROP }}
           ENV: ${{ secrets.ENV }}
         run: |
-          cat << EOF > android/key.properties
-          ${{ secrets.PROP }}
-          EOF
-
-          cat << EOF | base64 -d > android/android-prod.keystore
-          ${{ secrets.KEY }}
-          EOF
-
-          cat << EOF > .env
-          ${{ secrets.ENV }}
-          EOF
+          printf '%s\n' "$PROP" > android/key.properties
+          printf '%s' "$KEY" | base64 -d > android/android-prod.keystore
+          printf '%s\n' "$ENV" > .env
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -75,7 +72,7 @@ jobs:
           cache: true
 
       - name: Build APK
-        run: flutter build apk --release --obfuscate --split-per-abi --split-debug-info .debug
+        run: make build-apk
 
       - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
@@ -91,7 +88,7 @@ jobs:
     runs-on: macos-latest
     needs: setup
     outputs:
-      app_path: artifacts/${{ needs.setup.outputs.app_name }}-${{ needs.setup.outputs.app_version }}-ios.app
+      app_path: ${{ needs.setup.outputs.app_name }}-ios-unsigned.zip
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -103,17 +100,9 @@ jobs:
           PROP: ${{ secrets.PROP }}
           ENV: ${{ secrets.ENV }}
         run: |
-          cat << EOF > android/key.properties
-          ${{ secrets.PROP }}
-          EOF
-
-          cat << EOF | base64 -d > android/android-prod.keystore
-          ${{ secrets.KEY }}
-          EOF
-
-          cat << EOF > .env
-          ${{ secrets.ENV }}
-          EOF
+          printf '%s\n' "$PROP" > android/key.properties
+          printf '%s' "$KEY" | base64 -d > android/android-prod.keystore
+          printf '%s\n' "$ENV" > .env
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -135,13 +124,18 @@ jobs:
           cd ..
 
       - name: Build iOS (No Code Signing)
-        run: flutter build ipa --release --no-codesign
+        run: make build-ios
+
+      - name: Archive unsigned iOS app
+        env:
+          APP_NAME: ${{ needs.setup.outputs.app_name }}
+        run: ditto -c -k --sequesterRsrc --keepParent build/ios/iphoneos/Runner.app "${APP_NAME}-ios-unsigned.zip"
 
       - name: Upload iOS Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ios-build
-          path: build/ios/ipa/${{ needs.setup.outputs.app_name }}.ipa
+          path: ${{ needs.setup.outputs.app_name }}-ios-unsigned.zip
 
   build_linux:
     name: Build Linux
@@ -160,17 +154,9 @@ jobs:
           PROP: ${{ secrets.PROP }}
           ENV: ${{ secrets.ENV }}
         run: |
-          cat << EOF > android/key.properties
-          ${{ secrets.PROP }}
-          EOF
-
-          cat << EOF | base64 -d > android/android-prod.keystore
-          ${{ secrets.KEY }}
-          EOF
-
-          cat << EOF > .env
-          ${{ secrets.ENV }}
-          EOF
+          printf '%s\n' "$PROP" > android/key.properties
+          printf '%s' "$KEY" | base64 -d > android/android-prod.keystore
+          printf '%s\n' "$ENV" > .env
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -193,7 +179,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-build-x64
-          path: ${{ env.APP_NAME }}-linux-x64.tar.gz
+          path: ${{ needs.setup.outputs.app_name }}-linux-x64.tar.gz
 
   build_macos:
     name: Build macOS
@@ -212,17 +198,9 @@ jobs:
           PROP: ${{ secrets.PROP }}
           ENV: ${{ secrets.ENV }}
         run: |
-          cat << EOF > android/key.properties
-          ${{ secrets.PROP }}
-          EOF
-
-          cat << EOF | base64 -d > android/android-prod.keystore
-          ${{ secrets.KEY }}
-          EOF
-
-          cat << EOF > .env
-          ${{ secrets.ENV }}
-          EOF
+          printf '%s\n' "$PROP" > android/key.properties
+          printf '%s' "$KEY" | base64 -d > android/android-prod.keystore
+          printf '%s\n' "$ENV" > .env
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -240,7 +218,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-build
-          path: ${{ env.APP_NAME }}-macos.zip
+          path: ${{ needs.setup.outputs.app_name }}-macos.zip
 
   build_windows:
     name: Build Windows
@@ -259,17 +237,9 @@ jobs:
           PROP: ${{ secrets.PROP }}
           ENV: ${{ secrets.ENV }}
         run: |
-          cat << EOF > android/key.properties
-          ${{ secrets.PROP }}
-          EOF
-
-          cat << EOF | base64 -d > android/android-prod.keystore
-          ${{ secrets.KEY }}
-          EOF
-
-          cat << EOF > .env
-          ${{ secrets.ENV }}
-          EOF
+          printf '%s\n' "$PROP" > android/key.properties
+          printf '%s' "$KEY" | base64 -d > android/android-prod.keystore
+          printf '%s\n' "$ENV" > .env
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -288,7 +258,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-build-x64
-          path: ${{ env.APP_NAME }}-windows-x64.zip
+          path: ${{ needs.setup.outputs.app_name }}-windows-x64.zip
 
   release:
     runs-on: ubuntu-latest
@@ -304,8 +274,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
         with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
+          tag_name: ${{ github.ref_name }}
+          release_name: Release ${{ github.ref_name }}
           draft: false
           prerelease: false
 
@@ -318,14 +288,15 @@ jobs:
 
       - name: Upload Release Assets
         env:
+          GH_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
           VERSION: ${{ steps.get_version.outputs.VERSION }}
           APP_NAME: ${{ needs.setup.outputs.app_name }}
         run: |
-          gh release upload ${{ github.ref }} artifacts/android-builds/app-arm64-v8a-release.apk#${APP_NAME}-${VERSION}-android-arm64.apk
-          gh release upload ${{ github.ref }} artifacts/android-builds/app-armeabi-v7a-release.apk#${APP_NAME}-${VERSION}-android-armeabi-v7a.apk
-          gh release upload ${{ github.ref }} artifacts/android-builds/app-x86_64-release.apk#${APP_NAME}-${VERSION}-android-x86_64.apk
-          gh release upload ${{ github.ref }} artifacts/linux-build-x64/${APP_NAME}-linux-x64.tar.gz#${APP_NAME}-${VERSION}-linux-x64.tar.gz
-          gh release upload ${{ github.ref }} artifacts/windows-build-x64/${APP_NAME}-windows-x64.zip#${APP_NAME}-${VERSION}-windows-x64.zip
-          gh release upload ${{ github.ref }} artifacts/macos-build/${APP_NAME}-macos.zip#${APP_NAME}-${VERSION}-macos.zip
-          gh release upload ${{ github.ref }} artifacts/ios-build/${APP_NAME}.ipa#${APP_NAME}-${VERSION}-ios.ipa
+          gh release upload ${{ github.ref_name }} artifacts/android-builds/app-arm64-v8a-release.apk#${APP_NAME}-${VERSION}-android-arm64.apk
+          gh release upload ${{ github.ref_name }} artifacts/android-builds/app-armeabi-v7a-release.apk#${APP_NAME}-${VERSION}-android-armeabi-v7a.apk
+          gh release upload ${{ github.ref_name }} artifacts/android-builds/app-x86_64-release.apk#${APP_NAME}-${VERSION}-android-x86_64.apk
+          gh release upload ${{ github.ref_name }} artifacts/linux-build-x64/${APP_NAME}-linux-x64.tar.gz#${APP_NAME}-${VERSION}-linux-x64.tar.gz
+          gh release upload ${{ github.ref_name }} artifacts/windows-build-x64/${APP_NAME}-windows-x64.zip#${APP_NAME}-${VERSION}-windows-x64.zip
+          gh release upload ${{ github.ref_name }} artifacts/macos-build/${APP_NAME}-macos.zip#${APP_NAME}-${VERSION}-macos.zip
+          gh release upload ${{ github.ref_name }} artifacts/ios-build/${APP_NAME}-ios-unsigned.zip#${APP_NAME}-${VERSION}-ios-unsigned.zip

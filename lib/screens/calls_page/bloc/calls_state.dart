@@ -19,7 +19,7 @@ class CallsLoaded extends CallsState {
 
   const CallsLoaded({
     required this.calls,
-    this.hasMore = true,
+    this.hasMore = false,
     this.isLoadingMore = false,
   });
 
@@ -41,9 +41,12 @@ class CallsLoaded extends CallsState {
 
 class CallsError extends CallsState {
   final String error;
+  final String title;
+  final String retryLabel;
 
-  const CallsError(this.error);
+  const CallsError(this.error,
+      {this.title = 'Error Loading Calls', this.retryLabel = 'Retry'});
 
   @override
-  List<Object?> get props => [error];
+  List<Object?> get props => [error, title, retryLabel];
 }

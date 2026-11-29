@@ -1,4 +1,3 @@
-import 'package:packer/notifications/models.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
 
@@ -13,6 +12,8 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
+import '../../core/services/notification_platform.dart';
+import '../../core/services/message_notifications.dart';
 import 'app_theme/app_theme.dart';
 
 import 'blocked_list/blocked_list.dart';
@@ -24,13 +25,16 @@ import 'items_limit/items_limit.dart';
 import 'landing_page/landing_page.dart';
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key, this.notifications});
+  final MessageNotifications? notifications;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  MessageNotifications get _notifications =>
+      widget.notifications ?? messageNotifications;
   bool _useMessageOverlay = false;
   int _cacheExpiryTime = 60; // Default to 60 minutes
 
@@ -183,6 +187,9 @@ class _SettingsPageState extends State<SettingsPage> {
             false;
 
         if (confirmSignOut) {
+          // Disconnect before clearing settings emits the token-removal event
+          // and unmounts the provider subtree.
+          await signOutServices();
           logger?.debug("User confirmed sign out. Clearing Hive boxes.",
               source: 'SettingsPage');
           await settingsDatabase?.clear();
@@ -194,7 +201,6 @@ class _SettingsPageState extends State<SettingsPage> {
           await meetingsDatabase?.clear();
           await Hive.openBox<dynamic>('webexlite').then((box) => box.clear());
 
-          await context.read<WebexApis>().signOut();
           await settingsDatabase?.delete(Constants().tokenSettingsKey);
           if (context.mounted) {
             _navigateToLogin(context);
@@ -219,8 +225,9 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     logger?.debug("initState", source: 'SettingsPage');
-    getAppVersion()
-        .then((String version) => setState(() => appVersion = version));
+    getAppVersion().then((String version) {
+      if (mounted) setState(() => appVersion = version);
+    });
     _useMessageOverlay =
         settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? true;
     _cacheExpiryTime =
@@ -267,19 +274,47 @@ class _SettingsPageState extends State<SettingsPage> {
     return ListTile(
       leading: const Icon(Icons.notification_add_outlined),
       title: const Text('Send Test Notification'),
-      onTap: () {
-        notificationService?.showNotification(
-          LocalNotification(
-            id: 99,
-            title: 'Test Notification',
-            body: 'This is a test notification from WebexLite.',
-            payload: 'test_notification',
-          ),
-        );
-        showSnackbar('Test notification sent.');
+      subtitle: const Text('Show a local notification on this device.'),
+      onTap: () async {
+        final result = await _notifications.sendTest();
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(switch (result) {
+          NotificationDelivery.submitted =>
+            'Notification submitted. Device settings may silence it.',
+          NotificationDelivery.permissionRequired =>
+            'Choose Enable notifications first.',
+          NotificationDelivery.denied =>
+            'Notifications are blocked. Allow them in browser or system settings.',
+          NotificationDelivery.unsupported =>
+            'Notifications are unavailable on this device or app session.',
+          NotificationDelivery.failed =>
+            'Could not submit a notification. Check View Logs and device notification settings.',
+        })));
       },
     );
   }
+
+  ListTile _enableNotifications(BuildContext context) => ListTile(
+        leading: const Icon(Icons.notifications_active_outlined),
+        title: const Text('Enable notifications'),
+        subtitle: const Text('Allow incoming message alerts on this device.'),
+        onTap: () async {
+          final permission = await _notifications.enable();
+          if (!context.mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(switch (permission) {
+            NotificationPermission.granted =>
+              'Notifications enabled. You can send a test notification.',
+            NotificationPermission.denied =>
+              'Notifications are blocked. Allow them in browser or system settings.',
+            NotificationPermission.notRequested =>
+              'Permission was not granted. You can try again.',
+            NotificationPermission.unsupported =>
+              'Notifications are unavailable on this device or app session.',
+          })));
+        },
+      );
 
   List<Widget> _widgetsTiles(BuildContext context) {
     return <Widget>[
@@ -324,6 +359,8 @@ class _SettingsPageState extends State<SettingsPage> {
       _viewLogs(context),
       const SizedBox(height: 16),
       _exportLogs(context),
+      const SizedBox(height: 16),
+      _enableNotifications(context),
       const SizedBox(height: 16),
       _sendTestNotification(context),
       const SizedBox(height: 16),

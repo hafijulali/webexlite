@@ -10,9 +10,42 @@ import 'messages_state.dart';
 class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
   final int maxItems = 50;
   final WebexApis webexApis;
+  int _loadGeneration = 0;
+  final Set<String> _pendingDeletes = {};
+  // A successful DELETE is authoritative even when a refresh already in
+  // flight returns a pre-deletion snapshot. IDs are scoped to their room.
+  final Map<String, Set<String>> _confirmedDeletes = {};
+  final Map<String, String> _failedDeletes = {};
+  final Map<String, Message> _deleteTargets = {};
+  String? _activeRoomId;
+
+  bool _wasDeleted(Message message) =>
+      _confirmedDeletes[message.roomId]?.contains(message.id) ?? false;
+
+  List<Message> _withoutDeleted(Iterable<Message> messages) =>
+      messages.where((message) => !_wasDeleted(message)).toList();
+
+  MessagesLoaded _withMutations(MessagesLoaded loaded, String roomId) {
+    final failedId = _failedDeletes[roomId];
+    final hasFailure = failedId != null &&
+        (loaded.messages.any((message) => message.id == failedId) ||
+            _deleteTargets[failedId]?.roomId == roomId);
+    return loaded.copyWith(
+      deletedMessageIds: Set.unmodifiable(_confirmedDeletes[roomId] ?? {}),
+      deletingMessageIds: Set.unmodifiable(loaded.messages
+          .where((message) => _pendingDeletes.contains(message.id))
+          .map((message) => message.id)),
+      deleteError:
+          hasFailure ? 'Message could not be deleted. Try again.' : null,
+      failedDeleteMessageId: hasFailure ? failedId : null,
+      clearDeleteError: !hasFailure,
+    );
+  }
 
   MessagesBloc({required this.webexApis}) : super(MessagesInitial()) {
     on<LoadMessages>((event, emit) async {
+      _activeRoomId = event.roomId;
+      final generation = ++_loadGeneration;
       final cacheExpiryTime = settingsDatabase?.get(
             Constants().cacheExpiryTimeSettingsKey,
             defaultValue: 60,
@@ -53,11 +86,16 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                     }
                   })
                   .whereType<Message>()
+                  .where((message) => !_wasDeleted(message))
                   .toList();
-              emit(MessagesLoaded(
-                messages: messages,
-                hasMore: false,
-              ));
+              emit(_withMutations(
+                  MessagesLoaded(
+                    messages: messages,
+                    hasMore: messagesDatabase?.get('${event.roomId}_has_more')
+                            as bool? ??
+                        messages.length >= maxItems,
+                  ),
+                  event.roomId));
               return;
             } else {
               logger?.debug('Messages cache expired for room ${event.roomId}',
@@ -77,6 +115,9 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
       try {
         final response =
             await webexApis.getMessages(max: maxItems, roomId: event.roomId);
+        // Mercury bursts can overlap REST requests. Only the newest request
+        // may publish state or cache data, even if an older response arrives last.
+        if (generation != _loadGeneration || emit.isDone) return;
         if (response['items'] != null) {
           final messages = (response['items'] as List)
               .map((item) {
@@ -94,20 +135,35 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 }
               })
               .whereType<Message>()
+              .where((message) => !_wasDeleted(message))
               .toList();
 
-          await messagesDatabase?.put(event.roomId, response['items']);
+          await messagesDatabase?.put(
+              event.roomId,
+              (response['items'] as List)
+                  .where((item) =>
+                      item is! Map ||
+                      !(_confirmedDeletes[event.roomId]?.contains(item['id']) ??
+                          false))
+                  .toList());
+          if (generation != _loadGeneration || emit.isDone) return;
           await messagesDatabase?.put('${event.roomId}_cached_at',
               DateTime.now().millisecondsSinceEpoch);
-          emit(MessagesLoaded(
-            messages: messages,
-            hasMore: messages.length >= maxItems,
-          ));
+          await messagesDatabase?.put('${event.roomId}_has_more',
+              (response['items'] as List).length >= maxItems);
+          if (generation != _loadGeneration || emit.isDone) return;
+          emit(_withMutations(
+              MessagesLoaded(
+                messages: _withoutDeleted(messages),
+                hasMore: (response['items'] as List).length >= maxItems,
+              ),
+              event.roomId));
         } else {
           emit(MessagesError(
               response['message'] as String? ?? 'Failed to load messages.'));
         }
       } catch (e, st) {
+        if (generation != _loadGeneration || emit.isDone) return;
         logger?.error('Error during API call',
             source: 'MessagesBloc',
             stackTrace: st,
@@ -121,19 +177,26 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
       final currentState = state as MessagesLoaded;
 
       if (!currentState.hasMore || currentState.isLoadingMore) return;
+      final generation = ++_loadGeneration;
 
-      emit(currentState.copyWith(isLoadingMore: true));
+      emit(currentState.copyWith(
+          isLoadingMore: true, clearPaginationError: true));
 
       try {
         final lastMessage = currentState.messages.isNotEmpty
             ? currentState.messages.last
             : null;
+        if (lastMessage?.created == null) {
+          emit(currentState.copyWith(hasMore: false, isLoadingMore: false));
+          return;
+        }
 
         final response = await webexApis.getMessages(
           max: maxItems,
           roomId: lastMessage?.roomId ?? '',
           before: lastMessage?.created?.toIso8601String(),
         );
+        if (generation != _loadGeneration || emit.isDone) return;
 
         if (response['items'] != null) {
           final newMessages = (response['items'] as List)
@@ -152,59 +215,120 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 }
               })
               .whereType<Message>()
+              .where((message) => !_wasDeleted(message))
               .toList();
 
           // Skip duplicates
           final filteredNewMessages = <Message>[];
+          final seen =
+              currentState.messages.map((message) => message.id).toSet();
           for (final message in newMessages) {
-            if (currentState.messages.any((m) => m.id == message.id)) {
-              continue;
-            }
-            filteredNewMessages.add(message);
+            if (seen.add(message.id)) filteredNewMessages.add(message);
           }
 
-          final allMessages = [
-            ...currentState.messages,
-            ...filteredNewMessages
-          ];
-          emit(MessagesLoaded(
+          final allMessages = _withoutDeleted(
+              [...currentState.messages, ...filteredNewMessages]);
+          final hasMore = (response['items'] as List).length >= maxItems &&
+              filteredNewMessages.isNotEmpty;
+          await messagesDatabase?.putAll({
+            lastMessage!.roomId:
+                allMessages.map((message) => message.toJson()).toList(),
+            '${lastMessage.roomId}_has_more': hasMore,
+          });
+          if (generation != _loadGeneration || emit.isDone) return;
+          final latest = state as MessagesLoaded;
+          emit(latest.copyWith(
             messages: allMessages,
-            hasMore: filteredNewMessages.length >= maxItems,
+            hasMore: hasMore,
             isLoadingMore: false,
+            clearPaginationError: true,
           ));
+        } else {
+          throw StateError('Missing message page items');
         }
       } catch (e, st) {
+        if (generation != _loadGeneration || emit.isDone) return;
         logger?.error('Error loading more messages',
             source: 'MessagesBloc',
             stackTrace: st,
             extra: {'error': e.toString()});
-        emit(currentState.copyWith(isLoadingMore: false));
+        final latest =
+            state is MessagesLoaded ? state as MessagesLoaded : currentState;
+        emit(latest.copyWith(
+            messages: _withoutDeleted(latest.messages),
+            isLoadingMore: false,
+            paginationError: 'Could not load older messages.'));
       }
     });
 
     on<DeleteMessage>((event, emit) async {
-      if (state is MessagesLoaded) {
-        final currentState = state as MessagesLoaded;
-        final updatedMessages = currentState.messages
-            .where((msg) => msg.id != event.messageId)
-            .toList();
-        emit(currentState.copyWith(messages: updatedMessages));
-
+      if (state is! MessagesLoaded ||
+          _pendingDeletes.contains(event.messageId)) {
+        return;
+      }
+      final currentState = state as MessagesLoaded;
+      final target = currentState.messages
+          .where((message) => message.id == event.messageId).firstOrNull ??
+          event.message ?? _deleteTargets[event.messageId];
+      if (target == null || target.id != event.messageId ||
+          target.roomId != _activeRoomId) {
+        return;
+      }
+      _deleteTargets[event.messageId] = target;
+      _failedDeletes.remove(target.roomId);
+      _pendingDeletes.add(event.messageId);
+      emit(currentState.copyWith(
+        deletingMessageIds: Set.unmodifiable(
+            {...currentState.deletingMessageIds, event.messageId}),
+        clearDeleteError: true,
+      ));
+      try {
+        await webexApis.deleteMessage(event.messageId);
+        (_confirmedDeletes[target.roomId] ??= {}).add(event.messageId);
+        // Invalidate only this room. If an overlapping refresh writes later,
+        // it filters confirmed deletions before publishing or caching them.
         try {
-          await webexApis.deleteMessage(event.messageId);
-          logger?.debug('Message deleted: ${event.messageId}',
-              source: 'MessagesBloc');
-        } catch (e, st) {
-          logger?.error('Failed to delete message from API',
-              source: 'MessagesBloc',
-              stackTrace: st,
-              extra: {'message_id': event.messageId});
+          final cache = messagesDatabase;
+          await cache?.delete(target.roomId);
+          await cache?.delete('${target.roomId}_cached_at');
+        } catch (_) {
+          // Cache persistence cannot turn a confirmed server deletion into a
+          // failed operation; this bloc still filters the authoritative ID.
         }
+        if (emit.isDone ||
+            state is! MessagesLoaded ||
+            _activeRoomId != target.roomId) {
+          return;
+        }
+        final latest = state as MessagesLoaded;
+        emit(latest.copyWith(
+          messages: _withoutDeleted(latest.messages),
+          deletedMessageIds: Set.unmodifiable(_confirmedDeletes[target.roomId] ?? {}),
+          deletingMessageIds: Set.unmodifiable(
+              {...latest.deletingMessageIds}..remove(event.messageId)),
+        ));
+      } catch (_) {
+        if (emit.isDone || _activeRoomId != target.roomId) {
+          return;
+        }
+        _pendingDeletes.remove(event.messageId);
+        _failedDeletes[target.roomId] = event.messageId;
+        if (state is! MessagesLoaded) return;
+        final latest = state as MessagesLoaded;
+        emit(latest.copyWith(
+          deletingMessageIds: Set.unmodifiable(
+              {...latest.deletingMessageIds}..remove(event.messageId)),
+          deleteError: 'Message could not be deleted. Try again.',
+          failedDeleteMessageId: event.messageId,
+        ));
+      } finally {
+        _pendingDeletes.remove(event.messageId);
       }
     });
 
     on<SearchMessages>((event, emit) async {
-      if (state is! MessagesLoaded) return;
+      _activeRoomId = event.roomId;
+      final generation = ++_loadGeneration;
 
       emit(MessagesSearching(event.query));
 
@@ -213,6 +337,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           max: 50,
           roomId: event.roomId,
         );
+        if (generation != _loadGeneration || emit.isDone) return;
 
         if (response['items'] != null) {
           final allMessages = (response['items'] as List)
@@ -229,6 +354,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 }
               })
               .whereType<Message>()
+              .where((message) => !_wasDeleted(message))
               .toList();
 
           final filteredMessages = allMessages
@@ -237,13 +363,16 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                   msg.text!.toLowerCase().contains(event.query.toLowerCase()))
               .toList();
 
-          emit(MessagesLoaded(
-            messages: filteredMessages,
-            hasMore: false,
-            isLoadingMore: false,
-          ));
+          emit(_withMutations(
+              MessagesLoaded(
+                messages: filteredMessages,
+                hasMore: false,
+                isLoadingMore: false,
+              ),
+              event.roomId));
         }
       } catch (e, st) {
+        if (generation != _loadGeneration || emit.isDone) return;
         logger?.error('Error searching messages',
             source: 'MessagesBloc', stackTrace: st);
         emit(MessagesError(e.toString()));
