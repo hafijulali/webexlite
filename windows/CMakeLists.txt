@@ -55,6 +55,8 @@ add_subdirectory("runner")
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
+# Firebase C++ still requests legacy policies; CMake 4 requires at least 3.5.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(flutter/generated_plugins.cmake)
 
 

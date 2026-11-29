@@ -279,6 +279,35 @@ overwrites it. `.artifacts/` is ignored by Git and outside `build/`, so
 Release packaging does not fix the browser OAuth security limitation: `.env`
 is still bundled into web output. Never publish secrets or access tokens in it.
 
+### GitHub release workflow
+
+`.github/workflows/ci.yaml` tests pushes to `next` and `master`, then builds
+Android, iOS, macOS, Linux, Windows and web independently. Successful builds
+upload downloadable `dist-<platform>` workflow artifacts. Only a pushed `v*`
+tag publishes a GitHub Release, after every platform succeeds. The tag must
+match the version in `pubspec.yaml` without its `+build` suffix; a branch push
+does not create a release or change an existing tag.
+
+Package filenames are derived from the pubspec, not a hard-coded project name:
+`<appName>-<version>-<platform>-<cpu>.<extension>`. For example,
+`webexlite-0.2.0-android-arm64.apk` or
+`webexlite-0.2.0-windows-x64.zip`. Android CPUs are `arm64`, `armv7` and `x64`;
+Apple desktop bundles report their actual CPU (`universal` for both Apple
+Silicon and Intel). Web uses `any`. Desktop archives include required runtime
+libraries and assets, not just the executable. iOS ships an unsigned `.app`
+archive requiring signing/provisioning, not an installable IPA; macOS builds
+are not Developer ID signed or notarized.
+
+Android requires repository secrets `KEY` (base64 keystore) and `PROP`
+(`android/key.properties`). `ENV`, when configured, supplies the bundled
+native application configuration. Web allowlists only `CLIENT_ID` and clears
+`CLIENT_SECRET`; the current client needs a server-side token-exchange integration
+before production web sign-in can work securely. Do not put account tokens or
+confidential credentials in bundled configuration. Publishing uses the
+workflow's scoped `GITHUB_TOKEN` with `contents: write` only in the release
+job; no personal access token is required. Build diagnostics are separate
+seven-day workflow artifacts and are not attached to the release.
+
 ## Tests
 
 To run all tests:

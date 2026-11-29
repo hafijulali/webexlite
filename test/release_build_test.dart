@@ -15,13 +15,19 @@ void main() {
         isFalse);
   });
 
-  test('CI archives unsigned iOS apps and uploads using the tag name', () {
+  test('CI packages unsigned iOS apps and publishes only existing version tags',
+      () {
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
     expect(workflow, contains('make build-ios'));
-    expect(workflow, contains('-ios-unsigned.zip'));
+    expect(workflow, contains(r'${APP_NAME}-${APP_VERSION}-ios-arm64.zip'));
     expect(workflow, isNot(contains('flutter build ipa')));
     expect(workflow, isNot(contains(r'gh release upload ${{ github.ref }}')));
-    expect(workflow, contains(r'gh release upload ${{ github.ref_name }}'));
+    expect(workflow, contains('github.ref_type == \'tag\''));
+    expect(workflow,
+        contains(r'gh release create "$GITHUB_REF_NAME" --verify-tag'));
+    expect(workflow, contains('permissions:\n      contents: write'));
+    expect(workflow, contains('pattern: dist-*'));
+    expect(workflow, isNot(contains('secrets.GH_PAT')));
   });
 
   late Directory workspace;
