@@ -75,7 +75,7 @@ void main() {
                 allowInsecureLocalhost: true,
                 connectTimeout: const Duration(seconds: 1),
                 maxRetries: 0)),
-        onConnectionError: () {
+        onConnectionError: (_) {
           if (!failed.isCompleted) failed.complete();
         });
     try {
@@ -164,7 +164,7 @@ void main() {
                 allowInsecureLocalhost: true,
                 connectTimeout: const Duration(seconds: 2),
                 maxRetries: 0)),
-        onConnectionError: () {
+        onConnectionError: (_) {
           failures++;
         });
     try {

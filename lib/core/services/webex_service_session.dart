@@ -8,7 +8,7 @@ class WebexServiceSession {
       {required this.createApi, this.onEvent, this.onConnectionError});
   final WebexApis Function(Token) createApi;
   final void Function(Map<String, dynamic>)? onEvent;
-  final void Function()? onConnectionError;
+  final void Function(Object error)? onConnectionError;
   WebexApis? _api;
   WebexApis? _connectingApi;
   StreamSubscription<Map<String, dynamic>>? _events;
@@ -66,7 +66,7 @@ class WebexServiceSession {
       try {
         await api.connectMercury();
         return;
-      } catch (_) {
+      } catch (error) {
         if (!identical(_api, api)) return;
         // A Hive update may have joined an older in-flight authorization.
         // Retry once with the fresh token, never repeatedly with the same one.
@@ -75,7 +75,7 @@ class WebexServiceSession {
             api.token?.accessToken != null) {
           continue;
         }
-        onConnectionError?.call();
+        onConnectionError?.call(error);
         return;
       }
     }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -19,6 +20,7 @@ import 'bloc/messages_event.dart';
 import 'bloc/messages_state.dart';
 import 'widgets/message_composer.dart';
 import 'widgets/message_attachments.dart';
+import 'widgets/message_body.dart';
 import 'thread_model.dart';
 
 String _date(DateTime value) =>
@@ -56,6 +58,9 @@ class _MessagesPageState extends State<MessagesPage>
   Map<String, dynamic>? _account;
   int? _verifiedAccountGeneration;
   bool _accountRequested = false;
+  bool _accountError = false;
+  bool _renderMarkdown = true;
+  int _renderingGeneration = currentAccountGeneration;
   bool _searching = false;
   String? _submittedQuery;
   late MessageThreads _threads;
@@ -170,20 +175,58 @@ class _MessagesPageState extends State<MessagesPage>
   Future<void> _loadAccount() async {
     final generation = currentAccountGeneration;
     final api = context.read<WebexApis>();
+    bool isCurrent() =>
+        mounted &&
+        generation == currentAccountGeneration &&
+        identical(api, context.read<WebexApis>());
     // A legacy cached identity is not proof of the current authenticated user.
     try {
-      final account = await api.getMe();
-      if (!mounted ||
-          generation != currentAccountGeneration ||
-          !identical(api, context.read<WebexApis>()) ||
-          account['id'] == null) {
-        return;
+      final account = await api.getMe().timeout(const Duration(seconds: 15));
+      if (!isCurrent()) return;
+      final id = account['id'];
+      if (id is! String || id.trim().isEmpty) {
+        throw const FormatException('Missing account identity');
       }
       setState(() {
         _account = account;
         _verifiedAccountGeneration = generation;
+        _accountError = false;
+        _renderMarkdown = _readMarkdownPreference();
       });
-    } catch (_) {/* Unconfirmed senders remain incoming. */}
+    } catch (_) {
+      if (isCurrent()) setState(() => _accountError = true);
+    }
+  }
+
+  String? get _markdownPreferenceKey {
+    if (_verifiedAccountGeneration != currentAccountGeneration) return null;
+    final id = _account?['id'];
+    if (id is! String || id.isEmpty) return null;
+    // Encode components separately from the namespace to avoid ambiguous IDs.
+    return 'message-rendering:${jsonEncode([id, widget.roomId])}';
+  }
+
+  bool _readMarkdownPreference() {
+    final key = _markdownPreferenceKey;
+    return key == null || settingsDatabase?.get(key) != false;
+  }
+
+  void _toggleMarkdown() {
+    final key = _markdownPreferenceKey;
+    setState(() => _renderMarkdown = !_renderMarkdown);
+    // Until getMe confirms the account, a toggle affects this view only.
+    // Never bind an unverified legacy cached identity to persisted settings.
+    if (key != null) {
+      unawaited(_saveMarkdownPreference(key, _renderMarkdown));
+    }
+  }
+
+  Future<void> _saveMarkdownPreference(String key, bool enabled) async {
+    try {
+      await settingsDatabase?.put(key, enabled);
+    } catch (_) {
+      // An unavailable settings store must not prevent reading this chat.
+    }
   }
 
   bool _isOwn(Message message) {
@@ -243,6 +286,7 @@ class _MessagesPageState extends State<MessagesPage>
   void didUpdateWidget(covariant MessagesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.roomId != widget.roomId) {
+      _renderMarkdown = _readMarkdownPreference();
       _renderedMessages.clear();
       _renderedState = null;
       _threads.dispose();
@@ -280,10 +324,19 @@ class _MessagesPageState extends State<MessagesPage>
           icon: Icons.copy,
           label: 'Copy',
           onTap: () async {
-            await Clipboard.setData(
-                ClipboardData(text: message.text ?? message.markdown ?? ''));
+            await Clipboard.setData(ClipboardData(
+                text: MessageBody.plainText(
+                    text: message.text,
+                    markdown: message.markdown,
+                    html: message.html)));
             if (mounted) showSnackbar('Copied to clipboard');
           }),
+      ContextMenuItem(
+          icon: _renderMarkdown
+              ? Icons.check_box_outlined
+              : Icons.check_box_outline_blank,
+          label: 'Render Markdown',
+          onTap: _toggleMarkdown),
       if (_isOwn(message))
         ContextMenuItem(
             icon: Icons.delete_outline,
@@ -347,6 +400,7 @@ class _MessagesPageState extends State<MessagesPage>
             tooltip: 'Conversation options',
             onSelected: (action) {
               if (action == 'refresh') _refresh();
+              if (action == 'markdown') _toggleMarkdown();
               if (action == 'profile') {
                 Navigator.push(
                     context,
@@ -360,11 +414,18 @@ class _MessagesPageState extends State<MessagesPage>
                 safePushNamed(context, Constants().settingsPageRoute);
               }
             },
-            itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'refresh', child: Text('Refresh')),
-                  PopupMenuItem(value: 'profile', child: Text('Room details')),
-                  PopupMenuItem(value: 'favorites', child: Text('Favorites')),
-                  PopupMenuItem(value: 'settings', child: Text('Settings')),
+            itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'refresh', child: Text('Refresh')),
+                  CheckedPopupMenuItem(
+                      value: 'markdown',
+                      checked: _renderMarkdown,
+                      child: const Text('Render Markdown')),
+                  const PopupMenuItem(
+                      value: 'profile', child: Text('Room details')),
+                  const PopupMenuItem(
+                      value: 'favorites', child: Text('Favorites')),
+                  const PopupMenuItem(
+                      value: 'settings', child: Text('Settings')),
                 ]),
       ],
       bottom: PreferredSize(
@@ -402,6 +463,18 @@ class _MessagesPageState extends State<MessagesPage>
 
   @override
   Widget build(BuildContext context) {
+    if (_renderingGeneration != currentAccountGeneration) {
+      _renderingGeneration = currentAccountGeneration;
+      _renderMarkdown = true;
+      _account = null;
+      _verifiedAccountGeneration = null;
+      _accountRequested = false;
+      _accountError = false;
+    }
+    if (!_accountRequested) {
+      _accountRequested = true;
+      _loadAccount();
+    }
     // Depend on route visibility, including a covering route being popped.
     ModalRoute.isCurrentOf(context);
     _renderedMessages.clear();
@@ -414,6 +487,29 @@ class _MessagesPageState extends State<MessagesPage>
           Expanded(child: BlocBuilder<MessagesBloc, MessagesState>(
               builder: (context, state) {
             if (state is MessagesLoaded) {
+              // Do not paint provisional incoming bubbles before ownership is
+              // known, or acknowledge history that is not yet visible.
+              if (_verifiedAccountGeneration != currentAccountGeneration) {
+                return Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  if (_accountError) ...[
+                    const Icon(Icons.error_outline),
+                    const SizedBox(height: 12),
+                    const Text('Unable to identify your account'),
+                    TextButton.icon(
+                        onPressed: () => setState(() {
+                              _accountError = false;
+                              _accountRequested = false;
+                            }),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry account')),
+                  ] else ...[
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 16),
+                    const Text('Preparing conversation…'),
+                  ],
+                ]));
+              }
               _renderedState = state;
               _scheduleRead();
               WidgetsBinding.instance
@@ -472,16 +568,6 @@ class _MessagesPageState extends State<MessagesPage>
     _threads.updateMessages(state.messages,
         deletedIds: state.deletedMessageIds);
     final groups = _threads.groups;
-    if (!_accountRequested &&
-        groups
-            .expand((group) =>
-                [if (group.original != null) group.original!, ...group.replies])
-            .any((message) =>
-                message.personId?.isNotEmpty == true ||
-                message.personEmail?.isNotEmpty == true)) {
-      _accountRequested = true;
-      _loadAccount();
-    }
     if (state.messages.isEmpty) {
       return Center(
           child: Padding(
@@ -557,6 +643,7 @@ class _MessagesPageState extends State<MessagesPage>
     final own = _isOwn(message);
     return _MessageBubble(
         message: message,
+        renderMarkdown: _renderMarkdown,
         isOwn: own,
         senderName: own && _account?['displayName'] is String
             ? Future.value(_account!['displayName'] as String)
@@ -659,18 +746,21 @@ void showImages(BuildContext context, List<String> urls,
 class _MessageBubble extends StatelessWidget {
   final Message message;
   final bool isOwn;
+  final bool renderMarkdown;
   final Future<String> senderName;
   final ValueChanged<LongPressStartDetails> onMenu;
   const _MessageBubble(
       {required this.message,
       required this.isOwn,
+      required this.renderMarkdown,
       required this.senderName,
       required this.onMenu});
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final body = message.text ?? message.markdown ?? '';
+    final body = MessageBody.plainText(
+        text: message.text, markdown: message.markdown, html: message.html);
     final files = message.files ?? const <String>[];
     return Align(
       key: ValueKey('${isOwn ? 'own' : 'incoming'}-message-${message.id}'),
@@ -724,11 +814,16 @@ class _MessageBubble extends StatelessWidget {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (body.isNotEmpty)
-                                  Text(body,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodyMedium
-                                          ?.copyWith(
+                                  MessageBody(
+                                      text: message.text,
+                                      markdown: message.markdown,
+                                      html: message.html,
+                                      enabled: renderMarkdown,
+                                      style: (Theme.of(context)
+                                                  .textTheme
+                                                  .bodyMedium ??
+                                              const TextStyle())
+                                          .copyWith(
                                               height: 1.55,
                                               color: isOwn
                                                   ? colors.onPrimaryContainer

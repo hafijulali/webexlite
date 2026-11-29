@@ -34,6 +34,11 @@ class NotificationApi implements WebexApis {
   Completer<Map<String, dynamic>>? pendingMessage;
   bool inaccessible = false;
   Map<String, dynamic>? messageOverride;
+  Map<String, dynamic> roomList = {'items': <dynamic>[]};
+  Map<String, dynamic> messageList = {'items': <dynamic>[]};
+  Completer<Map<String, dynamic>>? pendingRooms;
+  int roomLists = 0;
+  int messageLists = 0;
   final requestedRooms = <String>[];
   Future<Map<String, dynamic>> Function(String)? roomResponse;
   @override
@@ -68,19 +73,22 @@ class NotificationApi implements WebexApis {
 
   @override
   Future<Map<String, dynamic>> getMessages(
-          {int max = 10,
-          String roomId = '',
-          String? before,
-          String? after}) async =>
-      {'items': <dynamic>[]};
+      {int max = 10, String roomId = '', String? before, String? after}) async {
+    messageLists++;
+    return messageList;
+  }
+
   @override
   Future<Map<String, dynamic>> getRooms(
-          {int max = 10,
-          String sortBy = 'lastactivity',
-          String? search,
-          String? teamId,
-          String? type}) async =>
-      {'items': <dynamic>[]};
+      {int max = 10,
+      String sortBy = 'lastactivity',
+      String? search,
+      String? teamId,
+      String? type}) async {
+    roomLists++;
+    return pendingRooms == null ? roomList : await pendingRooms!.future;
+  }
+
   @override
   Future<Map<String, dynamic>> getCalls(
           {int max = 10,
@@ -154,7 +162,9 @@ void main() {
   late NotificationApi api;
   late FakeNotificationPlatform platform;
   late MessageNotifications notifications;
+  late DateTime sessionTime;
   setUp(() {
+    sessionTime = DateTime.now().toUtc();
     api = NotificationApi();
     platform = FakeNotificationPlatform();
     notifications = MessageNotifications(platform: platform)..bind(api);
@@ -166,6 +176,107 @@ void main() {
   test('startup never requests permission', () async {
     await notifications.initialize();
     expect(platform.permissionRequests, 0);
+  });
+  void preparePolledMessage({DateTime? created}) {
+    final time = created ?? sessionTime.add(const Duration(seconds: 1));
+    api.roomList = {
+      'items': [
+        {'id': roomId, 'lastActivity': time.toIso8601String()}
+      ]
+    };
+    api.messageList = {
+      'items': [
+        {
+          'id': messageId,
+          'roomId': roomId,
+          'personId': otherId,
+          'created': time.toIso8601String()
+        }
+      ]
+    };
+  }
+
+  void bindPollingFixture() {
+    notifications.endSession();
+    notifications.dispose();
+    sessionTime = DateTime.now().toUtc();
+    api = NotificationApi();
+    platform = FakeNotificationPlatform();
+    notifications = MessageNotifications(platform: platform)..bind(api);
+  }
+
+  testWidgets(
+      'REST fallback notifies without a Mercury event and deduplicates both paths',
+      (tester) async {
+    bindPollingFixture();
+    preparePolledMessage();
+    notifications.startRestFallback(api);
+    await tester.pump();
+    expect(platform.shown.single.body, 'Verified plaintext');
+    await notifications.handleEvent(event());
+    await tester.pump(const Duration(seconds: 15));
+    expect(platform.shown, hasLength(1));
+    expect(api.messageLists, 1,
+        reason: 'Unchanged rooms must not be re-fetched.');
+    notifications.endSession();
+  });
+
+  testWidgets('REST fallback ignores history from before this login session',
+      (tester) async {
+    bindPollingFixture();
+    preparePolledMessage(
+        created: sessionTime.subtract(const Duration(hours: 1)));
+    notifications.startRestFallback(api);
+    await tester.pump();
+    expect(platform.shown, isEmpty);
+    expect(api.messageLists, 0);
+    notifications.endSession();
+  });
+
+  testWidgets('REST fallback coalesces starts and never overlaps requests',
+      (tester) async {
+    bindPollingFixture();
+    preparePolledMessage();
+    api.pendingRooms = Completer();
+    notifications.startRestFallback(api);
+    notifications.startRestFallback(api);
+    await tester.pump();
+    expect(api.roomLists, 1);
+    // A slow request must not accumulate polls behind it.
+    await tester.pump(const Duration(seconds: 3));
+    expect(api.roomLists, 1);
+    api.pendingRooms!.complete(api.roomList);
+    await tester.pump();
+    expect(platform.shown, hasLength(1));
+    notifications.endSession();
+  });
+
+  testWidgets('logout cancels polling and drops pending old-account results',
+      (tester) async {
+    bindPollingFixture();
+    preparePolledMessage();
+    api.pendingRooms = Completer();
+    notifications.startRestFallback(api);
+    await tester.pump();
+    notifications.endSession();
+    notifications.bind(NotificationApi());
+    api.pendingRooms!.complete(api.roomList);
+    await tester.pump(const Duration(seconds: 30));
+    expect(platform.shown, isEmpty);
+    expect(api.roomLists, 1);
+    expect(api.messageLists, 0);
+    notifications.endSession();
+  });
+
+  testWidgets('REST fallback never polls without notification permission',
+      (tester) async {
+    bindPollingFixture();
+    platform.permission = NotificationPermission.denied;
+    notifications.startRestFallback(api);
+    await tester.pump();
+    expect(api.roomLists, 0);
+    expect(platform.shown, isEmpty);
+    notifications.endSession();
   });
   test(
       'authoritative incoming message uses activity id and verified EU cluster',

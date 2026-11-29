@@ -36,9 +36,14 @@ void main() {
           environment: {
             'APP_NAME': 'sample_app',
             'APP_VERSION': '1.2.3',
+            'APP_FULL_VERSION': '1.2.3+42',
             'GITHUB_OUTPUT': '${fixture.path}/outputs',
             'GITHUB_REF_TYPE': 'branch',
             'GITHUB_REF_NAME': 'next',
+            'GITHUB_EVENT_NAME': 'push',
+            'GITHUB_SHA': 'current-commit',
+            'GH_REPO': 'fixture/repository',
+            'EVENT_DELETED': 'false',
             ...environment,
           });
 
@@ -52,7 +57,7 @@ void main() {
     final result = await runStep('Read release metadata');
     expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
     expect(File('${fixture.path}/outputs').readAsStringSync(),
-        'app_name=sample_app\napp_version=1.2.3\n');
+        'app_name=sample_app\napp_version=1.2.3\napp_full_version=1.2.3+42\n');
   });
 
   test('metadata rejects mismatched tags and unsafe filenames', () async {
@@ -64,6 +69,286 @@ void main() {
     File('${fixture.path}/pubspec.yaml')
         .writeAsStringSync('name: ../unsafe\nversion: 1.2.3\n');
     expect((await runStep('Read release metadata')).exitCode, isNot(0));
+  });
+
+  Future<String> commitVersion(String version) async {
+    File('${fixture.path}/pubspec.yaml')
+        .writeAsStringSync('name: sample_app\nversion: $version\n');
+    for (final args in [
+      ['init', '-q'],
+      ['add', 'pubspec.yaml'],
+      [
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        version.isEmpty ? 'Missing version fixture' : version
+      ],
+    ]) {
+      final result =
+          await Process.run('git', args, workingDirectory: fixture.path);
+      expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+    }
+    final result = await Process.run('git', ['rev-parse', 'HEAD'],
+        workingDirectory: fixture.path);
+    return (result.stdout as String).trim();
+  }
+
+  Future<String> releaseDecision(Map<String, String> environment) async {
+    final result =
+        await runStep('Decide whether to release', environment: environment);
+    expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+    return File('${fixture.path}/outputs').readAsStringSync();
+  }
+
+  test('branch pushes release whenever the pubspec version changes', () async {
+    final before = await commitVersion('1.2.2+41');
+    await commitVersion('1.2.3+42');
+    expect(await releaseDecision({'PREVIOUS_SHA': before}),
+        'release_requested=true\n');
+  });
+
+  test('unchanged versions skip automatic release but build bumps release',
+      () async {
+    final before = await commitVersion('1.2.3+41');
+    expect(await releaseDecision({'PREVIOUS_SHA': before}),
+        'release_requested=false\n');
+    File('${fixture.path}/outputs').deleteSync();
+    await commitVersion('1.2.3+42');
+    expect(await releaseDecision({'PREVIOUS_SHA': before}),
+        'release_requested=true\n');
+  });
+
+  test('manual builds refresh the current version without a commit', () async {
+    expect(await releaseDecision({'GITHUB_EVENT_NAME': 'workflow_dispatch'}),
+        'release_requested=true\n');
+  });
+
+  test('unknown pre-push commits fail closed instead of publishing', () async {
+    await commitVersion('1.2.3+42');
+    final result = await runStep('Decide whether to release', environment: {
+      'PREVIOUS_SHA': '1111111111111111111111111111111111111111',
+    });
+    expect(result.exitCode, isNot(0));
+    expect(File('${fixture.path}/outputs').existsSync(), isFalse);
+  });
+
+  test('pre-push commits without a readable version fail closed', () async {
+    final before = await commitVersion('');
+    await commitVersion('1.2.3+42');
+    final result = await runStep('Decide whether to release',
+        environment: {'PREVIOUS_SHA': before});
+    expect(result.exitCode, isNot(0));
+    expect(File('${fixture.path}/outputs').existsSync(), isFalse);
+  });
+
+  test('deleted branches and tags never request releases or run build jobs',
+      () async {
+    for (final ref in ['branch', 'tag']) {
+      expect(
+          await releaseDecision({
+            'EVENT_DELETED': 'true',
+            'GITHUB_REF_TYPE': ref,
+            'GITHUB_REF_NAME': ref == 'tag' ? 'v1.2.3' : 'next',
+          }),
+          'release_requested=false\n');
+      File('${fixture.path}/outputs').deleteSync();
+    }
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    for (final job in ['setup', 'build']) {
+      expect(
+          workflow, contains('  $job:\n    if: \${{ !github.event.deleted }}'));
+    }
+  });
+
+  test('version tags and first pushes release but untrusted events do not',
+      () async {
+    for (final environment in [
+      {'GITHUB_REF_TYPE': 'tag', 'GITHUB_REF_NAME': 'v1.2.3'},
+      {'PREVIOUS_SHA': '0000000000000000000000000000000000000000'},
+    ]) {
+      expect(await releaseDecision(environment), 'release_requested=true\n');
+      File('${fixture.path}/outputs').deleteSync();
+    }
+    for (final environment in [
+      {'GITHUB_EVENT_NAME': 'pull_request'},
+      {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF_NAME': 'feature'},
+    ]) {
+      expect(await releaseDecision(environment), 'release_requested=false\n');
+      File('${fixture.path}/outputs').deleteSync();
+    }
+  });
+
+  test('each successful platform publishes without an aggregate build gate',
+      () {
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    expect(workflow, contains('fail-fast: false'));
+    expect(workflow, isNot(contains('needs: [setup, build]')));
+    expect(workflow, isNot(contains('actions/download-artifact')));
+    expect(
+        workflow, contains("needs.setup.outputs.release_requested == 'true'"));
+    expect(workflow, contains("github.event_name == 'workflow_dispatch'"));
+    expect(
+        workflow,
+        contains(
+            r'${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}'));
+  });
+
+  test('publishing creates or reuses a version release and replaces assets',
+      () async {
+    put('dist/sample_app-1.2.3-linux-x64.tar.gz');
+    put('bin/gh', r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_CALLS"
+if [[ "$1" == api ]]; then
+  if [[ "$2" == */git/ref/heads/* ]]; then
+    printf '%s\n' "${GH_HEAD:-current-commit}"
+  else
+    printf '%s\n' "${GH_COMPARE:-identical}"
+  fi
+  exit 0
+fi
+case "$2" in
+  view) [[ -f release-created ]] ;;
+  create) touch release-created; [[ "$GH_MODE" != race ]] ;;
+  upload) [[ "$GH_MODE" != upload-failure ]] ;;
+  *) exit 1 ;;
+esac
+''');
+    await Process.run('chmod', ['+x', '${fixture.path}/bin/gh']);
+    for (final mode in ['new', 'existing', 'race', 'upload-failure']) {
+      final marker = File('${fixture.path}/release-created');
+      if (marker.existsSync()) marker.deleteSync();
+      if (mode == 'existing') marker.writeAsStringSync('existing release');
+      final calls = File('${fixture.path}/gh-calls');
+      if (calls.existsSync()) calls.deleteSync();
+      final result = await runStep('Publish platform packages', environment: {
+        'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+        'GH_CALLS': calls.path,
+        'GH_MODE': mode,
+      });
+      expect(result.exitCode, mode == 'upload-failure' ? isNot(0) : 0,
+          reason: '$mode: ${result.stdout}${result.stderr}');
+      final commands = calls.readAsStringSync();
+      expect(commands, contains('release view v1.2.3'));
+      expect(
+          commands,
+          contains(
+              'release upload v1.2.3 dist/sample_app-1.2.3-linux-x64.tar.gz --clobber'));
+      if (mode == 'existing') {
+        expect(commands, isNot(contains('release create')));
+      } else {
+        expect(commands,
+            contains('release create v1.2.3 --target current-commit'));
+      }
+    }
+  });
+
+  test('stale manual refreshes cannot create releases or replace assets',
+      () async {
+    put('bin/gh', r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_CALLS"
+[[ "$1" == api && "$2" == */git/ref/heads/* ]] || exit 1
+echo newer-commit
+''');
+    await Process.run('chmod', ['+x', '${fixture.path}/bin/gh']);
+    final calls = File('${fixture.path}/gh-calls');
+    final result = await runStep('Publish platform packages', environment: {
+      'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+      'GH_CALLS': calls.path,
+      'GITHUB_EVENT_NAME': 'workflow_dispatch',
+    });
+    expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+    expect(calls.readAsStringSync(), contains('git/ref/heads/next'));
+    expect(calls.readAsStringSync(), isNot(contains('release create')));
+    expect(calls.readAsStringSync(), isNot(contains('release upload')));
+  });
+
+  test('a following code-only push cannot silence an automatic version release',
+      () async {
+    final beforeVersionBump = await commitVersion('1.2.2+41');
+    final versionBump = await commitVersion('1.2.3+42');
+    final codeOnlyPush = await commitVersion('1.2.3+42');
+    expect(await releaseDecision({'PREVIOUS_SHA': versionBump}),
+        'release_requested=false\n');
+    File('${fixture.path}/outputs').deleteSync();
+    expect(await releaseDecision({'PREVIOUS_SHA': beforeVersionBump}),
+        'release_requested=true\n');
+    put('dist/sample_app-1.2.3-linux-x64.tar.gz');
+    put('bin/gh', r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_CALLS"
+if [[ "$1" == api ]]; then
+  case "$2" in
+    */git/ref/heads/*) echo "$REMOTE_HEAD" ;;
+    */contents/pubspec.yaml*) printf 'version: %s\n' "$REMOTE_VERSION" ;;
+    */compare/"$GITHUB_SHA"...*) echo "$REMOTE_RELATION" ;;
+    */compare/*) echo identical ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+[[ "$2" == view || "$2" == upload ]]
+''');
+    await Process.run('chmod', ['+x', '${fixture.path}/bin/gh']);
+    final calls = File('${fixture.path}/gh-calls');
+    for (final scenario in [
+      ['push', '1.2.3+42', 'ahead', 'publish'],
+      ['workflow_dispatch', '1.2.3+42', 'ahead', 'skip'],
+      ['push', '1.2.3+43', 'ahead', 'skip'],
+      ['push', '1.2.3+42', 'diverged', 'skip'],
+    ]) {
+      if (calls.existsSync()) calls.deleteSync();
+      final result = await runStep('Publish platform packages', environment: {
+        'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+        'GH_CALLS': calls.path,
+        'GITHUB_SHA': versionBump,
+        'GITHUB_EVENT_NAME': scenario[0],
+        'REMOTE_HEAD': codeOnlyPush,
+        'REMOTE_VERSION': scenario[1],
+        'REMOTE_RELATION': scenario[2],
+      });
+      expect(result.exitCode, 0,
+          reason: '$scenario: ${result.stdout}${result.stderr}');
+      expect(calls.readAsStringSync().contains('release upload'),
+          scenario[3] == 'publish',
+          reason: '$scenario');
+      expect(calls.readAsStringSync(), isNot(contains('release create')));
+    }
+  });
+
+  test('only current or descendant revisions can refresh existing tags',
+      () async {
+    put('dist/sample_app-1.2.3-linux-x64.tar.gz');
+    put('bin/gh', r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_CALLS"
+if [[ "$1" == api ]]; then
+  if [[ "$2" == */git/ref/heads/* ]]; then
+    echo current-commit
+  else
+    echo "$GH_COMPARE"
+  fi
+  exit 0
+fi
+[[ "$2" == view || "$2" == upload ]]
+''');
+    await Process.run('chmod', ['+x', '${fixture.path}/bin/gh']);
+    final calls = File('${fixture.path}/gh-calls');
+    for (final relation in ['identical', 'ahead', 'behind', 'diverged']) {
+      if (calls.existsSync()) calls.deleteSync();
+      final result = await runStep('Publish platform packages', environment: {
+        'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+        'GH_CALLS': calls.path,
+        'GH_COMPARE': relation,
+      });
+      final allowed = relation == 'identical' || relation == 'ahead';
+      expect(result.exitCode, allowed ? 0 : isNot(0), reason: relation);
+      final commands = calls.readAsStringSync();
+      expect(commands, contains('compare/v1.2.3...current-commit'));
+      expect(commands.contains('release upload'), allowed);
+      expect(commands, isNot(contains('release create')));
+    }
   });
 
   test('web configuration permits only the public OAuth client ID', () async {

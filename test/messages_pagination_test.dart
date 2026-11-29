@@ -44,6 +44,12 @@ class _Api extends WebexApis {
   Future<Map<String, dynamic>> Function() older = () async => _page(50, 5);
 
   @override
+  Future<Map<String, dynamic>> getMe() async => {
+        'id': 'pagination-account',
+        'emails': ['reader@example.com']
+      };
+
+  @override
   Future<Map<String, dynamic>> getMessages({
     int max = 10,
     String roomId = '',

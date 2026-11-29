@@ -271,7 +271,7 @@ void main() {
       await request.response.close();
     });
     final mercury = ControlledMercury()..failConnect = true;
-    var failures = 0;
+    final failures = <Object?>[];
     final session = WebexServiceSession(
         createApi: (token) => WebexApis(
             token: token,
@@ -280,14 +280,15 @@ void main() {
                 token: token.accessToken,
                 tokenType: 'Bearer'),
             mercuryClientFactory: (_) => mercury),
-        onConnectionError: () {
-          failures++;
+        onConnectionError: ([Object? error]) {
+          failures.add(error);
         });
     final api = (await session.update(token('first')))!;
     await Future<void>.delayed(Duration.zero);
     expect(api.token!.accessToken, 'first');
     expect(identical(session.current, api), isTrue);
-    expect(failures, 1);
+    expect(failures, [isA<StateError>()],
+        reason: 'Connection failures must retain a diagnosable cause.');
     expect(mercury.connects, 1, reason: 'same-token failures must not loop');
     expect(await api.getMessages(roomId: 'fixture'), {'items': []});
     expect(restRequests, 1);
@@ -351,7 +352,7 @@ void main() {
     final session = WebexServiceSession(
         createApi: (value) =>
             WebexApis(token: value, mercuryClientFactory: (_) => mercury),
-        onConnectionError: () {
+        onConnectionError: (_) {
           failures++;
         });
     final api = (await session.update(token('old')))!;

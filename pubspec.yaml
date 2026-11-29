@@ -1,5 +1,5 @@
 name: webexlite
-version: 0.2.0+2002
+version: 0.2.1+2003
 publish_to: none
 environment:
   sdk: ">=3.1.3 <4.0.0"
@@ -15,7 +15,10 @@ dependencies:
     sdk: flutter
   flutter_bloc: ^9.1.1
   flutter_dotenv: ^6.0.0
+  flutter_markdown_plus: ^1.0.12
   bloc: ^9.1.0
+  html: ^0.15.7
+  html2md: ^1.3.2
   hive_ce: ^2.2.3
   hive_ce_flutter: ^2.3.4
   keymap: ^0.0.92
@@ -56,6 +59,8 @@ dev_dependencies:
   mockito: ^5.0.0 # Add mockito for testing
 
 flutter:
+  config:
+    enable-swift-package-manager: false
   uses-material-design: true
   assets:
     - .env

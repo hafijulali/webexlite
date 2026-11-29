@@ -18,13 +18,19 @@ defaults:
 
 jobs:
   setup:
+    if: ${{ !github.event.deleted }}
     name: Test and read metadata
     runs-on: ubuntu-latest
     outputs:
       app_name: ${{ steps.metadata.outputs.app_name }}
       app_version: ${{ steps.metadata.outputs.app_version }}
+      app_full_version: ${{ steps.metadata.outputs.app_full_version }}
+      release_requested: ${{ steps.release.outputs.release_requested }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Compare against the pre-push commit, including multi-commit pushes.
+          fetch-depth: 0
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -35,14 +41,41 @@ jobs:
         id: metadata
         run: |
           APP_NAME=$(awk '/^name:/{print $2; exit}' pubspec.yaml)
-          APP_VERSION=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          APP_FULL_VERSION=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          APP_VERSION=$APP_FULL_VERSION
           APP_VERSION=${APP_VERSION%%+*}
           [[ "$APP_NAME" =~ ^[a-z][a-z0-9_]*$ ]] || { echo 'Invalid app name'; exit 1; }
           [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid app version'; exit 1; }
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$APP_VERSION" ]]; then
             echo 'Version tag does not match pubspec.yaml'; exit 1
           fi
-          printf 'app_name=%s\napp_version=%s\n' "$APP_NAME" "$APP_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'app_name=%s\napp_version=%s\napp_full_version=%s\n' "$APP_NAME" "$APP_VERSION" "$APP_FULL_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to release
+        id: release
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+          EVENT_DELETED: ${{ github.event.deleted }}
+        run: |
+          release_requested=false
+          if [[ "$EVENT_DELETED" != true && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+              release_requested=true
+            elif [[ "$GITHUB_REF_TYPE" == branch && ( "$GITHUB_REF_NAME" == next || "$GITHUB_REF_NAME" == master ) ]]; then
+              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || -z "$PREVIOUS_SHA" || "$PREVIOUS_SHA" =~ ^0+$ ]]; then
+                # Manual runs refresh this version without a code/version change.
+                release_requested=true
+              else
+                # Missing history/config is not proof of a version change.
+                git cat-file -e "$PREVIOUS_SHA^{commit}"
+                previous_version=$(git show "$PREVIOUS_SHA:pubspec.yaml" | awk '/^version:/{print $2; exit}')
+                [[ -n "$previous_version" ]] || { echo 'Cannot read the previous app version'; exit 1; }
+                current_version=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+                [[ "$current_version" == "$previous_version" ]] || release_requested=true
+              fi
+            fi
+          fi
+          printf 'release_requested=%s\n' "$release_requested" >> "$GITHUB_OUTPUT"
 
       - name: Test
         run: |
@@ -51,9 +84,16 @@ jobs:
           flutter test --no-pub
 
   build:
+    if: ${{ !github.event.deleted }}
     name: Build ${{ matrix.platform }}
     needs: setup
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    concurrency:
+      # Serialize same-platform refreshes, without coupling different platforms.
+      group: ${{ github.workflow }}-${{ needs.setup.outputs.app_version }}-${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +113,7 @@ jobs:
     env:
       APP_NAME: ${{ needs.setup.outputs.app_name }}
       APP_VERSION: ${{ needs.setup.outputs.app_version }}
+      APP_FULL_VERSION: ${{ needs.setup.outputs.app_full_version }}
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -208,6 +249,44 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      - name: Publish platform packages
+        if: needs.setup.outputs.release_requested == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$APP_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            branch_sha=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+            if [[ "$branch_sha" != "$GITHUB_SHA" ]]; then
+              if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+                echo 'Skipping stale manual refresh; the source branch has advanced.'
+                exit 0
+              fi
+              # A code-only push does not request a new automatic release, so
+              # let its version-bump ancestor finish releasing that exact version.
+              branch_relation=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$branch_sha" --jq '.status')
+              branch_version=$(gh api "repos/$GH_REPO/contents/pubspec.yaml?ref=$branch_sha" --header 'Accept: application/vnd.github.raw+json' | awk '/^version:/{print $2; exit}')
+              if [[ "$branch_relation" != ahead || "$branch_version" != "$APP_FULL_VERSION" ]]; then
+                echo 'Skipping superseded version or non-descendant branch build.'
+                exit 0
+              fi
+            fi
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            # Another platform may create this release between view and create.
+            # Only tolerate create failure when that release now exists.
+            gh release create "$tag" --target "$GITHUB_SHA" \
+              --title "$APP_NAME $APP_VERSION" \
+              --notes 'Packages are uploaded independently as each platform succeeds. Desktop archives include runtime libraries and data. The iOS app is unsigned and requires Apple signing/provisioning before installation; macOS is not Developer ID signed or notarized. The web archive contains public configuration only; production OAuth requires a server-side token exchange, which is not provided by this static bundle. CPU names: arm64, armv7, x64, universal (Apple Silicon and Intel), any (web).' \
+              || gh release view "$tag" >/dev/null
+          fi
+          # Keep existing tags fixed. Refresh only the same revision or a
+          # descendant, never an unrelated history or a rollback.
+          relation=$(gh api "repos/$GH_REPO/compare/$tag...$GITHUB_SHA" --jq '.status')
+          [[ "$relation" == identical || "$relation" == ahead ]] || { echo 'Release tag is not an ancestor of this build'; exit 1; }
+          gh release upload "$tag" dist/* --clobber
+
       - name: Upload build diagnostics
         if: always() && matrix.platform != 'web'
         uses: actions/upload-artifact@v4
@@ -217,29 +296,3 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
-
-  release:
-    name: Publish GitHub Release
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [setup, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      APP_NAME: ${{ needs.setup.outputs.app_name }}
-      APP_VERSION: ${{ needs.setup.outputs.app_version }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: dist-*
-          merge-multiple: true
-          path: dist
-
-      - name: Publish versioned packages
-        run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag \
-            --title "$APP_NAME $APP_VERSION" \
-            --notes 'Release packages for Android, iOS, macOS, Linux, Windows and web. Desktop archives include runtime libraries and data. The iOS app is unsigned and requires Apple signing/provisioning before installation; macOS is not Developer ID signed or notarized. The web archive contains public configuration only; production OAuth requires a server-side token exchange, which is not provided by this static bundle. CPU names: arm64, armv7, x64, universal (Apple Silicon and Intel), any (web).' \
-            dist/*

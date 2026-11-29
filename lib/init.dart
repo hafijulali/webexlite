@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:timezone/data/latest_all.dart' as tz_latest;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexapis/realtime/mercury_client.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:packer/logging/logging.dart';
 
@@ -379,8 +380,16 @@ final WebexServiceSession _serviceSession = WebexServiceSession(
     // The coordinator contains REST/platform failures and bounds event work.
     unawaited(messageNotifications.handleEvent(frame));
   },
-  onConnectionError: () {
-    logger?.warn('Real-time connection unavailable; REST remains available',
+  onConnectionError: (error) {
+    // MercuryException is sanitized by the transport; never stringify arbitrary
+    // exceptions, which can contain request credentials or message contents.
+    final reason = error is MercuryException
+        ? error.message
+        : error.runtimeType.toString();
+    logger?.warn(
+        'Real-time connection unavailable: $reason; REST remains available',
         source: 'initServices');
+    final api = _serviceSession.current;
+    if (api != null) messageNotifications.startRestFallback(api);
   },
 );

@@ -66,7 +66,12 @@ class ThreadTransport implements HttpClientAdapter {
     Object body;
     var status = 200;
     String? next;
-    if (options.path == '/messages/root') {
+    if (options.path == '/people/me') {
+      body = {
+        'id': 'thread-account',
+        'emails': ['reader@example.com']
+      };
+    } else if (options.path == '/messages/root') {
       final snapshot = {...message('root', 0), 'text': parentText};
       if (parentStarted != null && !parentStarted!.isCompleted) {
         parentStarted!.complete();

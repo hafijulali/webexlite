@@ -14,8 +14,13 @@ class NotificationIntent {
 class _NotificationSession {
   _NotificationSession(this.api);
   final WebexApis api;
+  final started = DateTime.now().toUtc();
   final seen = <String>{};
   final inflight = <String>{};
+  final polledRooms = <String, (String, DateTime)>{};
+  Timer? pollTimer;
+  bool polling = false;
+  String? lastPolledRoom;
   Future<Map<String, dynamic>>? identity;
   int working = 0;
 }
@@ -56,6 +61,7 @@ class MessageNotifications extends ChangeNotifier {
   }
 
   void endSession() {
+    _session?.pollTimer?.cancel();
     _session = null;
     _pending = null;
     _visibleRooms.clear();
@@ -75,6 +81,126 @@ class MessageNotifications extends ChangeNotifier {
       await clear();
     });
     notifyListeners();
+  }
+
+  /// Restricted OAuth integrations can use REST but cannot register for Mercury.
+  /// Poll only after connection failure, without requesting broader permissions.
+  void startRestFallback(WebexApis api) {
+    final session = _session;
+    if (session == null ||
+        !identical(session.api, api) ||
+        session.pollTimer != null) {
+      return;
+    }
+    session.pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      unawaited(_poll(session));
+    });
+    _diagnose('Incoming message alerts using 15-second REST fallback');
+    unawaited(_poll(session));
+  }
+
+  Future<void> _poll(_NotificationSession session) async {
+    bool active() => identical(_session, session);
+    if (!active() || session.polling) return;
+    session.polling = true;
+    try {
+      if (await platform.getPermission().timeout(_timeout) !=
+              NotificationPermission.granted ||
+          !active()) {
+        return;
+      }
+      final response = await session.api.getRooms(max: 100).timeout(_timeout);
+      if (!active()) return;
+      final rooms = response['items'];
+      if (rooms is! List) return;
+      final ordered = rooms.take(100).toList();
+      final last = ordered.indexWhere(
+          (room) => room is Map && room['id'] == session.lastPolledRoom);
+      final start = last < 0 ? 0 : (last + 1) % ordered.length;
+      final me =
+          await (session.identity ??= session.api.getMe().timeout(_timeout));
+      final own = _resource(me['id'], 'PEOPLE');
+      if (!active() || own?.cluster == null) return;
+      var requests = 0;
+      for (var offset = 0; offset < ordered.length; offset++) {
+        if (!active() || requests >= 8) break;
+        final rawRoom = ordered[(start + offset) % ordered.length];
+        if (rawRoom is! Map) continue;
+        final room = _resource(rawRoom['id'], 'ROOM');
+        final hint = rawRoom['lastActivity'];
+        final activity = hint is String ? DateTime.tryParse(hint) : null;
+        if (room == null ||
+            activity == null ||
+            !activity.isAfter(session.started)) {
+          continue;
+        }
+        final previous = session.polledRooms[room.id];
+        if (previous?.$1 == hint) continue;
+        requests++;
+        session.lastPolledRoom = room.id;
+        try {
+          final page = await session.api
+              .getMessages(roomId: room.id, max: 100)
+              .timeout(_timeout);
+          if (!active()) return;
+          final items = page['items'];
+          if (items is! List) continue;
+          final cutoff = previous?.$2 ?? session.started;
+          final candidates = <(DateTime, _Resource)>[];
+          for (final item in items.take(100)) {
+            if (item is! Map || item['roomId'] != room.id) continue;
+            final id = _resource(item['id'], 'MESSAGE');
+            final created = item['created'];
+            final time = created is String ? DateTime.tryParse(created) : null;
+            final sender = _resource(item['personId'], 'PEOPLE');
+            if (id != null &&
+                time != null &&
+                time.isAfter(cutoff) &&
+                sender != null &&
+                sender.uuid != own!.uuid) {
+              candidates.add((time, id));
+            }
+          }
+          candidates.sort((a, b) => b.$1.compareTo(a.$1));
+          if (candidates.isNotEmpty) {
+            // Coalesce a room's burst into its newest incoming message, never
+            // letting a later own message hide it. Re-verify content via REST.
+            final newest = candidates.first;
+            await handleEvent({
+              'data': {
+                'eventType': 'conversation.activity',
+                'activity': {
+                  'verb': 'post',
+                  'id': newest.$2.id,
+                  'target': {'id': room.id}
+                }
+              }
+            });
+            if (!active()) return;
+            if (!session.seen.contains('${room.uuid}/${newest.$2.uuid}')) {
+              continue;
+            }
+          }
+          session.polledRooms.remove(room.id);
+          session.polledRooms[room.id] = (
+            hint as String,
+            candidates.isEmpty ? cutoff : candidates.first.$1
+          );
+          if (session.polledRooms.length > 100) {
+            session.polledRooms.remove(session.polledRooms.keys.first);
+          }
+        } catch (_) {
+          if (active()) _diagnose('Incoming message REST room check failed');
+        }
+      }
+    } catch (_) {
+      if (active()) {
+        session.identity = null;
+        _diagnose('Incoming message REST reconciliation failed');
+      }
+    } finally {
+      session.polling = false;
+    }
   }
 
   bool isCurrent(NotificationIntent intent, WebexApis api) =>
@@ -138,6 +264,7 @@ class MessageNotifications extends ChangeNotifier {
     final key = '${eventRoom.uuid}/${eventMessage.uuid}';
     if (session.seen.contains(key) || !session.inflight.add(key)) return;
     session.working++;
+    var handled = false;
     bool active() => identical(_session, session);
     try {
       if (await platform.getPermission().timeout(_timeout) !=
@@ -175,6 +302,7 @@ class MessageNotifications extends ChangeNotifier {
       if (sender == null ||
           sender.uuid == own.uuid ||
           _isVisible(canonicalRoom.id)) {
+        handled = sender != null;
         return;
       }
       final text = message['text'];
@@ -183,13 +311,15 @@ class MessageNotifications extends ChangeNotifier {
           : (message['files'] is List && (message['files'] as List).isNotEmpty
               ? 'New attachment'
               : 'New message');
-      await _submit(
+      final delivery = await _submit(
           NotificationContent(
               title: _clip(room['title'], 120),
               body: _clip(body, 240),
               onClick: () => _clicked(canonicalRoom.id, session)),
           session,
-          visibleRoom: canonicalRoom.id);
+          visibleRoom: canonicalRoom.id,
+          onSuppressed: () => handled = true);
+      handled = handled || delivery == NotificationDelivery.submitted;
     } catch (_) {
       // REST, permission, transport, and platform failures must not break the
       // Mercury stream. Retry identity on a later distinct message if it failed.
@@ -197,19 +327,20 @@ class MessageNotifications extends ChangeNotifier {
     } finally {
       session.working--;
       session.inflight.remove(key);
-      session.seen.add(key);
+      if (handled) session.seen.add(key);
       if (session.seen.length > 256) session.seen.remove(session.seen.first);
     }
   }
 
   Future<NotificationDelivery> _submit(
       NotificationContent content, _NotificationSession? session,
-      {String? visibleRoom}) {
+      {String? visibleRoom, VoidCallback? onSuppressed}) {
     final result = _platformWork.then((_) async {
       if (!identical(_session, session) || session == null) {
         return NotificationDelivery.failed;
       }
       if (visibleRoom != null && _isVisible(visibleRoom)) {
+        onSuppressed?.call();
         return NotificationDelivery.failed;
       }
       try {

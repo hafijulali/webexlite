@@ -84,10 +84,18 @@ void main() {
         sequence == 1 ? 'Initial REST message' : 'Fresh REST message';
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
-      requests.add(request.uri);
+      // Account verification is independent of the ordered message snapshots.
+      final isMessageRequest = request.uri.path == '/messages';
+      if (isMessageRequest) requests.add(request.uri);
       final sequence = requests.length;
       request.response.headers.contentType = ContentType.json;
-      if (request.uri.path != '/messages') {
+      if (request.uri.path == '/people/me') {
+        request.response.write(jsonEncode({
+          'id': 'widget-account',
+          'emails': ['widget-account@example.com'],
+          'displayName': 'Widget account',
+        }));
+      } else if (!isMessageRequest) {
         request.response.statusCode = HttpStatus.notFound;
         request.response.write(jsonEncode({'message': 'Unexpected endpoint'}));
       } else {
@@ -105,7 +113,9 @@ void main() {
         }));
       }
       await request.response.close();
-      if (sequence == 2) secondResponseFinished?.complete();
+      if (isMessageRequest && sequence == 2) {
+        secondResponseFinished?.complete();
+      }
     });
     mercury = ControlledMercury();
     dio = Dio(BaseOptions(baseUrl: 'http://127.0.0.1:${server.port}'));

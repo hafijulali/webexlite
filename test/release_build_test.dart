@@ -15,18 +15,21 @@ void main() {
         isFalse);
   });
 
-  test('CI packages unsigned iOS apps and publishes only existing version tags',
+  test('CI packages unsigned iOS apps and publishes trusted versioned releases',
       () {
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
     expect(workflow, contains('make build-ios'));
     expect(workflow, contains(r'${APP_NAME}-${APP_VERSION}-ios-arm64.zip'));
     expect(workflow, isNot(contains('flutter build ipa')));
     expect(workflow, isNot(contains(r'gh release upload ${{ github.ref }}')));
-    expect(workflow, contains('github.ref_type == \'tag\''));
-    expect(workflow,
-        contains(r'gh release create "$GITHUB_REF_NAME" --verify-tag'));
+    expect(
+        workflow, contains("needs.setup.outputs.release_requested == 'true'"));
+    expect(workflow, contains("github.event_name == 'workflow_dispatch'"));
+    expect(workflow, contains(r'tag="v$APP_VERSION"'));
+    expect(
+        workflow, contains(r'gh release create "$tag" --target "$GITHUB_SHA"'));
     expect(workflow, contains('permissions:\n      contents: write'));
-    expect(workflow, contains('pattern: dist-*'));
+    expect(workflow, contains(r'gh release upload "$tag" dist/* --clobber'));
     expect(workflow, isNot(contains('secrets.GH_PAT')));
   });
 
