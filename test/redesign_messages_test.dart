@@ -208,7 +208,10 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
-      (_) async => directory.path,
+      // Packer's private logger may initialize after the Hive fixture ends.
+      (call) async => call.method == 'getApplicationSupportDirectory'
+          ? Directory.systemTemp.path
+          : directory.path,
     );
     transport = MessageTransport();
     mercury = StreamController<Map<String, dynamic>>.broadcast();
@@ -226,7 +229,6 @@ void main() {
     );
     bloc = MessagesBloc(webexApis: api);
     app.currentUserEmail = null;
-    await Future<void>.delayed(const Duration(milliseconds: 20));
   });
 
   tearDown(() async {
@@ -238,7 +240,6 @@ void main() {
     app.messagesDatabase = null;
     app.settingsDatabase = null;
     app.currentUserDatabase = null;
-    await Future<void>.delayed(const Duration(milliseconds: 20));
     await directory.delete(recursive: true);
   });
 

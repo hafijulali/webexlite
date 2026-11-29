@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:provider/provider.dart';
 import 'package:packer/logging/logging.dart';
+import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart' as app;
@@ -24,7 +26,10 @@ import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 
 class _FixtureApi extends WebexApis {
-  _FixtureApi() : super(logger: _QuietFixtureLogger());
+  _FixtureApi()
+      : super(
+            logger: _QuietFixtureLogger(),
+            customApiClient: _FixtureApiClient());
   final requestedRooms = <String>[];
   final searchedQueries = <String>[];
   Future<Map<String, dynamic>> Function(String)? searchResponse;
@@ -89,12 +94,44 @@ class _FixtureApi extends WebexApis {
   }
 }
 
+// Implement rather than extend: DioApiClient's field initializer creates its
+// own asynchronous FileLogger even when WebexApis receives a quiet logger.
+class _FixtureApiClient implements DioApiClient {
+  final _dio = Dio(BaseOptions(baseUrl: 'https://webexapis.com/v1'));
+
+  @override
+  BaseOptions get options => _dio.options;
+  @override
+  Interceptors get interceptors => _dio.interceptors;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnsupportedError(
+      'Unexpected fixture transport: ${invocation.memberName}');
+}
+
 class _QuietFixtureLogger implements PackerLogger {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       invocation.memberName == #exportLogs
           ? Future<String>.value('')
           : Future<void>.value();
+}
+
+class _RecordedDirectory extends Fake implements Directory {
+  _RecordedDirectory(this.path);
+  @override
+  final String path;
+  @override
+  Future<bool> exists() async => true;
+}
+
+class _RecordedFile extends Fake implements File {
+  _RecordedFile(this.path);
+  @override
+  final String path;
+  @override
+  Future<File> create({bool recursive = false, bool exclusive = false}) async =>
+      this;
 }
 
 class _LoadedRoomsBloc extends RoomsBloc {
@@ -180,6 +217,40 @@ void main() {
     ));
     await tester.pump();
   }
+
+  testWidgets('fixture construction performs no platform path or logging I/O',
+      (tester) async {
+    final platformCalls = <String>[];
+    final filesystemCalls = <String>[];
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      platformCalls.add(call.method);
+      return directory.path;
+    });
+    try {
+      await IOOverrides.runZoned(() async {
+        _FixtureApi();
+        // Drains construction's asynchronous work without real filesystem I/O
+        // or timing assumptions about the host's filesystem scheduling.
+        await tester.pump();
+        expect(platformCalls, isEmpty,
+            reason:
+                'The fixture must not construct a hidden path-provider logger.');
+        expect(filesystemCalls, isEmpty,
+            reason: 'The fixture must not initialize a filesystem log.');
+      }, createDirectory: (path) {
+        filesystemCalls.add('directory:$path');
+        return _RecordedDirectory(path);
+      }, createFile: (path) {
+        filesystemCalls.add('file:$path');
+        return _RecordedFile(path);
+      });
+    } finally {
+      messenger.setMockMethodCallHandler(channel, (_) async => directory.path);
+    }
+  });
 
   testWidgets('desktop has navigation rail, real inbox and conversation pane',
       (tester) async {

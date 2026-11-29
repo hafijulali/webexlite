@@ -77,17 +77,18 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
             const MethodChannel('plugins.flutter.io/path_provider'),
-            (_) async => directory.path);
+            // Packer's private logger may initialize after the Hive fixture ends.
+            (call) async => call.method == 'getApplicationSupportDirectory'
+                ? Directory.systemTemp.path
+                : directory.path);
     api = _Api();
     bloc = MessagesBloc(webexApis: api);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
   });
 
   tearDown(() async {
     await bloc.close();
     await Hive.close();
     app.messagesDatabase = null;
-    await Future<void>.delayed(const Duration(milliseconds: 20));
     await directory.delete(recursive: true);
   });
 

@@ -71,7 +71,10 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
-      (_) async => directory.path,
+      // Packer's private logger may initialize after the Hive fixture ends.
+      (call) async => call.method == 'getApplicationSupportDirectory'
+          ? Directory.systemTemp.path
+          : directory.path,
     );
     Hive.init(directory.path);
     app.settingsDatabase = await Hive.openBox<dynamic>('widget-settings');
