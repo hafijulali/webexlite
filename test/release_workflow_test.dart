@@ -197,6 +197,43 @@ void main() {
             r'${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}'));
   });
 
+  test('Apple builds use the current Intel hosted runner explicitly', () {
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    for (final platform in ['ios', 'macos']) {
+      expect(workflow,
+          contains('- platform: $platform\n            os: macos-26-intel'));
+    }
+  });
+
+  test('macOS artifact builds disable certificate signing only for that build',
+      () async {
+    put('bin/make', r'''#!/usr/bin/env bash
+printf '%s\n' "$*" > "$BUILD_CALLS"
+printf 'allowed=%s\nrequired=%s\n' "${FLUTTER_XCODE_CODE_SIGNING_ALLOWED:-}" "${FLUTTER_XCODE_CODE_SIGNING_REQUIRED:-}" >> "$BUILD_CALLS"
+''');
+    await Process.run('chmod', ['+x', '${fixture.path}/bin/make']);
+    final calls = File('${fixture.path}/build-calls');
+    for (final platform in ['macos', 'linux', 'ios', 'android', 'web']) {
+      final result = await runStep('Build native or web release', environment: {
+        'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+        'PLATFORM': platform,
+        'BUILD_CALLS': calls.path,
+      });
+      expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+      final target = platform == 'android' ? 'apk' : platform;
+      expect(
+          calls.readAsStringSync(),
+          'build-$target BUILD_ARGS=--no-pub\n'
+          'allowed=${platform == 'macos' ? 'NO' : ''}\n'
+          'required=${platform == 'macos' ? 'NO' : ''}\n');
+    }
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    expect(
+        workflow,
+        contains(
+            'macOS package is unsigned and requires Apple signing/provisioning for credential Keychain access; it is not production-ready for sign-in'));
+  });
+
   test('publishing creates or reuses a version release and replaces assets',
       () async {
     put('dist/sample_app-1.2.3-linux-x64.tar.gz');

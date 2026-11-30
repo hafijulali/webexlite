@@ -101,9 +101,9 @@ jobs:
           - platform: android
             os: ubuntu-latest
           - platform: ios
-            os: macos-latest
+            os: macos-26-intel
           - platform: macos
-            os: macos-latest
+            os: macos-26-intel
           - platform: linux
             os: ubuntu-latest
           - platform: windows
@@ -173,6 +173,7 @@ jobs:
           case "$PLATFORM" in
             android) make build-apk BUILD_ARGS=--no-pub ;;
             ios) make build-ios BUILD_ARGS=--no-pub ;;
+            macos) FLUTTER_XCODE_CODE_SIGNING_ALLOWED=NO FLUTTER_XCODE_CODE_SIGNING_REQUIRED=NO make build-macos BUILD_ARGS=--no-pub ;;
             *) make "build-$PLATFORM" BUILD_ARGS=--no-pub ;;
           esac
 
@@ -278,7 +279,7 @@ jobs:
             # Only tolerate create failure when that release now exists.
             gh release create "$tag" --target "$GITHUB_SHA" \
               --title "$APP_NAME $APP_VERSION" \
-              --notes 'Packages are uploaded independently as each platform succeeds. Desktop archives include runtime libraries and data. The iOS app is unsigned and requires Apple signing/provisioning before installation; macOS is not Developer ID signed or notarized. The web archive contains public configuration only; production OAuth requires a server-side token exchange, which is not provided by this static bundle. CPU names: arm64, armv7, x64, universal (Apple Silicon and Intel), any (web).' \
+              --notes 'Packages are uploaded independently as each platform succeeds. Desktop archives include runtime libraries and data. The iOS app is unsigned and requires Apple signing/provisioning before installation. The macOS package is unsigned and requires Apple signing/provisioning for credential Keychain access; it is not production-ready for sign-in and is not notarized. The web archive contains public configuration only; production OAuth requires a server-side token exchange, which is not provided by this static bundle. CPU names: arm64, armv7, x64, universal (Apple Silicon and Intel), any (web).' \
               || gh release view "$tag" >/dev/null
           fi
           # Keep existing tags fixed. Refresh only the same revision or a
