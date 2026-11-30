@@ -1,0 +1,113 @@
+import 'package:hive_ce/hive.dart';
+import 'package:webexapis/routes/rooms/model.dart';
+
+import '../../init.dart';
+
+// Increment on both edges so a dialog opened before a completed restore is stale.
+int _restoreEpoch = 0;
+bool _watchingRestore = false;
+int get _currentRestoreEpoch {
+  if (!_watchingRestore) {
+    databaseRestoreInProgress.addListener(() => _restoreEpoch++);
+    _watchingRestore = true;
+  }
+  return _restoreEpoch;
+}
+
+class ChatSection {
+  const ChatSection(this.id, this.name, this.rooms);
+  final String id;
+  final String name;
+  final List<Room> rooms;
+}
+
+/// A short-lived handle bound to the account that opened a dialog or menu.
+class ChatSections {
+  ChatSections.capture()
+      : box = accountPreferencesDatabase,
+        _generation = currentAccountGeneration,
+        _restore = _currentRestoreEpoch;
+
+  static const storageKey = 'chat_sections_v1';
+  final Box<dynamic>? box;
+  final int _generation;
+  final int _restore;
+
+  bool get isCurrent =>
+      box != null &&
+      box!.isOpen &&
+      identical(box, accountPreferencesDatabase) &&
+      _generation == currentAccountGeneration &&
+      _restore == _restoreEpoch &&
+      !databaseRestoreInProgress.value;
+
+  Map<String, dynamic> _snapshot() {
+    if (!isCurrent) return {};
+    final value = box!.get(storageKey);
+    return value is Map
+        ? {
+            for (final entry in value.entries)
+              if (entry.key is String) entry.key as String: entry.value
+          }
+        : {};
+  }
+
+  List<ChatSection> get sections {
+    final result = <ChatSection>[];
+    for (final entry in _snapshot().entries) {
+      final value = entry.value;
+      if (value is! Map || value['name'] is! String) continue;
+      final rooms = <Room>[];
+      if (value['rooms'] is Map) {
+        for (final room in (value['rooms'] as Map).values) {
+          if (room is! Map) continue;
+          try {
+            rooms.add(Room.fromJson(Map<String, dynamic>.from(room)));
+          } catch (_) {/* Ignore malformed saved rooms. */}
+        }
+      }
+      result.add(ChatSection(entry.key, value['name'] as String, rooms));
+    }
+    return result;
+  }
+
+  Future<String> create(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw const FormatException('Enter a section name.');
+    final id = trimmed.toLowerCase();
+    if (id == 'all' || id == 'favorites') {
+      throw const FormatException('Choose a name other than All or Favorites.');
+    }
+    if (trimmed.length > 60) {
+      throw const FormatException('Use 60 characters or fewer.');
+    }
+    final data = _snapshot();
+    if (data.containsKey(id)) {
+      throw const FormatException('A section with this name already exists.');
+    }
+    data[id] = {'name': trimmed, 'rooms': <String, dynamic>{}};
+    await _save(data);
+    return id;
+  }
+
+  Future<void> setRoom(String id, Room room, {required bool included}) async {
+    final data = _snapshot();
+    final section = data[id];
+    if (section is! Map) throw StateError('Section is no longer available.');
+    final rooms = section['rooms'];
+    final saved =
+        rooms is Map ? Map<String, dynamic>.from(rooms) : <String, dynamic>{};
+    if (included) {
+      saved[room.id] = room.toJson();
+    } else {
+      saved.remove(room.id);
+    }
+    data[id] = {'name': section['name'], 'rooms': saved};
+    await _save(data);
+  }
+
+  Future<void> _save(Map<String, dynamic> data) async {
+    if (!isCurrent) throw StateError('Section storage is unavailable.');
+    await box!.put(storageKey, data);
+  }
+}

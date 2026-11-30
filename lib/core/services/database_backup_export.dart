@@ -3,6 +3,157 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 
+import '../accounts/account_model.dart';
+import '../accounts/account_storage.dart';
+
+/// The reserved entry transports envelope metadata through the existing logical
+/// snapshot API. It is never written as a Hive box or included in ZIP box data.
+class DatabaseBackupV2 {
+  static const metadataBox = '__webexlite_backup_v2__';
+  static const quarantineSettingsKey = 'legacy_quarantine_settings_v2';
+  static const restoreIntentKey = 'accountRestoreIntent';
+  static const legacyNames = <String>{
+    'settings',
+    'currentuser',
+    'block',
+    'people',
+    'search',
+    'rooms',
+    'messages',
+    'meetings',
+    'calls',
+    'favorites',
+    'webexlite',
+  };
+  static const devicePreferenceKeys = <String>{
+    'AppTheme',
+    'LandingPage',
+    'Material3',
+    'FontSize',
+    'MaxItems',
+    'MessageOverlay',
+    'Subtitle',
+    'CacheExpiryTime',
+  };
+  static const transientKeys = <String>{
+    'Token',
+    'oauth_pending_login',
+    'code_verifier',
+    '__account_journal__',
+  };
+  static Map<String, dynamic> manifestFor(Iterable<String> uids) => {
+        'accounts': {for (final uid in uids) uid: AccountStorage.namesFor(uid)},
+        'quarantine': legacyNames.toList(),
+      };
+
+  static bool isSnapshot(Map<String, Map<dynamic, dynamic>> boxes) =>
+      boxes.containsKey(metadataBox);
+
+  static Map<String, dynamic> manifestOf(
+      Map<String, Map<dynamic, dynamic>> boxes) {
+    final metadata = boxes[metadataBox];
+    if (metadata == null ||
+        !_keys(metadata, {'manifest'}) ||
+        metadata['manifest'] is! Map) {
+      _invalid();
+    }
+    return Map<String, dynamic>.from(metadata['manifest'] as Map);
+  }
+
+  static bool _keys(Map value, Set<String> keys) =>
+      value.length == keys.length && value.keys.every(keys.contains);
+
+  static void validate(Map<String, Map<dynamic, dynamic>> boxes, Map manifest) {
+    if (!_keys(manifest, {'accounts', 'quarantine'}) ||
+        manifest['accounts'] is! Map ||
+        manifest['quarantine'] is! List ||
+        !boxes.containsKey('accounts') ||
+        !boxes.containsKey('settings')) _invalid();
+    final catalog = boxes['accounts']!;
+    final declared = manifest['accounts'] as Map;
+    if (declared.length != catalog.length ||
+        !catalog.keys.every(declared.containsKey)) _invalid();
+    final expected = <String>{'settings', 'accounts'};
+    final identities = <(String, String)>{};
+    for (final entry in catalog.entries) {
+      if (entry.key is! String || entry.value is! Map) _invalid();
+      final uid = entry.key as String;
+      if (uid.length != 36) _invalid();
+      validateAccountUid(uid);
+      final row = entry.value as Map;
+      if (!_keys(row, {
+        'schemaVersion',
+        'uid',
+        'webexEnvironment',
+        'userId',
+        'userEmail',
+        'displayName',
+        'token',
+        'credentialRevision',
+        'authState'
+      })) _invalid();
+      final record = AccountRecord.fromMap(row);
+      if (record.uid != uid ||
+          !identities.add((record.webexEnvironment, record.userId))) _invalid();
+      final token = row['token'];
+      if (token != null &&
+          (token is! Map ||
+              !_keys(token, {'accessToken', 'refreshToken', 'expiresIn'})))
+        _invalid();
+      final names = declared[uid];
+      if (names is! Map || !_keys(names, AccountStorage.logicalNames))
+        _invalid();
+      for (final logical in AccountStorage.logicalNames) {
+        final name = AccountStorage.namespace(uid, logical);
+        if (names[logical] != name || !expected.add(name)) _invalid();
+      }
+    }
+    final quarantine = manifest['quarantine'] as List;
+    if (quarantine.length != legacyNames.length ||
+        quarantine.toSet().length != quarantine.length ||
+        !quarantine.every(legacyNames.contains)) _invalid();
+    for (final logical in quarantine) {
+      expected.add('quarantine_$logical');
+    }
+    if (boxes.length != expected.length || !boxes.keys.every(expected.contains))
+      _invalid();
+    final settings = boxes['settings']!;
+    if (settings.keys.any((key) =>
+        key != 'accountState' &&
+        key != restoreIntentKey &&
+        !devicePreferenceKeys.contains(key))) _invalid();
+    final rawState = settings['accountState'];
+    if (rawState is! Map ||
+        !_keys(rawState, {
+          'schemaVersion',
+          'activeUid',
+          'selectionRevision',
+          'catalogRevision'
+        })) _invalid();
+    final state = AccountState.fromMap(rawState);
+    final intent = settings[restoreIntentKey];
+    if (intent != null &&
+        (intent is! Map ||
+            !_keys(intent, {'schemaVersion', 'preferredUid'}) ||
+            intent['schemaVersion'] != 1 ||
+            (intent['preferredUid'] != null &&
+                !catalog.containsKey(intent['preferredUid'])))) _invalid();
+    if (state.activeUid != null) {
+      final selected = catalog[state.activeUid];
+      if (selected is! Map ||
+          AccountRecord.fromMap(selected).authState !=
+              AccountAuthState.signedIn) _invalid();
+    }
+    final quarantinedSettings = boxes['quarantine_settings']!;
+    if (quarantinedSettings.keys.any((key) =>
+        transientKeys.contains(key) ||
+        key == 'accountState' ||
+        key == quarantineSettingsKey ||
+        key == restoreIntentKey ||
+        devicePreferenceKeys.contains(key))) _invalid();
+  }
+}
+
 /// Encodes a captured Hive snapshot, without reading live files or doing I/O.
 ///
 /// This is an ordinary, unencrypted ZIP. It can contain account credentials.
@@ -26,9 +177,13 @@ class DatabaseBackupExporter {
     if (maxArchiveBytes <= 0 || maxJsonBytes <= 0 || maxDepth < 0) {
       _invalid();
     }
+    final v2 = DatabaseBackupV2.isSnapshot(boxes);
+    final manifest = v2 ? DatabaseBackupV2.manifestOf(boxes) : null;
+    final payload = {...boxes}..remove(DatabaseBackupV2.metadataBox);
+    if (manifest != null) DatabaseBackupV2.validate(payload, manifest);
     final encodedBoxes = <String, dynamic>{};
     final names = <String>{};
-    for (final box in boxes.entries) {
+    for (final box in payload.entries) {
       final match = _boxName.firstMatch(box.key);
       if (match == null ||
           match.end != box.key.length ||
@@ -54,9 +209,10 @@ class DatabaseBackupExporter {
     final json = JsonUtf8Encoder().startChunkedConversion(output);
     json.add({
       'format': 'webexlite-database',
-      'version': 1,
+      'version': v2 ? 2 : 1,
       'createdAt': DateTime.now().toUtc().toIso8601String(),
       'boxes': encodedBoxes,
+      if (manifest != null) 'manifest': manifest,
     });
     json.close();
     final bytes = output.takeBytes();

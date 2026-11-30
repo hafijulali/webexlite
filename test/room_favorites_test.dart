@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -9,13 +10,21 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
+import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/favorites_page/favorites_page.dart';
+import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
 import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 
+import 'support/notification_test_fakes.dart' as notification;
+
 class _FavoritesApi extends Fake implements WebexApis {
+  _FavoritesApi({this.personId, this.pendingIdentity});
+  final String? personId;
+  final Completer<Map<String, dynamic>>? pendingIdentity;
   static final room = Room(
     id: 'favorite-room',
     title: 'Engineering conversation with a long title',
@@ -26,6 +35,19 @@ class _FavoritesApi extends Fake implements WebexApis {
 
   @override
   Stream<Map<String, dynamic>> get mercuryMessages => const Stream.empty();
+
+  @override
+  Future<Map<String, dynamic>> getMe() =>
+      pendingIdentity?.future ??
+      Future.value({'id': personId ?? notification.meId});
+
+  @override
+  Future<Map<String, dynamic>> getMessages(
+          {int max = 10,
+          String roomId = '',
+          String? before,
+          String? after}) async =>
+      {'items': <dynamic>[]};
 
   @override
   Future<Map<String, dynamic>> getRooms({
@@ -44,12 +66,16 @@ void main() {
   late Directory directory;
   late _FavoritesApi api;
   late RoomsBloc bloc;
+  late int generation;
 
   setUp(() async {
     app.maxItems = 20;
     directory = await Directory.systemTemp.createTemp('webex-room-favorites-');
     Hive.init(directory.path);
     app.favoritesDatabase = await Hive.openBox<dynamic>('favorites');
+    app.settingsDatabase = await Hive.openBox<dynamic>('settings');
+    app.blockDatabase = await Hive.openBox<dynamic>('blocked');
+    generation = app.currentAccountGeneration;
     api = _FavoritesApi();
     bloc = RoomsBloc(webexApis: api)..add(const LoadRooms());
     await bloc.stream
@@ -60,11 +86,211 @@ void main() {
   });
 
   tearDown(() async {
+    app.messageNotifications.endSession();
+    await app.chatNotificationPreferences.drain;
     await bloc.close();
     await Hive.close();
     app.favoritesDatabase = null;
+    app.settingsDatabase = null;
+    app.blockDatabase = null;
+    app.currentAccountGeneration = generation;
     await directory.delete(recursive: true);
   });
+
+  Future<ValueNotifier<WebexApis>> openFavoritesRoute(WidgetTester tester,
+      {WebexApis? selectedApi, bool narrow = false}) async {
+    if (narrow) {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+    }
+    await tester.runAsync(() => app.favoritesDatabase!
+        .put(_FavoritesApi.room.id, _FavoritesApi.room.toJson()));
+    final selected = ValueNotifier<WebexApis>(selectedApi ?? api);
+    addTearDown(selected.dispose);
+    app.messageNotifications.bind(selected.value);
+    await tester.pumpWidget(ValueListenableBuilder<WebexApis>(
+        valueListenable: selected,
+        builder: (_, current, child) => Provider<WebexApis?>.value(
+            value: current,
+            child: Provider<WebexApis>.value(value: current, child: child)),
+        child: MaterialApp(
+            routes: {
+              Constants().favoritesPageRoute: (_) => const FavoritesPage(),
+            },
+            home: Builder(
+                builder: (context) => Scaffold(
+                    body: TextButton(
+                        onPressed: () => Navigator.pushNamed(
+                            context, Constants().favoritesPageRoute),
+                        child: const Text('Open saved favorites')))))));
+    await tester.tap(find.text('Open saved favorites'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FavoritesPage), findsOneWidget);
+    // The real named route has no AppShell RoomsBloc ancestor.
+    expect(find.text(_FavoritesApi.room.title), findsOneWidget);
+    return selected;
+  }
+
+  Future<void> openSavedRoomMenu(WidgetTester tester,
+      {bool rightClick = false}) async {
+    final target = find.text(_FavoritesApi.room.title);
+    if (rightClick) {
+      final gesture = await tester.startGesture(tester.getCenter(target),
+          kind: PointerDeviceKind.mouse, buttons: kSecondaryMouseButton);
+      await gesture.up();
+    } else {
+      await tester.longPress(target);
+    }
+    await tester.pumpAndSettle();
+  }
+
+  for (final rightClick in [false, true]) {
+    for (final global in [true, false]) {
+      testWidgets(
+          'Favorites route ${rightClick ? 'right-click' : 'long-press'} notification toggle follows default=$global and persists inverse',
+          (tester) async {
+        await tester.runAsync(() => app.chatNotificationPreferences
+            .setGlobalEnabled(notification.meId, global));
+        await openFavoritesRoute(tester, narrow: true);
+        await openSavedRoomMenu(tester, rightClick: rightClick);
+        final action =
+            global ? 'Disable Notifications' : 'Enable Notifications';
+        expect(find.text(action), findsOneWidget);
+        expect(find.text('Remove from Favorites'), findsOneWidget);
+        expect(find.text('Block'), findsOneWidget);
+        for (final icon in tester.widgetList<Icon>(find.descendant(
+            of: find.byType(PopupMenuItem<void>), matching: find.byType(Icon)))) {
+          expect(icon.size, 20);
+        }
+        expect(tester.widget<Icon>(find.byIcon(Icons.block)).color,
+            Theme.of(tester.element(find.text('Block'))).colorScheme.error);
+        await tester.runAsync(() async {
+          await tester.tap(find.text(action));
+          await app.chatNotificationPreferences.drain;
+        });
+        await tester.pumpAndSettle();
+        expect(
+            app.chatNotificationPreferences
+                .roomOverride(notification.meId, _FavoritesApi.room.id),
+            !global);
+        expect(app.chatNotificationPreferences.globalEnabled(notification.meId),
+            global);
+        expect(
+            app.chatNotificationPreferences
+                .roomOverride(notification.otherId, _FavoritesApi.room.id),
+            isNull);
+        await openSavedRoomMenu(tester, rightClick: rightClick);
+        expect(
+            find.text(
+                global ? 'Enable Notifications' : 'Disable Notifications'),
+            findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
+
+  testWidgets('Favorites route has no decorative row star and opens saved chat',
+      (tester) async {
+    await openFavoritesRoute(tester);
+    expect(find.byIcon(Icons.star), findsNothing);
+    expect(find.byIcon(Icons.star_rounded), findsNothing);
+    await tester.tap(find.text(_FavoritesApi.room.title));
+    await tester.pumpAndSettle();
+    final messages = tester.widget<MessagesPage>(find.byType(MessagesPage));
+    expect(messages.roomId, _FavoritesApi.room.id);
+    expect(messages.roomTitle, _FavoritesApi.room.title);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final action in ['Remove from Favorites', 'Block']) {
+    testWidgets('Favorites route preserves $action', (tester) async {
+      await openFavoritesRoute(tester);
+      await openSavedRoomMenu(tester);
+      await tester.runAsync(() async {
+        await tester.tap(find.text(action));
+        await app.favoritesDatabase!.flush();
+        await app.blockDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      expect(
+          app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isFalse);
+      expect(app.blockDatabase!.containsKey(_FavoritesApi.room.id),
+          action == 'Block');
+      expect(find.text(_FavoritesApi.room.title), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('Favorites ignores late identity from an earlier account',
+      (tester) async {
+    final pending = Completer<Map<String, dynamic>>();
+    final selected = await openFavoritesRoute(tester,
+        selectedApi: _FavoritesApi(pendingIdentity: pending));
+    final next = _FavoritesApi(personId: notification.otherId);
+    app.currentAccountGeneration++;
+    app.messageNotifications.bind(next);
+    selected.value = next;
+    await tester.pumpAndSettle();
+    pending.complete({'id': notification.meId});
+    await tester.pumpAndSettle();
+    await openSavedRoomMenu(tester);
+    expect(find.text('Disable Notifications'), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Disable Notifications'));
+      await app.chatNotificationPreferences.drain;
+    });
+    expect(
+        app.chatNotificationPreferences
+            .roomOverride(notification.otherId, _FavoritesApi.room.id),
+        isFalse);
+    expect(
+        app.chatNotificationPreferences
+            .roomOverride(notification.meId, _FavoritesApi.room.id),
+        isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final action in [
+    'Disable Notifications',
+    'Remove from Favorites',
+    'Block'
+  ]) {
+    testWidgets('Favorites stale $action menu cannot mutate next account',
+        (tester) async {
+      final selected = await openFavoritesRoute(tester);
+      await openSavedRoomMenu(tester);
+      expect(find.text(action), findsOneWidget);
+      final next = _FavoritesApi(personId: notification.otherId);
+      app.currentAccountGeneration++;
+      app.messageNotifications.bind(next);
+      selected.value = next;
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text(action));
+        await app.chatNotificationPreferences.drain;
+        await app.favoritesDatabase!.flush();
+        await app.blockDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      expect(app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isTrue);
+      expect(app.blockDatabase!.containsKey(_FavoritesApi.room.id), isFalse);
+      expect(
+          app.chatNotificationPreferences
+              .roomOverride(notification.meId, _FavoritesApi.room.id),
+          isNull);
+      expect(
+          app.chatNotificationPreferences
+              .roomOverride(notification.otherId, _FavoritesApi.room.id),
+          isNull);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   for (final secondaryClick in [false, true]) {
     testWidgets(

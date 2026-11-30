@@ -19,11 +19,13 @@ import 'package:webexlite/screens/home_page/home_page.dart';
 import 'package:webexlite/screens/login_page/login_gateway.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
+import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 import 'package:webexlite/screens/search_page/bloc/search_state.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
+import 'package:webexlite/core/services/chat_sections.dart';
 
 class _FixtureApi extends WebexApis {
   _FixtureApi()
@@ -147,6 +149,18 @@ class _LoadedRoomsBloc extends RoomsBloc {
   }
 }
 
+class _PendingSectionBox extends Fake implements Box<dynamic> {
+  final pending = Completer<void>();
+  @override
+  bool get isOpen => true;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) => null;
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => const Stream.empty();
+  @override
+  Future<void> put(dynamic key, dynamic value) => pending.future;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
@@ -218,6 +232,229 @@ void main() {
     await tester.pump();
   }
 
+  for (final width in [390.0, 1200.0]) {
+    testWidgets('custom section creation at width $width', (tester) async {
+      app.accountPreferencesDatabase =
+          await tester.runAsync(() => Hive.openBox('section-preferences'));
+      addTearDown(() => app.accountPreferencesDatabase = null);
+      await mount(tester, width);
+      expect(find.byTooltip('Create section'), findsOneWidget);
+      await tester.tap(find.byTooltip('Create section'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect(find.text('Enter a section name.'), findsOneWidget);
+      await tester.enterText(
+          find.byKey(const ValueKey('section-name')), 'Tech');
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Create'));
+        await app.accountPreferencesDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(ChoiceChip, 'Tech'), findsOneWidget);
+      expect(
+          tester.getCenter(find.byTooltip('Create section')).dx,
+          greaterThan(tester
+              .getCenter(find.widgetWithText(ChoiceChip, 'Tech'))
+              .dx),
+          reason: 'The add-section chip stays after custom sections.');
+      expect(find.text('No chats in this section'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.byTooltip('Create section'));
+      await tester.tap(find.byTooltip('Create section'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const ValueKey('section-name')), ' tech ');
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect(find.text('A section with this name already exists.'),
+          findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'All'));
+      await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.byKey(const ValueKey('room-room-a')));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.playlist_add), findsOneWidget);
+      for (final icon in tester.widgetList<Icon>(find.descendant(
+          of: find.byType(PopupMenuItem<void>), matching: find.byType(Icon)))) {
+        expect(icon.size, 20);
+      }
+      expect(
+          tester.getRect(find.text('Add to section')).left -
+              tester.getRect(find.byIcon(Icons.playlist_add)).right,
+          closeTo(12, 0.1));
+      await tester.tap(find.text('Add to section'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SimpleDialog), findsOneWidget);
+      await tester.runAsync(() async {
+        await tester.tap(find.widgetWithText(SimpleDialogOption, 'Tech'));
+        await app.accountPreferencesDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Tech'));
+      await tester.pumpAndSettle();
+      expect(find.text('Actual engineering space'), findsOneWidget);
+      await tester.longPress(find.byKey(const ValueKey('room-room-a')));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.playlist_remove), findsOneWidget);
+      expect(tester.widget<Icon>(find.byIcon(Icons.playlist_remove)).size, 20);
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Remove from section'));
+        await app.accountPreferencesDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('No chats in this section'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+      'section shows saved chat outside loaded page and hides blocked chat',
+      (tester) async {
+    app.accountPreferencesDatabase =
+        await tester.runAsync(() => Hive.openBox('section-preferences'));
+    app.blockDatabase =
+        await tester.runAsync(() => Hive.openBox('section-blocks'));
+    addTearDown(() {
+      app.accountPreferencesDatabase = null;
+      app.blockDatabase = null;
+    });
+    await tester.runAsync(() async {
+      final store = ChatSections.capture();
+      final id = await store.create('Tech');
+      await store.setRoom(
+          id,
+          Room(
+              id: 'older',
+              title: 'Saved older conversation',
+              type: 'group',
+              creatorId: 'p',
+              created: '2026-11-29T00:00:00Z'),
+          included: true);
+    });
+    await mount(tester, 390);
+    await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Tech'));
+    await tester.pumpAndSettle();
+    expect(find.text('Saved older conversation'), findsOneWidget);
+    expect(find.text('Actual engineering space'), findsNothing);
+    await tester.runAsync(() => app.blockDatabase!.put('older', true));
+    await tester.pumpAndSettle();
+    expect(find.text('Saved older conversation'), findsNothing);
+    expect(find.text('No chats in this section'), findsOneWidget);
+  });
+
+  for (final restore in [false, true]) {
+    testWidgets(
+        'stale section dialogs cannot write after ${restore ? 'restore' : 'account change'}',
+        (tester) async {
+      app.accountPreferencesDatabase =
+          await tester.runAsync(() => Hive.openBox('section-preferences'));
+      final generation = app.currentAccountGeneration;
+      addTearDown(() {
+        app.accountPreferencesDatabase = null;
+        app.currentAccountGeneration = generation;
+        app.databaseRestoreInProgress.value = false;
+      });
+      await mount(tester, 390);
+      await tester.tap(find.byTooltip('Create section'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const ValueKey('section-name')), 'Secret');
+      if (restore) {
+        app.databaseRestoreInProgress.value = true;
+        app.databaseRestoreInProgress.value = false;
+      } else {
+        app.currentAccountGeneration++;
+      }
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect(ChatSections.capture().sections, isEmpty);
+      expect(find.widgetWithText(ChoiceChip, 'Secret'), findsNothing);
+    });
+  }
+
+  testWidgets('dismissed pending section save cannot pop a newer route',
+      (tester) async {
+    final box = _PendingSectionBox();
+    app.accountPreferencesDatabase = box;
+    addTearDown(() => app.accountPreferencesDatabase = null);
+    await mount(tester, 390);
+    await tester.tap(find.byTooltip('Create section'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('section-name')), 'Tech');
+    await tester.tap(find.text('Create'));
+    await tester.pump();
+    await tester.tapAt(const Offset(4, 4));
+    await tester.pump();
+    Navigator.of(tester.element(find.byType(HomePage)))
+        .push(MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('Newer route stays open')),
+    ));
+    box.pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Newer route stays open'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('section persistence failure is shown without selecting success',
+      (tester) async {
+    final box = _PendingSectionBox();
+    app.accountPreferencesDatabase = box;
+    addTearDown(() => app.accountPreferencesDatabase = null);
+    await mount(tester, 390);
+    await tester.tap(find.byTooltip('Create section'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('section-name')), 'Tech');
+    await tester.tap(find.text('Create'));
+    await tester.pump();
+    box.pending.completeError(StateError('Disk full'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not save section.'), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, 'Tech'), findsNothing);
+  });
+
+  for (final stage in ['menu', 'dialog']) {
+    for (final restore in [false, true]) {
+      testWidgets(
+          'stale section $stage cannot assign after ${restore ? 'restore' : 'account change'}',
+          (tester) async {
+        app.accountPreferencesDatabase =
+            await tester.runAsync(() => Hive.openBox('section-preferences'));
+        final generation = app.currentAccountGeneration;
+        addTearDown(() {
+          app.accountPreferencesDatabase = null;
+          app.currentAccountGeneration = generation;
+          app.databaseRestoreInProgress.value = false;
+        });
+        await tester.runAsync(() => ChatSections.capture().create('Tech'));
+        await mount(tester, 390);
+        await tester.longPress(find.byKey(const ValueKey('room-room-a')));
+        await tester.pumpAndSettle();
+        if (stage == 'dialog') {
+          await tester.tap(find.text('Add to section'));
+          await tester.pumpAndSettle();
+        }
+        if (restore) {
+          app.databaseRestoreInProgress.value = true;
+          app.databaseRestoreInProgress.value = false;
+        } else {
+          app.currentAccountGeneration++;
+        }
+        await tester.tap(stage == 'dialog'
+            ? find.widgetWithText(SimpleDialogOption, 'Tech')
+            : find.text('Add to section'));
+        await tester.pumpAndSettle();
+        expect(ChatSections.capture().sections.single.rooms, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
   testWidgets('fixture construction performs no platform path or logging I/O',
       (tester) async {
     final platformCalls = <String>[];
@@ -269,6 +506,20 @@ void main() {
     expect(find.byType(NavigationBar), findsOneWidget);
   });
 
+  testWidgets('1280 by 800 launch size shows the desktop workspace',
+      (tester) async {
+    await mount(tester, 1280);
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.pump();
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.text('Actual engineering space'), findsOneWidget);
+    expect(find.text('Select a conversation'), findsOneWidget);
+    expect(tester.getRect(find.byType(RoomsPage)).right,
+        lessThan(tester.getRect(find.text('Select a conversation')).left));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('search hint sits beside the icon and stays vertically centered',
       (tester) async {
     for (final width in [390.0, 1440.0]) {
@@ -292,6 +543,32 @@ void main() {
       }
     }
   });
+
+  for (final width in [390.0, 1200.0]) {
+    testWidgets('search loading panel matches field width at $width',
+        (tester) async {
+      final pending = Completer<Map<String, dynamic>>();
+      api.searchResponse = (_) => pending.future;
+      await mount(tester, width);
+      final field = find.byType(TextField).first;
+      await tester.enterText(field, 'Tess');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 200));
+      final spinner = find.byType(CircularProgressIndicator);
+      expect(spinner, findsOneWidget);
+      final panel =
+          find.ancestor(of: spinner, matching: find.byType(Material)).first;
+      final fieldRect = tester.getRect(field);
+      final panelRect = tester.getRect(panel);
+      expect(panelRect.width, closeTo(fieldRect.width, 1),
+          reason: 'Loading must span the complete search field width.');
+      expect(panelRect.left, closeTo(fieldRect.left, 1));
+      expect(tester.getCenter(spinner).dx, closeTo(fieldRect.center.dx, 1));
+      pending.complete({'items': <dynamic>[]});
+      await tester.pumpAndSettle();
+    });
+  }
 
   testWidgets('search still submits, selects results and clears the field',
       (tester) async {

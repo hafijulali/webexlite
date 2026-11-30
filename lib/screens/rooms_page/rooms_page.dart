@@ -9,6 +9,8 @@ import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart';
 import '../../core/services/local_unread.dart';
+import '../../core/services/chat_notification_preferences.dart';
+import '../../core/services/chat_sections.dart';
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
 import 'bloc/rooms_bloc.dart';
@@ -29,11 +31,17 @@ class RoomsPage extends StatefulWidget {
       {super.key,
       this.onRoomSelected,
       this.selectedRoomId,
+      this.notificationPreferences,
+      this.accountId,
+      this.sectionId,
       this.favoritesOnly = false});
 
   final ValueChanged<Room>? onRoomSelected;
   final String? selectedRoomId;
   final bool favoritesOnly;
+  final String? sectionId;
+  final ChatNotificationPreferences? notificationPreferences;
+  final String? accountId;
 
   @override
   State<RoomsPage> createState() => _RoomsPageState();
@@ -44,6 +52,51 @@ class _RoomsPageState extends State<RoomsPage> {
   bool _paginationScheduled = false;
   final _scrollController = ScrollController();
   late final RoomsBloc _bloc;
+  WebexApis? _identityApi;
+  String? _notificationAccountId;
+  int _identityGeneration = 0;
+
+  ChatNotificationPreferences get _notificationPreferences =>
+      widget.notificationPreferences ?? chatNotificationPreferences;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _resolveNotificationAccount(context.watch<WebexApis?>());
+  }
+
+  @override
+  void didUpdateWidget(RoomsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.accountId != widget.accountId) {
+      _resolveNotificationAccount(context.read<WebexApis?>());
+    }
+  }
+
+  void _resolveNotificationAccount(WebexApis? api) {
+    final generation = ++_identityGeneration;
+    _identityApi = api;
+    final active = accountCoordinator?.currentContext;
+    _notificationAccountId = widget.accountId ??
+        (active != null && identical(active.api, api)
+            ? active.account.userId
+            : null);
+    if (_notificationAccountId != null || api == null) return;
+    unawaited(messageNotifications.identify(api).then((id) {
+      if (!mounted ||
+          generation != _identityGeneration ||
+          !identical(_identityApi, api) ||
+          !identical(context.read<WebexApis?>(), api)) {
+        return;
+      }
+      setState(() => _notificationAccountId = id);
+    }));
+  }
+
+  bool _isCurrentNotificationAccount(String id) =>
+      mounted &&
+      id == _notificationAccountId &&
+      identical(_identityApi, context.read<WebexApis?>());
 
   @override
   void initState() {
@@ -58,6 +111,7 @@ class _RoomsPageState extends State<RoomsPage> {
   void _loadMoreIfNeeded() {
     if (!mounted ||
         widget.favoritesOnly ||
+        widget.sectionId != null ||
         _bloc.isClosed ||
         !_scrollController.hasClients ||
         _scrollController.position.extentAfter > 240) {
@@ -84,6 +138,7 @@ class _RoomsPageState extends State<RoomsPage> {
 
   @override
   void dispose() {
+    _identityGeneration++;
     _states?.cancel();
     _scrollController.dispose();
     super.dispose();
@@ -101,7 +156,11 @@ class _RoomsPageState extends State<RoomsPage> {
         onRoomSelected: widget.onRoomSelected,
         selectedRoomId: widget.selectedRoomId,
         favoritesOnly: widget.favoritesOnly,
+        sectionId: widget.sectionId,
         scrollController: _scrollController,
+        notificationPreferences: _notificationPreferences,
+        notificationAccountId: _notificationAccountId,
+        isCurrentNotificationAccount: _isCurrentNotificationAccount,
       ),
     );
   }
@@ -112,11 +171,76 @@ class _RoomsList extends StatelessWidget {
       {this.onRoomSelected,
       this.selectedRoomId,
       required this.favoritesOnly,
+      required this.sectionId,
+      required this.notificationPreferences,
+      required this.notificationAccountId,
+      required this.isCurrentNotificationAccount,
       required this.scrollController});
+  final ChatNotificationPreferences notificationPreferences;
+  final String? notificationAccountId;
+  final bool Function(String) isCurrentNotificationAccount;
   final ScrollController scrollController;
   final ValueChanged<Room>? onRoomSelected;
   final String? selectedRoomId;
   final bool favoritesOnly;
+  final String? sectionId;
+
+  Future<void> _chooseSection(
+      BuildContext context, Room room, ChatSections store) async {
+    final api = context.read<WebexApis?>();
+    final sections = store.sections;
+    if (sections.isEmpty || !store.isCurrent) return;
+    var saving = false;
+    await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => SimpleDialog(
+              title: const Text('Add to section'),
+              children: [
+                for (final section in sections)
+                  SimpleDialogOption(
+                      onPressed: () async {
+                        if (saving ||
+                            !context.mounted ||
+                            !store.isCurrent ||
+                            !identical(api, context.read<WebexApis?>())) {
+                          return;
+                        }
+                        saving = true;
+                        final saved = await _saveSection(
+                            context, store, section.id, room,
+                            included: true);
+                        if (!saved) saving = false;
+                        if (saved &&
+                            dialogContext.mounted &&
+                            ModalRoute.of(dialogContext)?.isCurrent == true) {
+                          Navigator.pop(dialogContext);
+                        }
+                      },
+                      child: Text(section.name)),
+              ],
+            ));
+  }
+
+  Future<bool> _saveSection(
+      BuildContext context, ChatSections store, String id, Room room,
+      {required bool included}) async {
+    if (!context.mounted || !store.isCurrent) return false;
+    final api = context.read<WebexApis?>();
+    try {
+      await store.setRoom(id, room, included: included);
+      return context.mounted &&
+          store.isCurrent &&
+          identical(api, context.read<WebexApis?>());
+    } catch (_) {
+      if (context.mounted &&
+          store.isCurrent &&
+          identical(api, context.read<WebexApis?>())) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not save section.')));
+      }
+      return false;
+    }
+  }
 
   void _openRoom(BuildContext context, Room room) {
     if (onRoomSelected != null) {
@@ -149,6 +273,16 @@ class _RoomsList extends StatelessWidget {
   void _contextMenu(
       BuildContext context, Room room, LongPressStartDetails details) {
     final favorite = favoritesDatabase?.containsKey(room.id) ?? false;
+    final sections = ChatSections.capture();
+    final api = context.read<WebexApis?>();
+    bool currentSectionContext() =>
+        context.mounted &&
+        sections.isCurrent &&
+        identical(api, context.read<WebexApis?>());
+    final accountId = notificationAccountId;
+    final alertsEnabled = accountId == null
+        ? null
+        : notificationPreferences.effectiveEnabled(accountId, room.id);
     final bloc = context.read<RoomsBloc>();
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final position = overlay.globalToLocal(details.globalPosition);
@@ -157,9 +291,71 @@ class _RoomsList extends StatelessWidget {
         position: RelativeRect.fromRect(
             position & Size.zero, Offset.zero & overlay.size),
         items: [
+          if (sections.sections.isNotEmpty)
+            PopupMenuItem<void>(
+              child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.playlist_add, size: 20),
+                SizedBox(width: 12),
+                Flexible(child: Text('Add to section')),
+              ]),
+              onTap: () {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (currentSectionContext()) {
+                    _chooseSection(context, room, sections);
+                  }
+                });
+              },
+            ),
+          if (sectionId != null)
+            PopupMenuItem<void>(
+              child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.playlist_remove, size: 20),
+                SizedBox(width: 12),
+                Flexible(child: Text('Remove from section')),
+              ]),
+              onTap: () {
+                if (currentSectionContext()) {
+                  _saveSection(context, sections, sectionId!, room,
+                      included: false);
+                }
+              },
+            ),
+          if (accountId != null && alertsEnabled != null)
+            PopupMenuItem<void>(
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(
+                    alertsEnabled
+                        ? Icons.notifications_off_outlined
+                        : Icons.notifications_active_outlined,
+                    size: 20),
+                const SizedBox(width: 12),
+                Flexible(
+                  child: Text(alertsEnabled
+                      ? 'Disable Notifications'
+                      : 'Enable Notifications'),
+                ),
+              ]),
+              onTap: () async {
+                if (!context.mounted ||
+                    !isCurrentNotificationAccount(accountId)) {
+                  return;
+                }
+                try {
+                  await notificationPreferences.setRoomEnabled(
+                      accountId, room.id, !alertsEnabled);
+                } catch (_) {
+                  if (context.mounted &&
+                      isCurrentNotificationAccount(accountId)) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content:
+                            Text('Could not save notification preferences.')));
+                  }
+                }
+              },
+            ),
           PopupMenuItem<void>(
               child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(favorite ? Icons.star : Icons.star_border),
+                Icon(favorite ? Icons.star : Icons.star_border, size: 20),
                 const SizedBox(width: 12),
                 Flexible(
                     child: Text(favorite
@@ -175,9 +371,10 @@ class _RoomsList extends StatelessWidget {
               }),
           PopupMenuItem<void>(
               child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.block, color: Theme.of(context).colorScheme.error),
+                Icon(Icons.block,
+                    size: 20, color: Theme.of(context).colorScheme.error),
                 const SizedBox(width: 12),
-                const Text('Block'),
+                const Flexible(child: Text('Block')),
               ]),
               onTap: () => bloc.add(BlockRoom(room.id))),
         ]);
@@ -211,11 +408,22 @@ class _RoomsList extends StatelessWidget {
               if (settingsDatabase != null) settingsDatabase!.listenable(),
               if (favoritesDatabase != null) favoritesDatabase!.listenable(),
               if (blockDatabase != null) blockDatabase!.listenable(),
+              if (accountPreferencesDatabase != null)
+                accountPreferencesDatabase!.listenable(),
             ]),
             builder: (context, _) {
-              final source = favoritesOnly ? _savedFavorites() : state.rooms;
+              final sections = ChatSections.capture().sections;
+              final selected = sections
+                  .where((section) => section.id == sectionId)
+                  .firstOrNull;
+              final source = sectionId != null
+                  ? selected?.rooms ?? <Room>[]
+                  : favoritesOnly
+                      ? _savedFavorites()
+                      : state.rooms;
               final seen = <String>{};
-              final hasMore = !favoritesOnly && state.hasMore;
+              final hasMore =
+                  sectionId == null && !favoritesOnly && state.hasMore;
               final rooms = source
                   .where((room) =>
                       seen.add(room.id) &&
@@ -225,10 +433,16 @@ class _RoomsList extends StatelessWidget {
                 return _empty(
                     context,
                     favoritesOnly ? Icons.star_border : Icons.forum_outlined,
-                    favoritesOnly ? 'No favorites yet' : 'No spaces yet',
-                    favoritesOnly
-                        ? 'Right-click or long-press a space to add it to favorites.'
-                        : 'Your Webex conversations will appear here.');
+                    sectionId != null
+                        ? 'No chats in this section'
+                        : favoritesOnly
+                            ? 'No favorites yet'
+                            : 'No spaces yet',
+                    sectionId != null
+                        ? 'Right-click or long-press a chat in All to add it to a section.'
+                        : favoritesOnly
+                            ? 'Right-click or long-press a space to add it to favorites.'
+                            : 'Your Webex conversations will appear here.');
               }
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),

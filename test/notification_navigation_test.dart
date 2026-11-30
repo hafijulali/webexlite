@@ -35,6 +35,8 @@ class LoadedRooms extends RoomsBloc {
 
 class SettingsBox extends Fake implements Box<dynamic> {
   @override
+  bool get isOpen => true;
+  @override
   dynamic get(dynamic key, {dynamic defaultValue}) => defaultValue;
 }
 
@@ -225,7 +227,6 @@ void main() {
       (tester) async {
     app.settingsDatabase = SettingsBox();
     app.maxItems = 20;
-    app.showSubtitle = false;
     addTearDown(() => app.settingsDatabase = null);
     notifications = MessageNotifications(platform: platform)..bind(api);
     platform.permission = NotificationPermission.denied;

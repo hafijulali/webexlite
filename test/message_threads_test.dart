@@ -831,6 +831,86 @@ void main() {
     await tester.runAsync(() => bloc.close());
   });
 
+  for (final width in [320.0, 1200.0]) {
+    for (final outgoing in [false, true]) {
+      testWidgets(
+          'reply toggle stays below ${outgoing ? 'outgoing right' : 'incoming left'} parent at ${width.toInt()}px',
+          (tester) async {
+        tester.view.physicalSize = Size(width, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final parent = {
+          ...message('root', 0),
+          'personId': outgoing ? 'thread-account' : 'other-account',
+          'text': 'Parent message',
+        };
+        final reply = {
+          ...message('reply-new', 3, parent: 'root'),
+          // The toggle follows its parent, not the author of the reply.
+          'personId': outgoing ? 'other-account' : 'thread-account',
+        };
+        transport.room = [reply, parent];
+        transport.firstReplies = [reply];
+        transport.hasOlder = false;
+        final bloc = MessagesBloc(webexApis: api);
+        try {
+          await showRoom(tester, bloc);
+          final parentRow = find
+              .byKey(ValueKey('${outgoing ? 'own' : 'incoming'}-message-root'));
+          expect(parentRow, findsOneWidget);
+          final parentBubble = find.descendant(
+              of: parentRow,
+              matching: find.byWidgetPredicate((widget) =>
+                  widget is Container && widget.decoration is BoxDecoration));
+          expect(parentBubble, findsOneWidget);
+
+          void expectToggleGeometry(String label) {
+            final toggle = find.ancestor(
+                of: find.text(label),
+                matching:
+                    find.byWidgetPredicate((widget) => widget is TextButton));
+            final buttonRect = tester.getRect(toggle);
+            final bubbleRect = tester.getRect(parentBubble);
+            final parentRect = tester.getRect(parentRow);
+            expect(buttonRect.top, closeTo(parentRect.bottom, 1),
+                reason: 'The toggle must sit directly after its parent row.');
+            expect(buttonRect.top, greaterThanOrEqualTo(bubbleRect.bottom));
+            expect(outgoing ? buttonRect.right : buttonRect.left,
+                closeTo(outgoing ? bubbleRect.right : bubbleRect.left, 1),
+                reason:
+                    'The toggle must share the parent bubble sending edge.');
+          }
+
+          expectToggleGeometry('View replies');
+          await tester.tap(find.text('View replies'));
+          await settle(tester);
+          expectToggleGeometry('Hide replies');
+          expect(find.text('reply-new'), findsOneWidget);
+          final replyRequests = transport.requests
+              .where((request) => request.queryParameters['parentId'] == 'root')
+              .length;
+          await tester.tap(find.text('Hide replies'));
+          await settle(tester);
+          expectToggleGeometry('View replies');
+          expect(find.text('reply-new'), findsNothing);
+          await tester.tap(find.text('View replies'));
+          await settle(tester);
+          expectToggleGeometry('Hide replies');
+          expect(
+              transport.requests.where(
+                  (request) => request.queryParameters['parentId'] == 'root'),
+              hasLength(replyRequests),
+              reason: 'Alignment must not change cached reply expansion.');
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() => bloc.close());
+        }
+      });
+    }
+  }
+
   testWidgets(
       'ordinary roots never offer speculative replies or parent lookups',
       (tester) async {

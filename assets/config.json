@@ -1,6 +1,6 @@
 {
   "development": {
-    "redirect_uri": "https://weba.hafijul.com/"
+    "redirect_uri": "http://127.0.0.1:30303/"
   },
   "production": {
     "redirect_uri": "https://hafijulali.gitlab.io/webexlite"

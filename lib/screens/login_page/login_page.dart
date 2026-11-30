@@ -4,11 +4,13 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:webexlite/core/constants/constants.dart';
+import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/custom/widgets/staged_session_transfer.dart';
 import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
 
 import 'login_controller.dart';
 import 'login_gateway.dart';
+import 'account_oauth_scope.dart';
 import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
 
 // Never expose the developer shortcut in profile or release builds.
@@ -27,21 +29,34 @@ class LoginPage extends StatefulWidget {
 
 class _LoginPageState extends State<LoginPage> {
   late final LoginController _controller;
+  late final bool _ownsController;
   StreamSubscription<Uri>? _linkSubscription;
   bool _navigated = false;
   bool _backupOpen = false;
+  final _accounts = app.accountCoordinator;
   int _logoTaps = 0;
   Timer? _logoTapReset;
+
+  bool get _accountBusy =>
+      _accounts?.busy == true || app.databaseRestoreNeedsRecovery;
+
+  void _accountChanged() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
-    _controller = widget.controller ??
+    final shared =
+        widget.controller ?? AccountOAuthScope.maybeControllerOf(context);
+    _ownsController = shared == null;
+    _controller = shared ??
         LoginController(
           gateway: WebexLoginGateway(),
         );
     _controller.addListener(_onChanged);
-    if (widget.controller == null) {
+    _accounts?.addListener(_accountChanged);
+    if (_ownsController) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (kIsWeb) {
@@ -74,12 +89,15 @@ class _LoginPageState extends State<LoginPage> {
 
   Future<void> _receiveCallback(Uri uri) async {
     // A restore and a fresh OAuth exchange must not publish competing accounts.
-    if (_backupOpen) return;
+    if (_backupOpen || _accountBusy) return;
     await _controller.handleCallback(uri);
   }
 
   void _tapLogo() {
-    if (!_developerBackupEnabled || _backupOpen || !_controller.canBegin) {
+    if (!_developerBackupEnabled ||
+        _backupOpen ||
+        _accountBusy ||
+        !_controller.canBegin) {
       return;
     }
     _logoTapReset?.cancel();
@@ -92,7 +110,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _openBackup() async {
-    if (!_developerBackupEnabled) return;
+    if (!_developerBackupEnabled || _accountBusy) return;
     setState(() => _backupOpen = true);
     try {
       await showDatabaseBackupDialog(context);
@@ -106,7 +124,7 @@ class _LoginPageState extends State<LoginPage> {
     setState(() {});
     if (_controller.phase == LoginPhase.success &&
         !_navigated &&
-        widget.controller == null) {
+        _ownsController) {
       _navigated = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -125,7 +143,8 @@ class _LoginPageState extends State<LoginPage> {
     _logoTapReset?.cancel();
     _linkSubscription?.cancel();
     _controller.removeListener(_onChanged);
-    if (widget.controller == null) _controller.dispose();
+    _accounts?.removeListener(_accountChanged);
+    if (_ownsController) _controller.dispose();
     super.dispose();
   }
 
@@ -134,7 +153,7 @@ class _LoginPageState extends State<LoginPage> {
     final colors = Theme.of(context).colorScheme;
     return StagedSessionTransfer(
         signedIn: false,
-        enabled: _controller.canBegin && !_backupOpen,
+        enabled: _controller.canBegin && !_backupOpen && !_accountBusy,
         child: AbsorbPointer(
             absorbing: _backupOpen,
             child: Scaffold(
@@ -190,25 +209,27 @@ class _LoginPageState extends State<LoginPage> {
 
   Widget _brand(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    return Row(children: [
-      GestureDetector(
-          onTap: _developerBackupEnabled ? _tapLogo : null,
-          behavior: HitTestBehavior.opaque,
-          child: Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-                color: colors.primary, borderRadius: BorderRadius.circular(13)),
-            child: Icon(Icons.forum_rounded, size: 23, color: colors.onPrimary),
-          )),
-      const SizedBox(width: 11),
-      Flexible(
-          child: Text('WebexLite',
-              style: Theme.of(context)
-                  .textTheme
-                  .titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -.5))),
-    ]);
+    return GestureDetector(
+        onTap: _developerBackupEnabled ? _tapLogo : null,
+        behavior: HitTestBehavior.opaque,
+        child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                    color: colors.primary,
+                    borderRadius: BorderRadius.circular(13)),
+                child: Icon(Icons.forum_rounded,
+                    size: 23, color: colors.onPrimary),
+              ),
+              const SizedBox(width: 11),
+              Flexible(
+                  child: Text('WebexLite',
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700, letterSpacing: -.5))),
+            ])));
   }
 
   Widget _story(BuildContext context) {
@@ -327,7 +348,7 @@ class _LoginPageState extends State<LoginPage> {
           SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: _controller.canBegin
+                onPressed: _controller.canBegin && !_accountBusy
                     ? () => unawaited(_controller.begin())
                     : null,
                 style: FilledButton.styleFrom(
@@ -359,7 +380,7 @@ class _LoginPageState extends State<LoginPage> {
                   ],
                 ]),
               )),
-          if (phase == LoginPhase.signingIn) ...[
+          if (_controller.canCancel) ...[
             const SizedBox(height: 8),
             Center(
                 child: TextButton(

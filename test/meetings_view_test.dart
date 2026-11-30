@@ -56,6 +56,10 @@ class _Api extends WebexApis {
 
   @override
   Future<Map<String, dynamic>> getMeetingsFromLink(String link) {
+    if (Uri.parse(link).queryParameters['meetingType'] == 'scheduledMeeting') {
+      loads++;
+      return Future.value(first);
+    }
     cursors.add(link);
     return next(link);
   }
@@ -84,6 +88,249 @@ void main() {
     bloc.add(
         more ? const LoadMoreMeetings() : LoadMeetings(forceRefresh: refresh));
     return await ready.timeout(const Duration(seconds: 2)) as MeetingsLoaded;
+  }
+
+  Map<String, dynamic> todayMeeting(String id, {DateTime? start}) {
+    final now = DateTime.now();
+    final date = start ?? DateTime(now.year, now.month, now.day, 12);
+    return {
+      ...meeting(id),
+      'start': date.toUtc().toIso8601String(),
+      'end': date.add(const Duration(hours: 1)).toUtc().toIso8601String(),
+    };
+  }
+
+  Future<MeetingsBloc> mountMeetings(WidgetTester tester,
+      {bool settle = true}) async {
+    final bloc = MeetingsBloc(webexApis: api);
+    addTearDown(bloc.close);
+    await tester.pumpWidget(BlocProvider.value(
+      value: bloc,
+      child: MaterialApp(
+        theme: AppTheme.light,
+        home: Scaffold(body: MeetingsPage(onGoToFirstPage: () {})),
+      ),
+    ));
+    if (settle) {
+      await tester.pumpAndSettle();
+    } else {
+      await tester.pump();
+      await tester.pump();
+    }
+    return bloc;
+  }
+
+  testWidgets('Today finds all seven meetings across later pages',
+      (tester) async {
+    api.first = {
+      'items': [todayMeeting('0')],
+      'nextLink': 'page-1',
+    };
+    api.next = (link) async => {
+          'items': [
+            for (var i = link == 'page-1' ? 1 : 4;
+                i < (link == 'page-1' ? 4 : 7);
+                i++)
+              todayMeeting('$i')
+          ],
+          if (link == 'page-1') 'nextLink': 'page-2',
+        };
+    final bloc = await mountMeetings(tester);
+    expect(api.cursors, ['page-1', 'page-2']);
+    expect(find.text("Today's Meetings (7)"), findsOneWidget);
+    expect((bloc.state as MeetingsLoaded).meetings, hasLength(7));
+    expect(find.text('All Meetings'), findsNothing);
+  });
+
+  for (final empty in [false, true]) {
+    testWidgets('Today scans past a first page without matches empty=$empty',
+        (tester) async {
+      api.first = {
+        'items': [if (!empty) meeting('tomorrow')],
+        'nextLink': 'next-page',
+      };
+      api.next = (_) async => {
+            'items': [todayMeeting('found')]
+          };
+      await mountMeetings(tester);
+      expect(api.cursors, ['next-page']);
+      expect(find.text("Today's Meetings (1)"), findsOneWidget);
+      expect(find.text('Meeting found'), findsOneWidget);
+      expect(find.text('No Meetings Today'), findsNothing);
+    });
+  }
+
+  testWidgets('Today scans later pages even when its list fills the viewport',
+      (tester) async {
+    api.first = {
+      'items': [for (var i = 0; i < 20; i++) todayMeeting('$i')],
+      'nextLink': 'next-page',
+    };
+    api.next = (_) async => {
+          'items': [todayMeeting('later')]
+        };
+    await mountMeetings(tester);
+    expect(api.cursors, ['next-page']);
+    expect(find.text("Today's Meetings (21)"), findsOneWidget);
+  });
+
+  testWidgets('Today page failure preserves rows and waits for explicit retry',
+      (tester) async {
+    api.first = {
+      'items': [todayMeeting('first')],
+      'nextLink': 'next-page',
+    };
+    var fail = true;
+    api.next = (_) async {
+      if (fail) {
+        throw StateError('offline');
+      }
+      return {
+        'items': [todayMeeting('second')]
+      };
+    };
+    await mountMeetings(tester);
+    expect(find.text('Meeting first'), findsOneWidget);
+    expect(find.text('Retry loading meetings'), findsOneWidget);
+    expect(find.text('Some meetings may still be missing.'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 30));
+    expect(api.cursors, ['next-page']);
+    fail = false;
+    await tester.tap(find.text('Retry loading meetings'));
+    await tester.pumpAndSettle();
+    expect(api.cursors, ['next-page', 'next-page']);
+    expect(find.text("Today's Meetings (2)"), findsOneWidget);
+    expect(find.text('Retry loading meetings'), findsNothing);
+  });
+
+  testWidgets('Today stops when the server repeats a pagination cursor',
+      (tester) async {
+    api.first = {
+      'items': [todayMeeting('first')],
+      'nextLink': 'repeated-page',
+    };
+    api.next = (_) async => {
+          'items': [todayMeeting('first'), todayMeeting('second')],
+          'nextLink': 'repeated-page',
+        };
+    await mountMeetings(tester);
+    expect(api.cursors, ['repeated-page']);
+    expect(find.text("Today's Meetings (2)"), findsOneWidget);
+    expect(find.text('Continue loading meetings'), findsNothing);
+  });
+
+  testWidgets('Today bounds automatic paging and offers another explicit batch',
+      (tester) async {
+    api.first = {
+      'items': [for (var i = 0; i < 20; i++) todayMeeting('initial-$i')],
+      'nextLink': '1',
+    };
+    api.next = (link) async {
+      final page = int.parse(link);
+      return {
+        'items': [todayMeeting('page-$page')],
+        if (page < 11) 'nextLink': '${page + 1}',
+      };
+    };
+    await mountMeetings(tester);
+    expect(api.cursors, hasLength(10));
+    expect(find.text('Continue loading meetings'), findsOneWidget);
+    expect(find.text('Some meetings may still be missing.'), findsOneWidget);
+    await tester.tap(find.text('Show All (30)'));
+    await tester.pumpAndSettle();
+    expect(api.cursors, hasLength(10),
+        reason: 'All mode keeps viewport-based lazy pagination');
+    await tester.tap(find.text('Show Today Only'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue loading meetings'));
+    await tester.pumpAndSettle();
+    expect(api.cursors, hasLength(11));
+    expect(find.text("Today's Meetings (31)"), findsOneWidget);
+    expect(find.text('Continue loading meetings'), findsNothing);
+    expect(find.text('Some meetings may still be missing.'), findsNothing);
+  });
+
+  testWidgets('Today shows progress while its remaining page is pending',
+      (tester) async {
+    final pending = Completer<Map<String, dynamic>>();
+    api.first = {
+      'items': [todayMeeting('first')],
+      'nextLink': 'next-page',
+    };
+    api.next = (_) => pending.future;
+    await mountMeetings(tester, settle: false);
+    expect(api.cursors, ['next-page']);
+    expect(find.text('Checking remaining meetings…'), findsOneWidget);
+    expect(find.text('Some meetings may still be missing.'), findsOneWidget);
+    pending.complete({'items': <Map<String, dynamic>>[]});
+    await tester.pumpAndSettle();
+    expect(find.text('Checking remaining meetings…'), findsNothing);
+    expect(find.text('Some meetings may still be missing.'), findsNothing);
+  });
+
+  testWidgets(
+      'Today includes midnight but not the previous fraction of a second',
+      (tester) async {
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day);
+    final end = DateTime(now.year, now.month, now.day + 1);
+    api.first = {
+      'items': [
+        todayMeeting('previous',
+            start: start.subtract(const Duration(milliseconds: 500))),
+        todayMeeting('midnight', start: start),
+        todayMeeting('last',
+            start: end.subtract(const Duration(milliseconds: 1))),
+        todayMeeting('tomorrow', start: end),
+      ]
+    };
+    await mountMeetings(tester);
+    expect(find.text("Today's Meetings (2)"), findsOneWidget);
+    expect(find.text('Meeting midnight'), findsOneWidget);
+    expect(find.text('Meeting last'), findsOneWidget);
+    expect(find.text('Meeting previous'), findsNothing);
+    expect(find.text('Meeting tomorrow'), findsNothing);
+  });
+
+  testWidgets(
+      'Today does not declare no meetings while later pages are pending',
+      (tester) async {
+    final pending = Completer<Map<String, dynamic>>();
+    api.first = {'items': <Map<String, dynamic>>[], 'nextLink': 'next-page'};
+    api.next = (_) => pending.future;
+    await mountMeetings(tester, settle: false);
+    expect(api.cursors, ['next-page']);
+    expect(find.text('Checking remaining meetings…'), findsOneWidget);
+    expect(find.text('No Meetings'), findsNothing);
+    expect(find.text('No Meetings Today'), findsNothing);
+    pending.complete({'items': <Map<String, dynamic>>[]});
+    await tester.pumpAndSettle();
+    expect(find.text('No Meetings'), findsOneWidget);
+  });
+
+  for (final all in [false, true]) {
+    testWidgets(
+        'Forced reload updates meetings without a header refresh in all=$all mode',
+        (tester) async {
+      api.first = {
+        'items': [todayMeeting('first')]
+      };
+      final bloc = await mountMeetings(tester);
+      if (all) {
+        await tester.tap(find.text('Show All (1)'));
+        await tester.pumpAndSettle();
+      }
+      api.first = {
+        'items': [todayMeeting('fresh')]
+      };
+      expect(find.byTooltip('Refresh meetings'), findsNothing);
+      bloc.add(const LoadMeetings(forceRefresh: true));
+      await tester.pumpAndSettle();
+      expect(api.loads, 2);
+      expect(find.text('Meeting fresh'), findsOneWidget);
+      expect(find.text('Meeting first'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   }
 
   test('pagination uses the next cursor and stops without a next link',
@@ -122,12 +369,16 @@ void main() {
     try {
       Hive.init(directory.path);
       app.meetingsDatabase = await Hive.openBox('meetings');
+      final now = DateTime.now();
       await app.meetingsDatabase!.putAll({
         'meetings': [meeting('outdated')],
         'meetings_cached_at': DateTime.now()
             .subtract(const Duration(days: 2))
             .millisecondsSinceEpoch,
         'meetings_next_link': 'old-page',
+        'meetings_query_version': 1,
+        'meetings_query_day': DateTime(now.year, now.month, now.day)
+            .toIso8601String(),
       });
       bloc = MeetingsBloc(webexApis: api);
       final result = await load(bloc);
@@ -155,7 +406,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text("Today's Meetings (0)"), findsOneWidget);
     expect(find.text('No Meetings Today'), findsOneWidget);
-    await tester.tap(find.text('Show All (1)'));
+    await tester.tap(find.text('Show All (2)'));
     await tester.pumpAndSettle();
     expect(find.text('Meeting first'), findsOneWidget);
   });

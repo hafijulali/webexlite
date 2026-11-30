@@ -4,7 +4,6 @@ import 'package:provider/provider.dart';
 import 'package:packer/logging/file_logger.dart';
 import 'log_viewer_page.dart';
 import 'package:flutter/material.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:packer/utils/package_utils.dart';
 import 'package:packer/widgets/app_bar.dart';
 import 'package:packer/widgets/snack_bar.dart';
@@ -14,7 +13,11 @@ import '../../../init.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/notification_platform.dart';
 import '../../core/services/message_notifications.dart';
+import '../../core/services/chat_notification_preferences.dart';
 import 'app_theme/app_theme.dart';
+import 'chat_notification_settings.dart';
+import '../accounts_page/accounts_page.dart';
+import '../accounts_page/account_action_errors.dart';
 
 import 'blocked_list/blocked_list.dart';
 import 'export_database/export_database.dart';
@@ -25,8 +28,14 @@ import 'items_limit/items_limit.dart';
 import 'landing_page/landing_page.dart';
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, this.notifications});
+  const SettingsPage(
+      {super.key,
+      this.notifications,
+      this.notificationPreferences,
+      this.accountId});
   final MessageNotifications? notifications;
+  final ChatNotificationPreferences? notificationPreferences;
+  final String? accountId;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -35,26 +44,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   MessageNotifications get _notifications =>
       widget.notifications ?? messageNotifications;
-  bool _useMessageOverlay = false;
   int _cacheExpiryTime = 60; // Default to 60 minutes
-
-  SwitchListTile _useMessageOverlaySwitchTile(BuildContext context) {
-    return SwitchListTile(
-      title: const Text('Use Message Overlay'),
-      subtitle:
-          const Text('Use overlay for sending messages instead of a new page'),
-      value: _useMessageOverlay,
-      onChanged: (bool value) {
-        logger?.debug("toggling Message Overlay to $value",
-            source: 'SettingsPage');
-        setState(() {
-          _useMessageOverlay = value;
-          settingsDatabase?.put(Constants().messageOverlaySettingsKey, value);
-        });
-      },
-      secondary: const Icon(Icons.message_outlined),
-    );
-  }
 
   ListTile _cacheExpiryTimeDropdown(BuildContext context) {
     final List<int> expiryOptions = [
@@ -134,22 +124,6 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  SwitchListTile _showSubtitle(BuildContext context) {
-    return SwitchListTile(
-      title: const Text('Show subtitle in list items'),
-      value: showSubtitle,
-      onChanged: (bool value) {
-        logger?.debug("toggling showSubtitle to $value",
-            source: 'SettingsPage');
-        setState(() {
-          showSubtitle = value;
-          settingsDatabase?.put(Constants().showSubtitleKey, value);
-        });
-      },
-      secondary: const Icon(Icons.subtitles_outlined),
-    );
-  }
-
   void _navigateToLogin(BuildContext context) {
     Navigator.pushNamedAndRemoveUntil(
       context,
@@ -163,6 +137,12 @@ class _SettingsPageState extends State<SettingsPage> {
       leading: const Icon(Icons.logout),
       title: const Text('Sign Out'),
       onTap: () async {
+        final accounts = accountCoordinator;
+        final uid = accounts?.activeUid;
+        final generation = currentAccountGeneration;
+        if (accounts?.busy == true) {
+          return;
+        }
         logger?.debug("signing out", source: 'SettingsPage');
         final bool confirmSignOut = await showDialog(
               context: context,
@@ -170,7 +150,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 return AlertDialog(
                   title: const Text('Confirm Sign Out'),
                   content: const Text(
-                      'Signing out will wipe all local data. Are you sure you want to continue?'),
+                      'Sign out of this account? Its saved data will remain on this device.'),
                   actions: <Widget>[
                     TextButton(
                       onPressed: () => Navigator.of(context).pop(false),
@@ -186,24 +166,29 @@ class _SettingsPageState extends State<SettingsPage> {
             ) ??
             false;
 
-        if (confirmSignOut) {
-          // Disconnect before clearing settings emits the token-removal event
-          // and unmounts the provider subtree.
-          await signOutServices();
-          logger?.debug("User confirmed sign out. Clearing Hive boxes.",
-              source: 'SettingsPage');
-          await settingsDatabase?.clear();
-          await blockDatabase?.clear();
-          await peopleDatabase?.clear();
-          await searchDatabase?.clear();
-          await roomsDatabase?.clear();
-          await messagesDatabase?.clear();
-          await meetingsDatabase?.clear();
-          await Hive.openBox<dynamic>('webexlite').then((box) => box.clear());
-
-          await settingsDatabase?.delete(Constants().tokenSettingsKey);
-          if (context.mounted) {
-            _navigateToLogin(context);
+        if (confirmSignOut &&
+            context.mounted &&
+            generation == currentAccountGeneration) {
+          try {
+            if (accounts != null && !accounts.legacyMode) {
+              if (uid != null) {
+                await accounts.signOut(uid);
+              }
+              return;
+            }
+            await signOutServices();
+            if (context.mounted) {
+              _navigateToLogin(context);
+            }
+          } catch (_) {
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  content:
+                      Text('Could not sign out this account. Try again.')));
+            } else {
+              showAccountActionFailure(
+                  'Could not sign out this account. Try again.');
+            }
           }
         }
       },
@@ -228,8 +213,6 @@ class _SettingsPageState extends State<SettingsPage> {
     getAppVersion().then((String version) {
       if (mounted) setState(() => appVersion = version);
     });
-    _useMessageOverlay =
-        settingsDatabase?.get(Constants().messageOverlaySettingsKey) ?? true;
     _cacheExpiryTime =
         settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ??
             60; // Default to 60 minutes
@@ -318,9 +301,23 @@ class _SettingsPageState extends State<SettingsPage> {
 
   List<Widget> _widgetsTiles(BuildContext context) {
     return <Widget>[
+      if (accountCoordinator != null) ...[
+        ListTile(
+            leading: const Icon(Icons.manage_accounts_outlined),
+            title: const Text('Accounts'),
+            subtitle: const Text('Add, switch, or sign out of an account'),
+            onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const AccountsPage()))),
+        const SizedBox(height: 16),
+      ],
       appTheme(context),
       const SizedBox(height: 16),
-      _useMessageOverlaySwitchTile(context),
+      ChatNotificationSettings(
+        preferences:
+            widget.notificationPreferences ?? chatNotificationPreferences,
+        notifications: _notifications,
+        accountId: widget.accountId,
+      ),
       const SizedBox(height: 16),
       maxItemsLimit(context),
       const SizedBox(height: 16),
@@ -333,10 +330,6 @@ class _SettingsPageState extends State<SettingsPage> {
       importDatabase(context),
       const SizedBox(height: 16),
       landingPage(context),
-      const SizedBox(height: 16),
-      _enableDebugLogs(context),
-      const SizedBox(height: 16),
-      _showSubtitle(context),
       const SizedBox(height: 16),
       ListTile(
         leading: const Icon(Icons.block),
@@ -355,6 +348,8 @@ class _SettingsPageState extends State<SettingsPage> {
       const SizedBox(height: 16),
       const Text('Troubleshooting',
           style: TextStyle(fontWeight: FontWeight.bold)),
+      const SizedBox(height: 16),
+      _enableDebugLogs(context),
       const SizedBox(height: 16),
       _viewLogs(context),
       const SizedBox(height: 16),

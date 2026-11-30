@@ -2,7 +2,20 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:collection/collection.dart';
 import 'package:hive_ce/hive.dart';
+
+import 'database_backup_export.dart';
+
+class _RestoreOwnershipLost implements Exception {
+  const _RestoreOwnershipLost();
+}
+
+/// Only a complete validated rollback permits removing the durable crash fence.
+class DatabaseRestoreFailure extends StateError {
+  DatabaseRestoreFailure(super.message, {required this.rolledBack});
+  final bool rolledBack;
+}
 
 /// Validates and restores the versioned WebexLite database ZIP format.
 class DatabaseBackupImporter {
@@ -79,7 +92,7 @@ class DatabaseBackupImporter {
       if (envelope is! Map ||
           envelope['format'] != 'webexlite-database' ||
           envelope['version'] is! int ||
-          envelope['version'] != 1 ||
+          !const [1, 2].contains(envelope['version']) ||
           envelope['createdAt'] is! String ||
           !(envelope['createdAt'] as String).endsWith('Z') ||
           DateTime.tryParse(envelope['createdAt'] as String) == null ||
@@ -89,17 +102,180 @@ class DatabaseBackupImporter {
       final result = <String, Map<dynamic, dynamic>>{};
       for (final box in (envelope['boxes'] as Map).entries) {
         final name = _normalizeName(box.key);
+        if (envelope['version'] == 2 && box.key != name) {
+          throw const FormatException('Noncanonical namespace name.');
+        }
         if (result.containsKey(name)) {
           throw const FormatException('Duplicate database box.');
         }
         final entries = _decodeEntries(box.value, 0, hiveKeys: true);
         result[name] = entries;
       }
+      final v2 = envelope['version'] == 2;
+      final fields = {
+        'format',
+        'version',
+        'createdAt',
+        'boxes',
+        if (v2) 'manifest'
+      };
+      if (envelope.length != fields.length ||
+          !envelope.keys.every(fields.contains) ||
+          result.containsKey(DatabaseBackupV2.metadataBox)) {
+        throw const FormatException('Unsupported database backup fields.');
+      }
+      if (v2) {
+        final manifest = envelope['manifest'];
+        if (manifest is! Map)
+          throw const FormatException('Missing namespace manifest.');
+        DatabaseBackupV2.validate(result, manifest);
+        result[DatabaseBackupV2.metadataBox] = {
+          'manifest': Map<String, dynamic>.from(manifest)
+        };
+      }
       return result;
     } on FormatException {
       rethrow;
     } catch (_) {
       throw const FormatException('Invalid or corrupt database ZIP.');
+    }
+  }
+
+  /// Restores a coordinator-validated physical store set. Catalog rows and the
+  /// selection are written last, through already-open destination box handles
+  /// (and therefore with the destination's existing encryption key).
+  Future<void> restoreAll(
+    Map<String, Map<dynamic, dynamic>> snapshot,
+    Map<String, Box<dynamic>> boxes, {
+    required String settingsBoxName,
+    required String catalogBoxName,
+    void Function()? checkAuthority,
+    void Function()? beforePublish,
+  }) async {
+    if (_restoring) throw StateError('A database restore is already running.');
+    _restoring = true;
+    try {
+      if (!boxes.containsKey(settingsBoxName) ||
+          !boxes.containsKey(catalogBoxName) ||
+          boxes.values.any((box) => !box.isOpen) ||
+          snapshot.length != boxes.length ||
+          !snapshot.keys.every(boxes.containsKey)) {
+        throw const FormatException('Incomplete account restore store set.');
+      }
+      final replacement = {
+        for (final entry in snapshot.entries)
+          entry.key: _copyMap(entry.value, 0, hiveKeys: true)
+      };
+      final original = {
+        for (final entry in boxes.entries)
+          entry.key: _copyMap(entry.value.toMap(), 0, hiveKeys: true)
+      };
+      const equality = DeepCollectionEquality();
+      Map<dynamic, dynamic> protected(
+              String name, Map<dynamic, dynamic> data) =>
+          name == settingsBoxName
+              ? {
+                  for (final key in ['accountState', 'Token'])
+                    if (data.containsKey(key)) key: data[key]
+                }
+              : name == catalogBoxName
+                  ? data
+                  : {};
+      final expected = {
+        for (final name in [settingsBoxName, catalogBoxName])
+          name: _copyMap(protected(name, original[name]!), 0, hiveKeys: true)
+      };
+      void check() {
+        try {
+          checkAuthority?.call();
+        } catch (_) {
+          throw const _RestoreOwnershipLost();
+        }
+        for (final entry in expected.entries) {
+          if (!equality.equals(
+              entry.value, protected(entry.key, boxes[entry.key]!.toMap()))) {
+            throw const _RestoreOwnershipLost();
+          }
+        }
+      }
+
+      Future<void> mutate(String name, Future<void> Function() action,
+          Map<dynamic, dynamic> after, Map<dynamic, dynamic> partial) async {
+        check();
+        if (expected.containsKey(name)) {
+          expected[name] = _copyMap(protected(name, after), 0, hiveKeys: true);
+        }
+        try {
+          await action();
+        } catch (_) {
+          if (expected.containsKey(name)) {
+            final actual = protected(name, boxes[name]!.toMap());
+            final allowed = protected(name, partial);
+            if (!actual.entries.every((entry) =>
+                allowed.containsKey(entry.key) &&
+                equality.equals(entry.value, allowed[entry.key]))) {
+              throw const _RestoreOwnershipLost();
+            }
+            expected[name] = _copyMap(actual, 0, hiveKeys: true);
+          }
+          check();
+          rethrow;
+        }
+        check();
+      }
+
+      final order = [
+        ...boxes.keys
+            .where((name) => name != settingsBoxName && name != catalogBoxName),
+        catalogBoxName,
+        settingsBoxName,
+      ];
+      Future<void> replace(String name, Map<dynamic, dynamic> values) async {
+        final before = boxes[name]!.toMap();
+        await mutate(name, boxes[name]!.clear, {}, before);
+        await mutate(name, () => boxes[name]!.putAll(values), values, values);
+        await mutate(name, boxes[name]!.flush, values, values);
+      }
+
+      try {
+        check();
+        for (final name in order) {
+          await replace(name, replacement[name]!);
+        }
+        check();
+        beforePublish?.call();
+      } on _RestoreOwnershipLost {
+        throw StateError(
+            'Account ownership changed during restore. Further writes '
+            'and rollback were stopped to protect the newer account.');
+      } catch (_) {
+        final failures = <String>[];
+        try {
+          for (final name in order) {
+            try {
+              await replace(name, original[name]!);
+            } on _RestoreOwnershipLost {
+              rethrow;
+            } catch (_) {
+              failures.add(name);
+            }
+          }
+          check();
+        } on _RestoreOwnershipLost {
+          throw StateError('Account ownership changed during rollback. '
+              'Further writes were stopped to protect the newer account.');
+        }
+        if (failures.isNotEmpty) {
+          throw DatabaseRestoreFailure(
+              'Account restore and rollback failed. Local data may be incomplete.',
+              rolledBack: false);
+        }
+        throw DatabaseRestoreFailure(
+            'Account restore failed; original database data was restored.',
+            rolledBack: true);
+      }
+    } finally {
+      _restoring = false;
     }
   }
 
@@ -235,7 +411,7 @@ class DatabaseBackupImporter {
       'local data may be partially restored.');
 
   static String _normalizeName(dynamic value) {
-    if (value is! String || !_boxName.hasMatch(value)) {
+    if (value is! String || _boxName.firstMatch(value)?.end != value.length) {
       throw const FormatException('Invalid database box name.');
     }
     return value.toLowerCase();

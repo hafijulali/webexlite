@@ -1,3 +1,5 @@
+import 'package:html/parser.dart' show parseFragment;
+
 String escapeMessageMarkdown(String text) => text.replaceAllMapped(
     RegExp(r'([\\`*_{}\[\]()#+.!|<>~=\-])'), (match) => '\\${match[0]}');
 
@@ -9,8 +11,9 @@ String safeMentionLabel(String name) => escapeMessageMarkdown(name
 /// Webex's mention tokens are not standard Markdown/HTML. Display names, never
 /// IDs, while keeping examples in code and explicitly escaped tokens literal.
 String readableMentions(String source, {bool asMarkdown = false}) {
-  final token =
-      RegExp(r'<@(?:personId|personEmail):[^<>\s|]+\|([^<>\r\n|]+)>|<@all>');
+  final token = RegExp(
+      r'''<@(?:personId|personEmail):[^<>\s|]+\|([^<>\r\n|]+)>|<@all>|<spark-mention\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)</spark-mention\s*>''',
+      caseSensitive: false);
   final fence = RegExp(r'^ {0,3}(`{3,}|~{3,})');
   final output = StringBuffer();
   String? fenceRun;
@@ -78,9 +81,26 @@ String readableMentions(String source, {bool asMarkdown = false}) {
         ? token.matchAsPrefix(source, index)
         : null;
     if (match != null) {
-      final name = (match.group(1) ?? 'all').replaceAllMapped(
-          RegExp(r'\\([\\`*_{}\[\]()#+.!|<>~=\-])'), (m) => m[1]!);
-      final label = '@$name';
+      final sparkLabel = match.group(2);
+      final String name;
+      if (sparkLabel != null) {
+        // Parse only the label as inert text: attributes (including IDs) never
+        // become display content, and decoded entities cannot inject Markdown.
+        final fragment = parseFragment(sparkLabel);
+        for (final hidden
+            in fragment.querySelectorAll('script,style,noscript,template')) {
+          hidden.remove();
+        }
+        name = (fragment.text ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+      } else {
+        name = (match.group(1) ?? 'all').replaceAllMapped(
+            RegExp(r'\\([\\`*_{}\[\]()#+.!|<>~=\-])'), (m) => m[1]!);
+      }
+      if (name.isEmpty) {
+        index = match.end;
+        continue;
+      }
+      final label = name.startsWith('@') ? name : '@$name';
       output.write(asMarkdown ? '**${escapeMessageMarkdown(label)}**' : label);
       index = match.end;
     } else {

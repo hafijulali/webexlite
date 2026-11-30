@@ -42,8 +42,9 @@ CLIENT_SECRET=
 
 ### Running the App
 
-For this sibling-repository development layout, `webexapis` resolves from
-`../webexapis`. Both repositories should be checked out together.
+Tracked dependencies resolve to Git revisions, not local filesystem paths.
+For sibling-repository development, use an ignored `pubspec_overrides.yaml` to
+override `webexapis` or `packer` locally; never publish those path overrides.
 
 To run on a connected device or emulator:
 
@@ -81,24 +82,33 @@ an old `set_state_here` callback must start a fresh sign-in.
 
 ### Database ZIP backup
 
-- On the signed-in source: **Settings → Export Database → Export ZIP**, accept
-  the credential warning and choose where to save the ZIP. Export before signing
-  out: signing out clears local data.
-- On a **debug-build** destination sign-in screen: tap the WebexLite icon **seven times**,
+- In **Settings → Export Database**, choose **Export ZIP** and where to save it.
+  Choose **Import ZIP** to restore a backup, including while signed in. After
+  validation and confirmation, restore stops the old session and replaces local
+  data before activating the saved account (or returning to sign-in).
+- On a **debug-build** destination sign-in screen: tap the WebexLite icon or wordmark **seven times**,
   choose **Import ZIP**, select the backup, review the record count and confirm
-  **Replace data**. A gap of three seconds resets the tap sequence. Import is
-  disabled while an account is signed in.
+  **Replace data**. A gap of three seconds resets the tap sequence.
 
 The seven-tap shortcut is disabled in profile and release builds by `kDebugMode`;
 no build flag can enable it in those builds. To disable it in debug builds too,
 pass `--dart-define=WEBEXLITE_DEVELOPER_BACKUP=false` to Flutter. Settings backup
 actions are unchanged.
 
-The ZIP contains all eleven app database boxes: settings and saved credentials,
-current user, messages, rooms, meetings, calls, favorites, people, search, block
-and the legacy app box. It does not contain `.env`, downloaded attachments or
-unrelated device files. Backups use a versioned logical snapshot, not raw Hive
-files; old raw-file ZIP exports are not supported by this restore workflow.
+Legacy version-1 ZIPs contain the eleven original database boxes. Account-aware
+version-2 ZIPs include the account catalog, global device preferences, every saved
+account's data and preferences (including inactive accounts), and quarantined
+legacy data. Neither format includes `.env`, the destination's credential-vault
+key, downloaded attachments, or unrelated device files. Backups use a versioned
+logical snapshot, not raw Hive files; old raw-file ZIP exports require conversion
+before they can be restored.
+
+Version-2 backups resume the saved selected account automatically, without a
+separate identity-verification step or new SSO flow. A legacy saved credential
+with a cached identity is adopted into a fresh account namespace; its unbound
+shared caches remain quarantined. A legacy credential without a cached identity
+remains in legacy mode. There is no **Continue saved sign-in** action. Expired
+credentials still require normal token refresh; revoked grants require sign-in.
 
 **The ZIP is not encrypted.** Anyone who obtains it may access the saved account.
 Keep it private; do not commit, upload or share it casually. Seven taps only hides

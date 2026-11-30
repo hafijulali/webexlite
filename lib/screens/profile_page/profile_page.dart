@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:packer/utils/date_time_utils.dart';
 import 'package:packer/widgets/app_bar.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
@@ -32,6 +33,14 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _loadProfile() async {
+    final generation = currentAccountGeneration;
+    final userDatabase = currentUserDatabase;
+    final activeApi = activeWebexApi.value;
+    bool ownsRequest() =>
+        mounted &&
+        generation == currentAccountGeneration &&
+        identical(userDatabase, currentUserDatabase) &&
+        identical(activeApi, activeWebexApi.value);
     try {
       Map<String, dynamic>? data;
 
@@ -58,31 +67,56 @@ class _ProfilePageState extends State<ProfilePage> {
         _title = 'Profile';
 
         // First try to get from cache
-        final userDataRaw = currentUserDatabase?.get('me');
+        final userDataRaw = userDatabase?.get('me');
         if (userDataRaw != null) {
           data = Map<String, dynamic>.from(userDataRaw as Map);
         } else {
           // Fetch from API if not cached
           final webexApis = context.read<WebexApis>();
           final meResponse = await webexApis.getMe();
+          if (!ownsRequest()) {
+            return;
+          }
           if (meResponse['id'] != null) {
-            currentUserEmail = meResponse['email'] as String?;
-            currentUserDatabase?.put('me', meResponse);
+            await userDatabase?.put('me', meResponse);
+            if (!ownsRequest()) {
+              return;
+            }
+            currentUserEmail = _profileEmail(meResponse);
             data = meResponse;
           }
         }
       }
 
+      if (!ownsRequest()) {
+        return;
+      }
       setState(() {
         _profileData = data;
         _isLoading = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!ownsRequest()) {
+        return;
+      }
       setState(() {
-        _error = e.toString();
+        _error = 'Could not load this profile. Try again.';
         _isLoading = false;
       });
     }
+  }
+
+  String? _profileEmail(Map<String, dynamic> data) {
+    final emails = data['emails'];
+    if (emails is List) {
+      for (final email in emails.whereType<String>()) {
+        if (email.trim().isNotEmpty) {
+          return email.trim();
+        }
+      }
+    }
+    final email = data['email'];
+    return email is String && email.trim().isNotEmpty ? email.trim() : null;
   }
 
   @override
@@ -176,10 +210,11 @@ class _ProfilePageState extends State<ProfilePage> {
       ));
     }
 
-    if (_profileData!['email'] != null) {
+    final email = _profileEmail(_profileData!);
+    if (email != null) {
       items.add(_buildInfoRow(
         'Email',
-        _profileData!['email'] as String,
+        email,
         Icons.email,
       ));
     }
@@ -228,7 +263,7 @@ class _ProfilePageState extends State<ProfilePage> {
     if (_profileData!['created'] != null) {
       items.add(_buildInfoRow(
         'Created',
-        _profileData!['created'] as String,
+        formatDateTime(parseIso8601Utc(_profileData!['created'] as String)),
         Icons.calendar_today,
       ));
     }
@@ -236,7 +271,7 @@ class _ProfilePageState extends State<ProfilePage> {
     if (_profileData!['lastActivity'] != null) {
       items.add(_buildInfoRow(
         'Last Activity',
-        _profileData!['lastActivity'] as String,
+        formatDateTime(parseIso8601Utc(_profileData!['lastActivity'] as String)),
         Icons.access_time,
       ));
     }

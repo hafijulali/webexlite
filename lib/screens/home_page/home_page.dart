@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:webexapis/core/apiexception.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/routes/search/model.dart';
@@ -7,6 +8,7 @@ import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
 import '../../core/services/message_notifications.dart';
+import '../../core/services/chat_sections.dart';
 import '../../init.dart';
 import '../calls_page/calls_page.dart';
 import '../calls_page/bloc/calls_bloc.dart';
@@ -40,6 +42,9 @@ class _HomePageState extends State<HomePage> {
   Room? _selectedRoom;
   late int _index;
   bool _favoritesOnly = false;
+  String? _sectionId;
+  int _sectionGeneration = currentAccountGeneration;
+  Object? _sectionStore = accountPreferencesDatabase;
   bool _mobileConversation = false;
   int _selectionGeneration = 0;
   late MessageNotifications _notifications;
@@ -168,6 +173,84 @@ class _HomePageState extends State<HomePage> {
     context.read<SearchBloc>().add(const PerformSearch(''));
   }
 
+  Future<void> _createSection() async {
+    final store = ChatSections.capture();
+    if (!store.isCurrent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Section storage is unavailable.')));
+      return;
+    }
+    final api = context.read<WebexApis?>();
+    var name = '';
+    String? error;
+    bool saving = false;
+    final id = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(builder: (context, update) {
+        Future<void> submit() async {
+          if (saving) return;
+          if (!mounted ||
+              !store.isCurrent ||
+              !identical(api, this.context.read<WebexApis?>())) {
+            if (dialogContext.mounted &&
+                ModalRoute.of(dialogContext)?.isCurrent == true) {
+              Navigator.pop(dialogContext);
+            }
+            return;
+          }
+          update(() => saving = true);
+          try {
+            final id = await store.create(name);
+            if (dialogContext.mounted &&
+                ModalRoute.of(dialogContext)?.isCurrent == true) {
+              Navigator.pop(dialogContext, store.isCurrent ? id : null);
+            }
+          } catch (e) {
+            if (dialogContext.mounted &&
+                store.isCurrent &&
+                ModalRoute.of(dialogContext)?.isCurrent == true) {
+              update(() {
+                saving = false;
+                error = e is FormatException
+                    ? e.message
+                    : 'Could not save section.';
+              });
+            }
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('Create section'),
+          content: TextField(
+            key: const ValueKey('section-name'),
+            onChanged: (value) => name = value,
+            autofocus: true,
+            maxLength: 60,
+            decoration:
+                InputDecoration(labelText: 'Section name', errorText: error),
+            onSubmitted: (_) => submit(),
+          ),
+          actions: [
+            TextButton(
+                onPressed: saving ? null : () => Navigator.pop(dialogContext),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: saving ? null : submit, child: const Text('Create')),
+          ],
+        );
+      }),
+    );
+    if (mounted &&
+        id != null &&
+        store.isCurrent &&
+        identical(api, context.read<WebexApis?>())) {
+      setState(() {
+        _sectionId = id;
+        _favoritesOnly = false;
+      });
+    }
+  }
+
   Future<void> _openSearchResult(SearchResult result) async {
     final selection = ++_selectionGeneration;
     final data = result.data;
@@ -214,6 +297,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _inbox() {
+    if (_sectionGeneration != currentAccountGeneration ||
+        !identical(_sectionStore, accountPreferencesDatabase)) {
+      _sectionGeneration = currentAccountGeneration;
+      _sectionStore = accountPreferencesDatabase;
+      _sectionId = null;
+    }
     final scheme = Theme.of(context).colorScheme;
     return ColoredBox(
       color: scheme.surfaceContainerLow,
@@ -271,6 +360,7 @@ class _HomePageState extends State<HomePage> {
               builder: (context, constraints) => MenuAnchor(
                 controller: _searchMenuController,
                 childFocusNode: _searchFocusNode,
+                crossAxisUnconstrained: false,
                 style: MenuStyle(
                   minimumSize:
                       WidgetStatePropertyAll(Size(constraints.maxWidth, 0)),
@@ -365,24 +455,51 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-          child: Wrap(spacing: 8, children: [
-            ChoiceChip(
-                label: const Text('All'),
-                selected: !_favoritesOnly,
-                onSelected: (_) => setState(() => _favoritesOnly = false)),
-            ChoiceChip(
-                label: const Text('Favorites'),
-                selected: _favoritesOnly,
-                onSelected: (_) => setState(() => _favoritesOnly = true)),
-          ]),
-        ),
+        ListenableBuilder(
+            listenable: accountPreferencesDatabase?.listenable() ??
+                const AlwaysStoppedAnimation(0),
+            builder: (context, _) => Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                  child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(spacing: 8, children: [
+                        ChoiceChip(
+                            label: const Text('All'),
+                            showCheckmark: false,
+                            selected: !_favoritesOnly && _sectionId == null,
+                            onSelected: (_) => setState(() {
+                                  _favoritesOnly = false;
+                                  _sectionId = null;
+                                })),
+                        ChoiceChip(
+                            label: const Text('Favorites'),
+                            showCheckmark: false,
+                            selected: _favoritesOnly,
+                            onSelected: (_) => setState(() {
+                                  _favoritesOnly = true;
+                                  _sectionId = null;
+                                })),
+                        for (final section in ChatSections.capture().sections)
+                          ChoiceChip(
+                              label: Text(section.name),
+                              selected: _sectionId == section.id,
+                              onSelected: (_) => setState(() {
+                                    _sectionId = section.id;
+                                    _favoritesOnly = false;
+                                  })),
+                        Tooltip(
+                            message: 'Create section',
+                            child: ActionChip(
+                                label: const Icon(Icons.add, size: 18),
+                                onPressed: _createSection)),
+                      ])),
+                )),
         Expanded(
             child: RoomsPage(
           key: const PageStorageKey('workspace-inbox'),
           selectedRoomId: _selectedRoom?.id,
           favoritesOnly: _favoritesOnly,
+          sectionId: _sectionId,
           onRoomSelected: _openRoom,
         )),
       ]),

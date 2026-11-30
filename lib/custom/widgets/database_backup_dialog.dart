@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/services/database_backup_app.dart';
+import '../../init.dart' as app;
 
 enum DatabaseBackupAction { export, import }
 
@@ -33,6 +34,8 @@ class DatabaseBackupDialog extends StatefulWidget {
 
 class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
   static const _maxBytes = 64 * 1024 * 1024;
+  static const _importUnavailable =
+      'Import is temporarily unavailable. Try again when the database is ready.';
   bool _busy = false;
   bool _confirming = false;
   String? _message;
@@ -74,8 +77,13 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
 
   Future<void> _run(DatabaseBackupAction action) async {
     if (_busy) return;
+    if (action == DatabaseBackupAction.export &&
+        app.databaseRestoreNeedsRecovery) {
+      setState(() => _message = 'Import a complete backup to recover the app.');
+      return;
+    }
     if (action == DatabaseBackupAction.import && !widget.operations.canImport) {
-      setState(() => _message = 'Import is available on the sign-in screen.');
+      setState(() => _message = _importUnavailable);
       return;
     }
     setState(() {
@@ -84,14 +92,6 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
     });
     try {
       if (action == DatabaseBackupAction.export) {
-        if (!await _confirm(
-            'Export account data?',
-            'This ZIP is not encrypted. It includes saved account credentials, '
-                'messages, cached data and settings. Anyone with this file may '
-                'access the saved account. Keep it private.',
-            'Export ZIP')) {
-          return;
-        }
         final bytes = await widget.operations.exportBackup();
         if (!mounted) return;
         final stamp =
@@ -147,8 +147,7 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
         if (!await _confirm(
             'Replace local database?',
             '${snapshot.length} databases · $records records.\n\n'
-                'This replaces all current local data, including the saved '
-                'account and settings. Only import a backup you trust.',
+                'Replace current local data with this backup?',
             'Replace data')) {
           return;
         }
@@ -181,27 +180,30 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
               width: 400,
               child: SingleChildScrollView(
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
-                const Text(
-                    'Export or restore all saved app databases. ZIP files '
-                    'include account credentials and are not encrypted.'),
+                Text(app.databaseRestoreNeedsRecovery
+                    ? 'Import a complete backup to recover the app.'
+                    : 'Export or restore your saved app databases.'),
                 const SizedBox(height: 20),
-                FilledButton.icon(
-                    onPressed:
-                        _busy ? null : () => _run(DatabaseBackupAction.export),
-                    icon: const Icon(Icons.upload_file_outlined),
-                    label: const Text('Export ZIP')),
-                const SizedBox(height: 12),
+                if (!app.databaseRestoreNeedsRecovery) ...[
+                  FilledButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _run(DatabaseBackupAction.export),
+                      icon: const Icon(Icons.upload_file_outlined),
+                      label: const Text('Export ZIP')),
+                  const SizedBox(height: 12),
+                ],
                 OutlinedButton.icon(
                     onPressed: _busy || !widget.operations.canImport
                         ? null
                         : () => _run(DatabaseBackupAction.import),
                     icon: const Icon(Icons.file_download_outlined),
                     label: const Text('Import ZIP')),
-                if (!widget.operations.canImport)
+                if (!widget.operations.canImport &&
+                    _message != _importUnavailable)
                   const Padding(
                       padding: EdgeInsets.only(top: 12),
-                      child:
-                          Text('Import is available on the sign-in screen.')),
+                      child: Text(_importUnavailable)),
                 if (_busy && !_confirming)
                   const Padding(
                       padding: EdgeInsets.only(top: 16),

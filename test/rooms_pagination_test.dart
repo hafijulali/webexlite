@@ -179,11 +179,11 @@ void main() {
   });
 
   test('cache preserves the cursor and appended pages', () async {
-    bloc = RoomsBloc(webexApis: api);
     final directory = await Directory.systemTemp.createTemp('rooms-pages-');
     try {
       Hive.init(directory.path);
       app.roomsDatabase = await Hive.openBox('rooms');
+      bloc = RoomsBloc(webexApis: api);
       var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
       bloc.add(const LoadRooms());
       await loaded;

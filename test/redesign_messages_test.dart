@@ -362,8 +362,8 @@ void main() {
       _hasBoldSpan(widget.text));
 
   Finder markdownSetting() => find.ancestor(
-      of: find.text('Render Markdown'),
-      matching: find.byType(CheckedPopupMenuItem<String>));
+      of: find.textContaining(RegExp(r'^(Enable|Disable) Markdown$')),
+      matching: find.byType(PopupMenuItem<String>));
 
   Future<void> toggleMarkdown(WidgetTester tester) async {
     await tester.tap(find.byTooltip('Conversation options'));
@@ -470,22 +470,44 @@ void main() {
     expect(copied?.trim(), 'HTML & readable');
   });
 
-  testWidgets('conversation menu checks and toggles Markdown off and on',
+  testWidgets(
+      'conversation menu shows icon actions and toggles Markdown off and on',
       (tester) async {
     await showRoom(tester);
     await tester.tap(find.byTooltip('Conversation options'));
     await tester.pumpAndSettle();
     final setting = markdownSetting();
-    expect(
-        tester.widget<CheckedPopupMenuItem<String>>(setting).checked, isTrue);
+    expect(find.text('Disable Markdown'), findsOneWidget);
+    expect(find.byType(CheckedPopupMenuItem<String>), findsNothing);
+    for (final action in {
+      'Refresh': Icons.refresh,
+      'Disable Markdown': Icons.code_off,
+      'Room details': Icons.info_outline,
+      'Favorites': Icons.star_border,
+      'Settings': Icons.settings_outlined,
+    }.entries) {
+      final item = find.ancestor(
+          of: find.text(action.key),
+          matching: find.byType(PopupMenuItem<String>));
+      final icon =
+          find.descendant(of: item, matching: find.byIcon(action.value));
+      expect(icon, findsOneWidget);
+      expect(tester.widget<Icon>(icon).size, 20);
+      expect(
+          find.descendant(
+              of: item,
+              matching: find.byWidgetPredicate(
+                  (widget) => widget is SizedBox && widget.width == 12)),
+          findsOneWidget);
+    }
     await tester.tap(setting);
     await settle(tester);
     expect(find.text('**Markdown message**'), findsOneWidget);
     expect(renderedMarkdown(), findsNothing);
     await tester.tap(find.byTooltip('Conversation options'));
     await tester.pumpAndSettle();
-    expect(
-        tester.widget<CheckedPopupMenuItem<String>>(setting).checked, isFalse);
+    expect(find.text('Enable Markdown'), findsOneWidget);
+    expect(find.byIcon(Icons.code), findsOneWidget);
     await tester.tap(setting);
     await settle(tester);
     expect(renderedMarkdown(), findsOneWidget);
@@ -534,11 +556,7 @@ void main() {
       expect(find.text('Start the conversation'), findsOneWidget);
       await tester.tap(find.byTooltip('Conversation options'));
       await tester.pumpAndSettle();
-      expect(
-          tester
-              .widget<CheckedPopupMenuItem<String>>(markdownSetting())
-              .checked,
-          isFalse);
+      expect(find.text('Enable Markdown'), findsOneWidget);
     });
   });
 
@@ -608,8 +626,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
-    expect(find.text('Render Markdown'), findsOneWidget);
-    await tester.tap(find.text('Render Markdown'));
+    expect(find.text('Disable Markdown'), findsOneWidget);
+    expect(find.byIcon(Icons.code_off), findsOneWidget);
+    await tester.tap(find.text('Disable Markdown'));
     await settle(tester);
     expect(find.text('**Markdown message**'), findsOneWidget);
     expect(find.text('Copy'), findsNothing);
@@ -618,7 +637,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
-    await tester.tap(find.text('Render Markdown'));
+    expect(find.text('Enable Markdown'), findsOneWidget);
+    expect(find.byIcon(Icons.code), findsOneWidget);
+    await tester.tap(find.text('Enable Markdown'));
     await settle(tester);
     expect(renderedMarkdown(), findsOneWidget);
   });

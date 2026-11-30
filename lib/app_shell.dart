@@ -13,7 +13,7 @@ import 'screens/search_page/bloc/search_event.dart';
 import 'screens/calls_page/bloc/calls_bloc.dart';
 import 'core/services/local_unread.dart';
 import 'core/services/background_sync.dart';
-import 'init.dart' show settingsDatabase, currentAccountGeneration;
+import 'init.dart' show settingsDatabase, accountPreferencesDatabase, currentAccountGeneration;
 
 class AppShell extends StatelessWidget {
   const AppShell({super.key});
@@ -28,7 +28,8 @@ class AppShell extends StatelessWidget {
 
     return ChangeNotifierProvider<LocalUnread>(
       key: ValueKey((webexApis, currentAccountGeneration)),
-      create: (_) => LocalUnread(api: webexApis, settings: settingsDatabase),
+      create: (_) => LocalUnread(api: webexApis,
+          settings: accountPreferencesDatabase ?? settingsDatabase),
       child: MultiBlocProvider(
         providers: [
           RepositoryProvider.value(value: webexApis),

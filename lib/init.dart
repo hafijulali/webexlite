@@ -19,6 +19,11 @@ import 'package:webexapis/webexapis.dart';
 import 'package:packer/logging/logging.dart';
 
 import 'core/constants/constants.dart';
+import 'core/accounts/accounts.dart';
+import 'core/services/chat_notification_preferences.dart';
+import 'core/services/account_platform.dart';
+import 'core/services/account_refresh_binding.dart';
+import 'core/services/legacy_account_migration.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/message_notifications.dart';
 import 'core/services/notification_platform.dart';
@@ -45,13 +50,45 @@ Box? searchDatabase;
 Box? currentUserDatabase;
 Box<dynamic>? settingsDatabase;
 Box<dynamic>? blockDatabase;
-// WARN: This `secureDatabase` object is only for compatibility reasons.
-// As of 2025 there is no stable cross-paltform solution to securely store data.
-// Flutter Secure Storage doesn't work well on Web, which is a deal-breaker.
-// Web version of this app is hosted publicly, and needs secure way to login and access data.
+AccountCoordinator? accountCoordinator;
+Box<dynamic>? accountsDatabase;
+Box<dynamic>? restoreControlDatabase;
+bool get databaseRestoreNeedsRecovery =>
+    restoreControlDatabase?.get('pending') != null;
+Box<dynamic>? accountPreferencesDatabase;
+Future<void> Function()? cancelPendingAccountOAuth;
+final legacyDatabaseBoxes = <String, Box<dynamic>>{};
+
+final chatNotificationPreferences = ChatNotificationPreferences(
+  read: (key) => settingsDatabase?.get(key),
+  write: (key, value) async {
+    final settings = settingsDatabase;
+    if (databaseRestoreInProgress.value || settings == null || !settings.isOpen) {
+      throw StateError('Notification preferences storage is unavailable.');
+    }
+    await settings.put(key, value);
+  },
+  storeForAccount: (accountId) {
+    final coordinator = accountCoordinator;
+    final context = coordinator?.currentContext;
+    final box = context?.account.userId == accountId
+        ? context?.storage.preferences
+        : coordinator == null || coordinator.legacyMode ? settingsDatabase : null;
+    return ChatNotificationStore(
+      read: (key) => box?.isOpen == true ? box!.get(key) : null,
+      write: (key, value) async {
+        if (databaseRestoreInProgress.value || box == null || !box.isOpen) {
+          throw StateError('Notification preferences storage is unavailable.');
+        }
+        await box.put(key, value);
+      },
+    );
+  },
+);
 
 final messageNotifications = MessageNotifications(
   platform: createNotificationPlatform(),
+  preferences: chatNotificationPreferences,
   onDiagnostic: (message) => unawaited(
       logger?.warn(message, source: 'notifications').catchError((Object _) {})),
 );
@@ -74,6 +111,54 @@ String? currentUserEmail;
 // account boundary. Legacy unbound `me` records are not proof of identity.
 int currentAccountGeneration = 0;
 
+// The root keeps watching credentials while the old authenticated subtree is
+// removed. Storage publication alone must not start a session mid-restore.
+final databaseRestoreInProgress = ValueNotifier<bool>(false);
+final activeWebexApi = ValueNotifier<WebexApis?>(null);
+Future<void> Function()? databaseRestoreUiBarrier;
+
+Future<void> pauseServicesForDatabaseRestore(
+    {WebexServiceSession? services}) async {
+  ++currentAccountGeneration;
+  currentUserEmail = null;
+  messageNotifications.endSession();
+  activeWebexApi.value = null;
+  token = null;
+  accessToken = null;
+  await databaseRestoreUiBarrier?.call();
+  // Drain queued service changes and close Mercury before touching databases.
+  await (services ?? _serviceSession).update(null);
+}
+
+Future<WebexApis?> resumeServicesAfterDatabaseRestore(
+    {WebexServiceSession? services}) async {
+  final activeServices = services ?? _serviceSession;
+  final key = Constants().tokenSettingsKey;
+  while (true) {
+    final stored = settingsDatabase?.get(key);
+    final api = await _applyStoredToken(stored, services: activeServices);
+    final latest = settingsDatabase?.get(key);
+    final unchanged = stored is Map && latest is Map
+        ? mapEquals(stored, latest)
+        : stored == latest;
+    if (unchanged) {
+      // Open the UI gate in the same synchronous turn as the final read. A
+      // later credential event is then handled normally, never dropped busy.
+      databaseRestoreInProgress.value = false;
+      return api;
+    }
+    // A caller outside the UI can still publish credentials while activation
+    // awaits transport setup. Never overwrite it or expose the superseded API.
+    ++currentAccountGeneration;
+    currentUserEmail = null;
+    messageNotifications.endSession();
+    activeWebexApi.value = null;
+    token = null;
+    accessToken = null;
+    await activeServices.update(null);
+  }
+}
+
 Future<void> clearCurrentAccountIdentity() async {
   ++currentAccountGeneration;
   messageNotifications.endSession();
@@ -91,10 +176,6 @@ String? currentRoomType;
 TextEditingController searchTextController = TextEditingController();
 TextEditingController apiKeyTextController = TextEditingController();
 bool enableDebug = false;
-bool showSubtitle = settingsDatabase?.get(
-  Constants().showSubtitleKey,
-  defaultValue: false,
-);
 int currentPageIndex = settingsDatabase?.get(
   Constants().landingPageSettingsKey,
   defaultValue: 0,
@@ -137,8 +218,9 @@ Future<void> _initConfig() async {
 
 Future<void> _initDatabase() async {
   logger?.debug('start', source: 'initDatabase');
+  await acquireStorageOwnership();
   if (kIsWeb) {
-    Hive.initFlutter(Constants().appName);
+    await Hive.initFlutter(Constants().appName);
     logger?.debug('Hive initialized for web with ${Constants().appName}',
         source: 'initDatabase');
   } else {
@@ -263,6 +345,29 @@ Future<void> _initDatabase() async {
   if (!kIsWeb && roomsDatabaseFilePath != null) {
     databaseDirectory = Directory(roomsDatabaseFilePath!).parent;
   }
+  final legacy = <String, Box<dynamic>?>{
+    'settings': settingsDatabase,
+    'block': blockDatabase,
+    'people': peopleDatabase,
+    'currentuser': currentUserDatabase,
+    'search': searchDatabase,
+    'rooms': roomsDatabase,
+    'messages': messagesDatabase,
+    'meetings': meetingsDatabase,
+    'calls': callsDatabase,
+    'favorites': favoritesDatabase,
+    'webexlite': Hive.isBoxOpen(Constants().appName)
+        ? Hive.box<dynamic>(Constants().appName) : null,
+  };
+  if (legacy.values.any((box) => box == null || !box.isOpen)) {
+    throw StateError('Local storage could not be opened. No data was replaced.');
+  }
+  legacyDatabaseBoxes
+    ..clear()
+    ..addAll(legacy.cast<String, Box<dynamic>>());
+  accountsDatabase = await openAccountCatalog();
+  restoreControlDatabase = await Hive.openBox<dynamic>('restore_control',
+      crashRecovery: false);
 }
 
 Future<void> initApp() async {
@@ -293,9 +398,180 @@ Future<void> initApp() async {
 Future<void> _initCloud() async {}
 
 Future<WebexApis?> initServices() async {
+  tz_latest.initializeTimeZones();
+  tz.setLocalLocation(tz.getLocation('Asia/Kolkata'));
+  if (accountsDatabase != null) {
+    await initializeAccountServices();
+    if (!accountCoordinator!.legacyMode) return activeWebexApi.value;
+  }
   final storedToken = settingsDatabase?.get(Constants().tokenSettingsKey);
   return applyStoredToken(storedToken);
 }
+
+/// Wires the account authority once. Optional factories keep native vault and
+/// transport dependencies out of deterministic ownership/lifecycle tests.
+Future<void> initializeAccountServices({
+  AccountStorage? storage,
+  Future<VerifiedAccount> Function(Token)? verifyCandidate,
+  WebexServiceSession Function(AccountRecord)? sessionFactory,
+}) async {
+  if (accountCoordinator != null) return;
+  final catalog = accountsDatabase;
+  final settings = settingsDatabase;
+  if (catalog == null || settings == null) {
+    throw StateError('Account storage is unavailable.');
+  }
+  final repository = AccountRepository(accountsBox: catalog, settingsBox: settings);
+  final interruptedRestore = databaseRestoreNeedsRecovery;
+  // Invalid durable metadata is a storage failure, not an online sign-in error.
+  // Do not mount a writable empty chooser over a catalog that failed recovery.
+  if (!interruptedRestore) await repository.recover();
+  final stores = storage ?? AccountStorage();
+  final verify = verifyCandidate ?? _verifyAccountCandidate;
+  final migration = LegacyAccountMigration(
+    repository: repository, storage: stores,
+    legacyBoxes: legacyDatabaseBoxes,
+    beforePublish: () async {
+      // Retire the sole legacy transport before publishing a canonical account.
+      await pauseServicesForDatabaseRestore();
+    },
+  );
+  final coordinator = AccountCoordinator(
+    repository: repository, storage: stores, verifyCandidate: verify,
+    sessionFactory: sessionFactory ?? (owner) => _accountSession(repository, owner),
+    migrateLegacy: migration.run,
+    captureLegacyHandoff: migration.captureHandoff,
+    onContext: _publishAccountContext,
+    onTransition: (busy) => databaseRestoreInProgress.value = busy,
+    awaitUiDisposed: () async => await databaseRestoreUiBarrier?.call(),
+    cancelPendingOAuth: () async => await cancelPendingAccountOAuth?.call(),
+  );
+  accountCoordinator = coordinator;
+  if (interruptedRestore) {
+    // Raw restore may have stopped between namespace and catalog writes. Only
+    // an explicit complete re-import may reconcile those stores; never load a
+    // cached claimed account or retire credentials to get past this fence.
+    _publishAccountContext(null);
+    return;
+  }
+  try {
+    await coordinator.initialize();
+  } catch (_) {
+    // Keep the catalog and chooser recoverable when only online verification
+    // fails; the coordinator never spins on failed startup verification.
+    logger?.warn('Account startup needs attention; choose an account to retry.',
+        source: 'accounts');
+    rethrow;
+  }
+}
+
+Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
+  if (databaseRestoreNeedsRecovery) {
+    throw StateError('Finish restoring local data before signing in.');
+  }
+  final api = WebexApis(token: candidate,
+      clientId: dotenv.env['CLIENT_ID'], clientSecret: dotenv.env['CLIENT_SECRET']);
+  // No socket, event subscription, global token or cached identity is involved.
+  final me = await api.getMe().timeout(const Duration(seconds: 20));
+  final id = me['id'];
+  if (id is! String || id.isEmpty || api.token == null) {
+    throw StateError('Webex did not return a verified account identity.');
+  }
+  final emails = me['emails'];
+  String? email;
+  if (emails is List) {
+    for (final item in emails.whereType<String>()) {
+      if (item.trim().isNotEmpty) { email = item.trim(); break; }
+    }
+  }
+  return VerifiedAccount(token: api.token!, userId: id, userEmail: email,
+      displayName: me['displayName'] is String ? me['displayName'] as String : null);
+}
+
+final _refreshBindings = Expando<AccountRefreshBinding>();
+
+WebexServiceSession _accountSession(AccountRepository repository, AccountRecord owner) {
+  if (databaseRestoreNeedsRecovery) {
+    throw StateError('Finish restoring local data before connecting an account.');
+  }
+  final binding = AccountRefreshBinding(repository, owner);
+  WebexApis? api;
+  return WebexServiceSession(
+    createApi: (credential) {
+      final created = WebexApis(token: credential,
+        clientId: dotenv.env['CLIENT_ID'], clientSecret: dotenv.env['CLIENT_SECRET'],
+        onTokenRefreshed: (refreshed) async {
+          try {
+            await binding.persist(refreshed);
+          } catch (_) {
+            // The SDK callback is not awaited by its transport. Contain storage
+            // failures rather than leaking an unhandled credential exception.
+            logger?.warn('Account credential update could not be saved.',
+                source: 'accounts');
+          }
+        });
+      api = created;
+      _refreshBindings[created] = binding;
+      // Bind only after the canonical context and UID stores are published.
+      // A connection failure here is remembered for this exact API by the
+      // notification coordinator and starts fallback when bind() follows.
+      return created;
+    },
+    onEvent: (frame) {
+      final current = api;
+      if (current != null && messageNotifications.isBoundTo(current)) {
+        unawaited(messageNotifications.handleEvent(frame));
+      }
+    },
+    onConnectionError: (_) {
+      final current = api;
+      if (current != null) messageNotifications.startRestFallback(current);
+      logger?.warn('Real-time connection unavailable; REST remains available.',
+          source: 'accounts');
+    },
+  );
+}
+
+void _publishAccountContext(AccountContext? context) {
+  final api = context?.api;
+  if (context != null) {
+    _refreshBindings[context.api]?.acceptCanonical(context.account);
+  }
+  if (api != null && identical(activeWebexApi.value, api)) {
+    // Refresh retains identity, navigator, subscriptions and cached stores.
+    token = context!.account.token;
+    accessToken = token?.accessToken;
+    currentUserEmail = context.account.userEmail;
+    return;
+  }
+  ++currentAccountGeneration;
+  currentRoomId = null;
+  currentRoomTitle = null;
+  currentRoomType = null;
+  token = context?.account.token;
+  accessToken = token?.accessToken;
+  currentUserEmail = context?.account.userEmail;
+  accountPreferencesDatabase = context?.storage.preferences;
+  if (context != null) {
+    final boxes = context.storage.boxes;
+    currentUserDatabase = boxes['currentuser'];
+    blockDatabase = boxes['block'];
+    peopleDatabase = boxes['people'];
+    searchDatabase = boxes['search'];
+    roomsDatabase = boxes['rooms'];
+    messagesDatabase = boxes['messages'];
+    meetingsDatabase = boxes['meetings'];
+    callsDatabase = boxes['calls'];
+    favoritesDatabase = boxes['favorites'];
+    messageNotifications.bind(context.api);
+  } else {
+    messageNotifications.endSession();
+  }
+  activeWebexApi.value = api;
+}
+
+bool get _canonicalAccounts =>
+    accountCoordinator != null && !accountCoordinator!.legacyMode;
 
 /// Hive deletion events contain the removed value, not a null credential.
 /// Honor deletion before parsing the snapshot so logout cannot replay its token.
@@ -303,9 +579,55 @@ Future<WebexApis?> applyStoredTokenChange(BoxEvent event,
         {WebexServiceSession? services}) =>
     applyStoredToken(event.deleted ? null : event.value, services: services);
 
+/// Serializes exact auth events without pausing the Hive subscription. Capture
+/// ownership at source arrival, before any teardown can queue later events.
+Stream<WebexApis?> watchStoredTokenChanges({WebexServiceSession? services}) {
+  StreamSubscription<BoxEvent>? subscription;
+  var pending = Future<void>.value();
+  var cancelled = false;
+  late final StreamController<WebexApis?> changes;
+  changes = StreamController<WebexApis?>(onListen: () {
+    subscription = settingsDatabase
+        ?.watch(key: Constants().tokenSettingsKey)
+        .listen((event) {
+      if (accountCoordinator != null || databaseRestoreNeedsRecovery) return;
+      final generation = currentAccountGeneration;
+      final duringRestore = databaseRestoreInProgress.value;
+      pending = pending.then((_) async {
+        if (cancelled || accountCoordinator != null || databaseRestoreNeedsRecovery ||
+            duringRestore ||
+            databaseRestoreInProgress.value ||
+            generation != currentAccountGeneration) {
+          return;
+        }
+        final api = await applyStoredTokenChange(event, services: services);
+        if (!cancelled) changes.add(api);
+      }).catchError((Object error, StackTrace stack) {
+        if (!cancelled) changes.addError(error, stack);
+      });
+    });
+  }, onCancel: () async {
+    cancelled = true;
+    await subscription?.cancel();
+  });
+  return changes.stream;
+}
+
 /// Apply the event's exact snapshot so queued logout/login events keep order.
 Future<WebexApis?> applyStoredToken(dynamic storedToken,
     {WebexServiceSession? services}) async {
+  if (databaseRestoreNeedsRecovery) return null;
+  // The coordinator owns account selection, migration and restore authority.
+  // Raw legacy-token events must never activate a parallel unbound session.
+  if (accountCoordinator != null) return accountCoordinator!.currentContext?.api;
+  if (databaseRestoreInProgress.value) return null;
+  return _applyStoredToken(storedToken, services: services);
+}
+
+Future<WebexApis?> _applyStoredToken(dynamic storedToken,
+    {WebexServiceSession? services}) async {
+  if (databaseRestoreNeedsRecovery) return null;
+  if (accountCoordinator != null) return accountCoordinator!.currentContext?.api;
   token = null;
   accessToken = null;
   if (storedToken != null) {
@@ -328,10 +650,19 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
   if (api != null && identical(activeServices.current, api)) {
     messageNotifications.bind(api);
   }
+  activeWebexApi.value = api;
   return api;
 }
 
 Future<void> signOutServices({WebexServiceSession? services}) async {
+  if (databaseRestoreNeedsRecovery) {
+    throw StateError('Finish restoring local data before changing accounts.');
+  }
+  if (_canonicalAccounts) {
+    final uid = accountCoordinator!.activeUid;
+    if (uid != null) await accountCoordinator!.signOut(uid);
+    return;
+  }
   // Invalidate identity synchronously, before asynchronous transport teardown.
   // Attach error handling now so failed cache deletion cannot become unhandled
   // while the socket is still disconnecting. Credential deletion still runs.
@@ -348,6 +679,7 @@ Future<void> signOutServices({WebexServiceSession? services}) async {
   } finally {
     token = null;
     accessToken = null;
+    activeWebexApi.value = null;
     // Attempt both independently: failed token storage cleanup must not leave
     // the previous identity available, and vice versa. Preserve local favorites.
     await identityCleanup;
@@ -364,7 +696,10 @@ final WebexServiceSession _serviceSession = WebexServiceSession(
       clientSecret: dotenv.env['CLIENT_SECRET'],
       onTokenRefreshed: (newToken) async {
         // An in-flight REST refresh from a signed-out instance must not log in again.
-        if (!identical(_serviceSession.current, api)) return;
+        if (databaseRestoreInProgress.value ||
+            !identical(_serviceSession.current, api)) {
+          return;
+        }
         api.setToken(newToken);
         token = newToken;
         accessToken = newToken.accessToken;

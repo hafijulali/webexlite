@@ -134,6 +134,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Continue with Webex'), findsOneWidget);
     expect(find.byType(MaterialApp), findsOneWidget);
+    expect(
+        tester.widget<MaterialApp>(find.byType(MaterialApp))
+            .debugShowCheckedModeBanner,
+        isTrue,
+        reason: 'Debug builds must display the DEBUG banner.');
     expect(Theme.of(tester.element(find.byType(Scaffold))).brightness,
         Brightness.light);
     expect(tester.takeException(), isNull);

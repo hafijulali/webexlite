@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:webexapis/routes/search/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/constants/constants.dart';
@@ -11,13 +12,18 @@ import 'search_state.dart';
 
 class SearchBloc extends Bloc<SearchEvent, SearchState> {
   final WebexApis webexApis;
+  final Box<dynamic>? _search = searchDatabase;
+  final Box<dynamic>? _settings = settingsDatabase;
+  final int _accountGeneration = currentAccountGeneration;
+  bool get _active =>
+      !isClosed && _accountGeneration == currentAccountGeneration;
   int _generation = 0;
   Timer? _debounce;
   Completer<void>? _waiting;
   static const _schema = 2;
 
   List<String> _recentSearches() =>
-      searchDatabase?.keys
+      _search?.keys
           .whereType<String>()
           .where(
               (key) => !key.endsWith('_cached_at') && !key.endsWith('_schema'))
@@ -33,10 +39,11 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
 
   SearchBloc({required this.webexApis}) : super(SearchInitial()) {
     on<PerformSearch>((event, emit) async {
+      if (!_active) return;
       final generation = ++_generation;
       _cancelDebounce();
       final query = event.query.trim();
-      bool obsolete() => generation != _generation || emit.isDone;
+      bool obsolete() => !_active || generation != _generation || emit.isDone;
       if (query.isEmpty) {
         emit(SearchLoaded(recentSearches: _recentSearches()));
         return;
@@ -52,15 +59,14 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       if (obsolete()) return;
 
       final cacheKey = query.toLowerCase();
-      final expiry = settingsDatabase?.get(
-              Constants().cacheExpiryTimeSettingsKey,
+      final expiry = _settings?.get(Constants().cacheExpiryTimeSettingsKey,
               defaultValue: 60) as int? ??
           60;
       try {
-        final cached = searchDatabase?.get(cacheKey);
-        final cachedAt = searchDatabase?.get('${cacheKey}_cached_at') as int?;
+        final cached = _search?.get(cacheKey);
+        final cachedAt = _search?.get('${cacheKey}_cached_at') as int?;
         // Older searches contain unfiltered room lists. Never reuse those.
-        if (searchDatabase?.get('${cacheKey}_schema') == _schema &&
+        if (_search?.get('${cacheKey}_schema') == _schema &&
             cached is List &&
             cachedAt != null &&
             DateTime.now().millisecondsSinceEpoch - cachedAt < expiry * 60000) {
@@ -89,7 +95,7 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
         }
         if (!incomplete) {
           try {
-            await searchDatabase?.putAll({
+            await _search?.putAll({
               cacheKey: results.map((item) => item.toJson()).toList(),
               '${cacheKey}_cached_at': DateTime.now().millisecondsSinceEpoch,
               '${cacheKey}_schema': _schema,
@@ -114,15 +120,17 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
     });
 
     on<LoadRecentSearches>((event, emit) {
+      if (!_active) return;
       if (state is SearchInitial) {
         emit(SearchLoaded(recentSearches: _recentSearches()));
       }
     });
     on<ClearRecentSearches>((event, emit) async {
+      if (!_active) return;
       ++_generation;
       _cancelDebounce();
-      await searchDatabase?.clear();
-      if (!emit.isDone) emit(const SearchLoaded());
+      await _search?.clear();
+      if (_active && !emit.isDone) emit(const SearchLoaded());
     });
   }
 

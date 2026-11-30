@@ -1,11 +1,12 @@
 name: webexlite
-version: 0.2.2+2004
+version: 0.2.3+2005
 publish_to: none
 environment:
   sdk: ">=3.1.3 <4.0.0"
 description: Reimplimentation of webex app in flutter, designed for performance
 dependencies:
   archive: ^4.0.7
+  collection: ^1.19.1
   cupertino_icons: ^1.0.8
   cryptography: ^2.9.0
   dio: ^5.9.0
@@ -15,6 +16,7 @@ dependencies:
     sdk: flutter
   flutter_bloc: ^9.1.1
   flutter_dotenv: ^6.0.0
+  flutter_secure_storage: ^10.3.4
   flutter_markdown_plus: ^1.0.12
   bloc: ^9.1.0
   html: ^0.15.7

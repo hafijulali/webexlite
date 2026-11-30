@@ -5,13 +5,26 @@ import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/constants/oauth.dart';
+import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/init.dart';
 
 import 'login_controller.dart';
 
 /// Adapter for the existing OAuth contract. Browser token exchange still needs
 /// server-side support for production: a bundled client secret is not private.
-class WebexLoginGateway implements LoginGateway {
+class WebexLoginGateway implements AttemptBoundLoginGateway {
+  WebexLoginGateway({AccountCoordinator? coordinator})
+      : _coordinator = coordinator;
+  final AccountCoordinator? _coordinator;
+  static Future<void> _pendingWrites = Future<void>.value();
+
+  static Future<T> _serializePending<T>(Future<T> Function() action) {
+    final result = _pendingWrites.then((_) => action());
+    _pendingWrites =
+        result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return result;
+  }
+
   static const pendingKey = 'oauth_pending_login';
   static const scopes = [
     'spark:calls_read',
@@ -64,23 +77,56 @@ class WebexLoginGateway implements LoginGateway {
   }
 
   @override
-  Future<void> storePending(PendingLogin value) async {
-    final database = settingsDatabase;
-    if (database == null || !database.isOpen) {
-      throw StateError('Storage unavailable');
-    }
-    await database.put(pendingKey, value.toJson());
-    // Remove the unbound legacy verifier; old callbacks must start fresh.
-    await database.delete('code_verifier');
-  }
+  Future<void> storePending(PendingLogin value) => _serializePending(() async {
+        final database = settingsDatabase;
+        if (database == null || !database.isOpen) {
+          throw StateError('Storage unavailable');
+        }
+        await database.put(pendingKey, value.toJson());
+        // Remove the unbound legacy verifier; old callbacks must start fresh.
+        await database.delete('code_verifier');
+      });
 
   @override
-  Future<void> clearPending() async {
-    final database = settingsDatabase;
-    if (database == null || !database.isOpen) {
-      throw StateError('Storage unavailable');
+  Future<void> clearPending() => _serializePending(() async {
+        final database = settingsDatabase;
+        if (database == null || !database.isOpen) {
+          throw StateError('Storage unavailable');
+        }
+        await database.delete(pendingKey);
+      });
+
+  @override
+  Future<void> clearAttempt(PendingLogin attempt) =>
+      _serializePending(() async {
+        final pending = await readPending();
+        if (pending?.sameAttempt(attempt) != true) {
+          return;
+        }
+        final database = settingsDatabase;
+        if (database == null || !database.isOpen) {
+          throw StateError('Storage unavailable');
+        }
+        await database.delete(pendingKey);
+      });
+
+  @override
+  Future<void> saveAttemptToken(Token value, PendingLogin attempt,
+      {required bool Function() canSave}) async {
+    if (databaseRestoreNeedsRecovery) {
+      throw StateError('Import recovery is required');
     }
-    await database.delete(pendingKey);
+    if (!canSave()) {
+      throw StateError('Sign-in was canceled');
+    }
+    final accounts = _coordinator ?? accountCoordinator;
+    if (accounts != null) {
+      await accounts.addAccount(value,
+          reauthUid: attempt.targetUid,
+          canActivate: () => canSave() && !databaseRestoreNeedsRecovery);
+      return;
+    }
+    await saveToken(value, canSave: canSave);
   }
 
   @override
@@ -114,6 +160,16 @@ class WebexLoginGateway implements LoginGateway {
 
   @override
   Future<void> saveToken(Token value, {bool Function()? canSave}) async {
+    if (databaseRestoreNeedsRecovery) {
+      throw StateError('Import recovery is required');
+    }
+    final accounts = _coordinator ?? accountCoordinator;
+    if (accounts != null) {
+      await accounts.addAccount(value,
+          canActivate: () =>
+              !databaseRestoreNeedsRecovery && (canSave?.call() ?? true));
+      return;
+    }
     final database = settingsDatabase;
     if (database == null || !database.isOpen) {
       throw StateError('Storage unavailable');
@@ -125,6 +181,7 @@ class WebexLoginGateway implements LoginGateway {
     final generation = currentAccountGeneration;
     await cleanup;
     if (generation != currentAccountGeneration ||
+        databaseRestoreNeedsRecovery ||
         (canSave != null && !canSave())) {
       throw StateError('Sign-in was superseded');
     }

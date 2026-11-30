@@ -58,6 +58,102 @@ Future<void> _pumpBody(
 }
 
 void main() {
+  const sparkMention = '<spark-mention data-object-type="person" '
+      'data-object-id="private-person-id">RoBot</spark-mention>';
+
+  for (final enabled in [true, false]) {
+    for (final field in ['text', 'markdown', 'html']) {
+      testWidgets('renders spark mentions in $field with Markdown $enabled',
+          (tester) async {
+        await _pumpBody(tester,
+            enabled: enabled,
+            text: field == 'text' ? '$sparkMention Hi' : null,
+            markdown: field == 'markdown' ? '$sparkMention Hi' : null,
+            html: field == 'html' ? '<p>$sparkMention Hi</p>' : null);
+        final rendered = _renderedText(tester);
+        expect(rendered, contains('@RoBot Hi'));
+        expect(rendered, isNot(contains('spark-mention')));
+        expect(rendered, isNot(contains('private-person-id')));
+        if (enabled) {
+          expect(
+              _renderedSpans(tester).any((span) =>
+                  (span.text?.contains('@RoBot') ?? false) &&
+                  span.style?.fontWeight == FontWeight.bold),
+              isTrue);
+        }
+        expect(
+            MessageBody.plainText(
+                text: field == 'text' ? '$sparkMention Hi' : null,
+                markdown: field == 'markdown' ? '$sparkMention Hi' : null,
+                html: field == 'html' ? '<p>$sparkMention Hi</p>' : null),
+            '@RoBot Hi');
+      });
+    }
+  }
+
+  testWidgets('already-prefixed spark mention labels keep a single at sign',
+      (tester) async {
+    const mention = '<spark-mention data-object-type="person" '
+        'data-object-id="private-person-id">@RoBot</spark-mention>';
+    await _pumpBody(tester, text: '$mention Hi');
+    expect(_renderedText(tester), contains('@RoBot Hi'));
+    expect(_renderedText(tester), isNot(contains('@@RoBot')));
+    expect(MessageBody.plainText(text: '$mention Hi'), '@RoBot Hi');
+  });
+
+  for (final html in [
+    '<pre><code>$sparkMention</code></pre>',
+    '<code>$sparkMention</code>',
+  ]) {
+    testWidgets('HTML code preserves mention content in $html', (tester) async {
+      await _pumpBody(tester, html: html);
+      final rendered = _renderedText(tester);
+      expect(rendered, contains('RoBot'));
+      expect(rendered, isNot(contains('@RoBot')));
+      expect(
+          _renderedSpans(tester).any((span) =>
+              (span.text?.contains('RoBot') ?? false) &&
+              span.style?.fontFamily == 'monospace'),
+          isTrue);
+      expect(MessageBody.plainText(html: html), 'RoBot');
+    });
+  }
+
+  for (final field in ['text', 'markdown', 'html']) {
+    testWidgets(
+        'spark mention labels in $field decode entities without creating markup',
+        (tester) async {
+      const mention = '<spark-mention data-object-id="private-person-id">'
+          'R&amp;D *Bot* &lt;img src=x&gt;<script>hidden()</script>'
+          '</spark-mention>';
+      await _pumpBody(tester,
+          text: field == 'text' ? '**Hello** $mention' : null,
+          markdown: field == 'markdown' ? '**Hello** $mention' : null,
+          html: field == 'html' ? '<strong>Hello</strong> $mention' : null);
+      final rendered = _renderedText(tester);
+      expect(rendered, contains('Hello @R&D *Bot* <img src=x>'));
+      expect(rendered, isNot(contains('hidden()')));
+      expect(rendered, isNot(contains('private-person-id')));
+      expect(
+          _renderedSpans(tester).any((span) =>
+              span.text == 'Hello' &&
+              span.style?.fontWeight == FontWeight.bold),
+          isTrue);
+      expect(find.byType(Image), findsNothing);
+    });
+  }
+
+  testWidgets('spark mention examples in code and escaped markup stay literal',
+      (tester) async {
+    await _pumpBody(tester,
+        markdown: '`$sparkMention`\n\n```text\n$sparkMention\n```\n\n'
+            '    $sparkMention\n\n\\$sparkMention');
+    final rendered = _renderedText(tester);
+    expect(
+        RegExp(RegExp.escape(sparkMention)).allMatches(rendered), hasLength(4));
+    expect(rendered, isNot(contains('@RoBot')));
+  });
+
   testWidgets('renders formatted markdown instead of its plain text fallback',
       (tester) async {
     await _pumpBody(tester,

@@ -81,7 +81,7 @@ void main() {
     await boxes['settings']!.putAll({
       constants.maxItemsSettingsKey: 50,
       constants.landingPageSettingsKey: 1,
-      constants.showSubtitleKey: true,
+      'Subtitle': true, // Historical preference remains inert archive data.
       constants.fontSizeSettingsKey: 18.0,
       constants.material3SettingsKey: false,
     });
@@ -106,7 +106,6 @@ void main() {
     // Destination preferences have already been cached before importing.
     app.maxItems = 20;
     app.currentPageIndex = 0;
-    app.showSubtitle = false;
     app.fontSize = 10.0;
     app.useMaterial3 = true;
     expect(backup.canImport, isTrue);
@@ -119,7 +118,6 @@ void main() {
             !boxes['messages']!.containsKey('destination-only') &&
             app.maxItems == 50 &&
             app.currentPageIndex == 1 &&
-            app.showSubtitle &&
             app.fontSize == 18.0 &&
             !app.useMaterial3);
       }
@@ -137,7 +135,7 @@ void main() {
     expect(boxes['messages']!.containsKey('destination-only'), isFalse);
     expect(app.maxItems, 50);
     expect(app.currentPageIndex, 1);
-    expect(app.showSubtitle, isTrue);
+    expect(boxes['settings']!.get('Subtitle'), isTrue);
     expect(app.fontSize, 18.0);
     expect(app.useMaterial3, isFalse);
     expect(tokenEvents, [true]);
@@ -164,13 +162,31 @@ void main() {
     }
   });
 
-  test('signed-in restore is blocked before changing any database', () async {
+  test('signed-in Settings restore replaces the full database', () async {
     final backup = AppDatabaseBackup();
     final snapshot = backup.inspectBackup(await backup.exportBackup());
     await boxes['settings']!
         .put(constants.tokenSettingsKey, {'accessToken': 'existing'});
     await boxes['messages']!.put('keep', 'existing-data');
-    await expectLater(backup.restoreBackup(snapshot), throwsStateError);
+    expect(backup.canImport, isTrue);
+    await backup.restoreBackup(snapshot);
+    expect(boxes['messages']!.containsKey('keep'), isFalse);
+    expect(boxes['settings']!.get(constants.tokenSettingsKey), isNull);
+  });
+
+  test('import readiness requires all known database boxes', () async {
+    app.currentUserDatabase = null;
+    expect(AppDatabaseBackup().canImport, isFalse);
+  });
+
+  test('invalid direct snapshot never signs out or changes the current account',
+      () async {
+    final credential = {'accessToken': 'existing'};
+    await boxes['settings']!.put(constants.tokenSettingsKey, credential);
+    await boxes['messages']!.put('keep', 'existing-data');
+    await expectLater(AppDatabaseBackup().restoreBackup({'settings': {}}),
+        throwsFormatException);
+    expect(boxes['settings']!.get(constants.tokenSettingsKey), credential);
     expect(boxes['messages']!.get('keep'), 'existing-data');
   });
 }

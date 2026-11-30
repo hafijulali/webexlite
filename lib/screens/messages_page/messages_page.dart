@@ -208,7 +208,8 @@ class _MessagesPageState extends State<MessagesPage>
 
   bool _readMarkdownPreference() {
     final key = _markdownPreferenceKey;
-    return key == null || settingsDatabase?.get(key) != false;
+    return key == null ||
+        (accountPreferencesDatabase ?? settingsDatabase)?.get(key) != false;
   }
 
   void _toggleMarkdown() {
@@ -222,8 +223,12 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   Future<void> _saveMarkdownPreference(String key, bool enabled) async {
+    final box = accountPreferencesDatabase ?? settingsDatabase;
+    final generation = currentAccountGeneration;
     try {
-      await settingsDatabase?.put(key, enabled);
+      if (!mounted || databaseRestoreInProgress.value ||
+          generation != currentAccountGeneration) return;
+      await box?.put(key, enabled);
     } catch (_) {
       // An unavailable settings store must not prevent reading this chat.
     }
@@ -245,6 +250,8 @@ class _MessagesPageState extends State<MessagesPage>
   Future<String> _getPersonDisplayName(String? email) {
     if (email == null || email.isEmpty) return Future.value('Unknown sender');
     return _people.putIfAbsent(email, () async {
+      final generation = currentAccountGeneration;
+      bool current() => mounted && generation == currentAccountGeneration;
       final cached = peopleDatabase?.get(email);
       if (cached is Map) {
         return Person.fromJson(Map<String, dynamic>.from(cached)).displayName ??
@@ -253,10 +260,13 @@ class _MessagesPageState extends State<MessagesPage>
       try {
         final response =
             await context.read<WebexApis>().getPeople(email: email);
+        if (!current()) return email;
         if (response['items'] is List &&
             (response['items'] as List).isNotEmpty) {
           final person = Person.fromJson(response['items'][0]);
+          if (!current()) return email;
           await peopleDatabase?.put(email, person.toJson());
+          if (!current()) return email;
           return person.displayName ?? email;
         }
       } catch (_) {}
@@ -332,10 +342,8 @@ class _MessagesPageState extends State<MessagesPage>
             if (mounted) showSnackbar('Copied to clipboard');
           }),
       ContextMenuItem(
-          icon: _renderMarkdown
-              ? Icons.check_box_outlined
-              : Icons.check_box_outline_blank,
-          label: 'Render Markdown',
+          icon: _renderMarkdown ? Icons.code_off : Icons.code,
+          label: _renderMarkdown ? 'Disable Markdown' : 'Enable Markdown',
           onTap: _toggleMarkdown),
       if (_isOwn(message))
         ContextMenuItem(
@@ -415,17 +423,45 @@ class _MessagesPageState extends State<MessagesPage>
               }
             },
             itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'refresh', child: Text('Refresh')),
-                  CheckedPopupMenuItem(
+                  const PopupMenuItem(
+                      value: 'refresh',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.refresh, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Refresh')),
+                      ])),
+                  PopupMenuItem(
                       value: 'markdown',
-                      checked: _renderMarkdown,
-                      child: const Text('Render Markdown')),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(_renderMarkdown ? Icons.code_off : Icons.code,
+                            size: 20),
+                        const SizedBox(width: 12),
+                        Flexible(
+                            child: Text(_renderMarkdown
+                                ? 'Disable Markdown'
+                                : 'Enable Markdown')),
+                      ])),
                   const PopupMenuItem(
-                      value: 'profile', child: Text('Room details')),
+                      value: 'profile',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.info_outline, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Room details')),
+                      ])),
                   const PopupMenuItem(
-                      value: 'favorites', child: Text('Favorites')),
+                      value: 'favorites',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.star_border, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Favorites')),
+                      ])),
                   const PopupMenuItem(
-                      value: 'settings', child: Text('Settings')),
+                      value: 'settings',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.settings_outlined, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Settings')),
+                      ])),
                 ]),
       ],
       bottom: PreferredSize(
@@ -681,7 +717,9 @@ class _MessagesPageState extends State<MessagesPage>
         ),
       if (thread.expanded || _threads.hasThread(group.id))
         Align(
-            alignment: Alignment.centerLeft,
+            alignment: group.original != null && _isOwn(group.original!)
+                ? Alignment.centerRight
+                : Alignment.centerLeft,
             child: TextButton.icon(
               onPressed: () => _threads.open(group.id),
               icon: Icon(

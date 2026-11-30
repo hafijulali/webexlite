@@ -20,7 +20,9 @@ class MeetingsPage extends StatefulWidget {
 }
 
 class _MeetingsPageState extends State<MeetingsPage> {
+  static const _todayAutoPageLimit = 10;
   bool _showAllMeetings = false;
+  int _todayPagesRequested = 0;
   final _scrollController = ScrollController();
 
   @override
@@ -36,27 +38,41 @@ class _MeetingsPageState extends State<MeetingsPage> {
   }
 
   void _fillViewport() {
-    if (!mounted || !_showAllMeetings || !_scrollController.hasClients) return;
+    if (!mounted) {
+      return;
+    }
     final bloc = context.read<MeetingsBloc>();
     final state = bloc.state;
     if (state is MeetingsLoaded &&
         state.hasMore &&
         !state.isLoadingMore &&
-        state.paginationError == null &&
-        _scrollController.position.extentAfter < 200) {
-      bloc.add(const LoadMoreMeetings());
+        state.paginationError == null) {
+      if (!_showAllMeetings) {
+        if (_todayPagesRequested >= _todayAutoPageLimit) {
+          return;
+        }
+        _todayPagesRequested++;
+        bloc.add(const LoadMoreMeetings());
+      } else if (_scrollController.hasClients &&
+          _scrollController.position.extentAfter < 200) {
+        bloc.add(const LoadMoreMeetings());
+      }
     }
+  }
+
+  void _refresh() {
+    _todayPagesRequested = 0;
+    context.read<MeetingsBloc>().add(const LoadMeetings(forceRefresh: true));
   }
 
   List<Meeting> _getTodayMeetings(List<Meeting> meetings) {
     final now = DateTime.now();
     final todayStart = DateTime(now.year, now.month, now.day);
-    final todayEnd = todayStart.add(const Duration(days: 1));
+    final todayEnd = DateTime(now.year, now.month, now.day + 1);
 
     return meetings.where((meeting) {
       if (meeting.start == null) return false;
-      return meeting.start!
-              .isAfter(todayStart.subtract(const Duration(seconds: 1))) &&
+      return !meeting.start!.isBefore(todayStart) &&
           meeting.start!.isBefore(todayEnd);
     }).toList();
   }
@@ -64,7 +80,12 @@ class _MeetingsPageState extends State<MeetingsPage> {
   @override
   Widget build(BuildContext context) {
     Constants().currentPageRoute = Constants().meetingsPageRoute;
-    return BlocBuilder<MeetingsBloc, MeetingsState>(
+    return BlocConsumer<MeetingsBloc, MeetingsState>(
+      listener: (context, state) {
+        if (state is MeetingsLoading) {
+          _todayPagesRequested = 0;
+        }
+      },
       builder: (context, state) {
         if (state is MeetingsLoading || state is MeetingsInitial) {
           return const Center(
@@ -115,11 +136,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
                     ),
                     const SizedBox(height: 16),
                     ElevatedButton.icon(
-                      onPressed: () {
-                        context.read<MeetingsBloc>().add(
-                              const LoadMeetings(forceRefresh: true),
-                            );
-                      },
+                      onPressed: _refresh,
                       icon: const Icon(Icons.refresh),
                       label: const Text('Retry'),
                     ),
@@ -134,59 +151,65 @@ class _MeetingsPageState extends State<MeetingsPage> {
           final displayedMeetings =
               _showAllMeetings ? state.meetings : todayMeetings;
 
-          if (state.meetings.isEmpty) {
-            return Center(
-              child: Card(
-                margin: const EdgeInsets.all(32),
-                child: InkWell(
-                  onTap: widget.onGoToFirstPage,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .primary
-                                .withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(12),
+          if (state.meetings.isEmpty && !state.hasMore) {
+            return Stack(children: [
+              Center(
+                child: Card(
+                  margin: const EdgeInsets.all(32),
+                  child: InkWell(
+                    onTap: widget.onGoToFirstPage,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .primary
+                                  .withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              Icons.event_busy,
+                              color: Theme.of(context).colorScheme.primary,
+                              size: 32,
+                            ),
                           ),
-                          child: Icon(
-                            Icons.event_busy,
-                            color: Theme.of(context).colorScheme.primary,
-                            size: 32,
+                          const SizedBox(height: 16),
+                          Text(
+                            'No Meetings',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
                           ),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'No Meetings',
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'No meetings found.\nClick here to open a room.',
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.7),
-                                  ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
+                          const SizedBox(height: 8),
+                          Text(
+                            'No meetings found.\nClick here to open a room.',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurface
+                                      .withValues(alpha: 0.7),
+                                ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            );
+            ]);
           }
 
           return Column(
@@ -248,6 +271,26 @@ class _MeetingsPageState extends State<MeetingsPage> {
                     ],
                   ),
                 ),
+              if (!_showAllMeetings && state.hasMore)
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    const Text('Some meetings may still be missing.'),
+                    if (state.paginationError == null)
+                      if (state.isLoadingMore ||
+                          _todayPagesRequested < _todayAutoPageLimit) ...[
+                        const SizedBox(height: 8),
+                        const LinearProgressIndicator(
+                            semanticsLabel: 'Checking remaining meetings'),
+                        const Text('Checking remaining meetings…'),
+                      ] else
+                        TextButton(
+                            onPressed: () =>
+                                setState(() => _todayPagesRequested = 0),
+                            child: const Text('Continue loading meetings')),
+                  ]),
+                ),
               Expanded(
                 child: displayedMeetings.isEmpty
                     ? Center(
@@ -264,16 +307,20 @@ class _MeetingsPageState extends State<MeetingsPage> {
                             ),
                             const SizedBox(height: 16),
                             Text(
-                              _showAllMeetings
-                                  ? 'No Meetings'
-                                  : 'No Meetings Today',
+                              state.hasMore
+                                  ? 'No meetings found so far'
+                                  : _showAllMeetings
+                                      ? 'No Meetings'
+                                      : 'No Meetings Today',
                               style: Theme.of(context).textTheme.titleMedium,
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              _showAllMeetings
-                                  ? 'Click to open a room'
-                                  : 'Tap "Show All" to see all meetings',
+                              state.hasMore
+                                  ? 'More pages are available.'
+                                  : _showAllMeetings
+                                      ? 'Click to open a room'
+                                      : 'Tap "Show All" to see all meetings',
                               style: Theme.of(context)
                                   .textTheme
                                   .bodyMedium
@@ -392,13 +439,16 @@ class _MeetingsPageState extends State<MeetingsPage> {
                         },
                       ),
               ),
-              if (_showAllMeetings && state.paginationError != null)
+              if (state.paginationError != null)
                 Padding(
                   padding: const EdgeInsets.all(8),
                   child: TextButton.icon(
-                    onPressed: () => context
-                        .read<MeetingsBloc>()
-                        .add(const LoadMoreMeetings()),
+                    onPressed: () {
+                      _todayPagesRequested = 0;
+                      context
+                          .read<MeetingsBloc>()
+                          .add(const LoadMoreMeetings());
+                    },
                     icon: const Icon(Icons.refresh),
                     label: const Text('Retry loading meetings'),
                   ),

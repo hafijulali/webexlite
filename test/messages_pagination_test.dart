@@ -170,6 +170,8 @@ void main() {
 
   test('cached conversations retain history pagination', () async {
     app.messagesDatabase = await Hive.openBox('messages');
+    await bloc.close();
+    bloc = MessagesBloc(webexApis: api);
     await load();
     await bloc.close();
     bloc = MessagesBloc(webexApis: api);

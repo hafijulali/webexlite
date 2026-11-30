@@ -16,11 +16,8 @@ mixin SettingConstants on BaseSettingConstants {
   String usernameSettingsKey = 'Useranme';
   @override
   String isLoggedInSettingsKey = 'LoggedIn';
-  String showSubtitleKey = 'Subtitle';
   String tokenSettingsKey = 'Token';
   String maxItemsSettingsKey = 'MaxItems';
-  @override
-  String messageOverlaySettingsKey = 'MessageOverlay';
   String cacheExpiryTimeSettingsKey = 'CacheExpiryTime';
   String peopleDatabaseFileName = 'people';
   String searchDatabaseFileName = 'search';

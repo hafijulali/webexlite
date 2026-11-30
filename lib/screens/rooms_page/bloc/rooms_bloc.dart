@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart';
@@ -10,6 +11,9 @@ import 'rooms_state.dart';
 
 class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final WebexApis webexApis;
+  final Box<dynamic>? _rooms = roomsDatabase;
+  final Box<dynamic>? _settings = settingsDatabase;
+  final Box<dynamic>? _blocks = blockDatabase;
   final _visitedPageLinks = <String>{};
   final int _generation = currentAccountGeneration;
   bool _hasFreshRooms = false;
@@ -29,8 +33,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
 
   RoomsBloc({required this.webexApis}) : super(RoomsInitial()) {
     on<LoadRooms>((event, emit) => _serialize(() async {
+          if (emit.isDone) return;
           _visitedPageLinks.clear();
-          final cacheExpiryTime = settingsDatabase?.get(
+          final cacheExpiryTime = _settings?.get(
                 Constants().cacheExpiryTimeSettingsKey,
                 defaultValue: 60,
               ) as int? ??
@@ -40,8 +45,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
             logger?.debug('Attempting to load rooms from cache...',
                 source: 'RoomsBloc');
             try {
-              final cachedRoomsJson = roomsDatabase?.get('rooms');
-              final cachedAt = roomsDatabase?.get('rooms_cached_at') as int?;
+              final cachedRoomsJson = _rooms?.get('rooms');
+              final cachedAt = _rooms?.get('rooms_cached_at') as int?;
 
               if (cachedRoomsJson != null && cachedAt != null) {
                 final now = DateTime.now().millisecondsSinceEpoch;
@@ -50,8 +55,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
 
                 // Older caches lack the cursor: refresh those once rather than
                 // guessing that the cached row count implies another page.
-                if (isCacheValid &&
-                    roomsDatabase!.containsKey('rooms_next_link')) {
+                if (isCacheValid && _rooms!.containsKey('rooms_next_link')) {
                   logger?.debug('Returning cached rooms (cache valid)',
                       source: 'RoomsBloc');
                   final rooms = (cachedRoomsJson as List)
@@ -73,8 +77,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                       .toList();
                   emit(RoomsLoaded(
                     rooms: rooms,
-                    hasMore: roomsDatabase!.get('rooms_next_link') != null,
-                    nextLink: roomsDatabase!.get('rooms_next_link') as String?,
+                    hasMore: _rooms!.get('rooms_next_link') != null,
+                    nextLink: _rooms!.get('rooms_next_link') as String?,
                   ));
                   return;
                 } else {
@@ -97,7 +101,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
             logger?.debug('LoadRooms: requesting maxItems=$maxItems',
                 source: 'RoomsBloc');
             final response = await webexApis.getRooms(max: maxItems);
-            if (!_active) return;
+            if (!_active || emit.isDone) return;
             if (response['items'] != null) {
               final rooms = (response['items'] as List)
                   .map((item) {
@@ -123,7 +127,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   source: 'RoomsBloc');
 
               await _cacheRooms(rooms, nextLink);
-              if (!_active) return;
+              if (!_active || emit.isDone) return;
               _hasFreshRooms = true;
               emit(RoomsLoaded(
                 rooms: rooms,
@@ -140,7 +144,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 source: 'RoomsBloc',
                 stackTrace: st,
                 extra: {'error': e.toString()});
-            if (_active) {
+            if (_active && !emit.isDone) {
               emit(background
                   ? previous.copyWith(isRefreshing: false)
                   : RoomsError(e.toString()));
@@ -149,6 +153,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
         }));
 
     on<LoadMoreRooms>((event, emit) => _serialize(() async {
+          if (emit.isDone) return;
           if (state is! RoomsLoaded) return;
           final currentState = state as RoomsLoaded;
 
@@ -169,7 +174,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 await webexApis.getRoomsFromLink(currentState.nextLink!);
 
             // A refresh may replace this page while its request is in flight.
-            if (!_active || !identical(state, loadingState)) return;
+            if (!_active || emit.isDone || !identical(state, loadingState))
+              return;
 
             if (response['items'] is List) {
               final newRooms = (response['items'] as List)
@@ -213,7 +219,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   : returnedLink;
               final allRooms = [...currentState.rooms, ...filteredNewRooms];
               await _cacheRooms(allRooms, nextLink);
-              if (!_active || !identical(state, loadingState)) return;
+              if (!_active || emit.isDone || !identical(state, loadingState))
+                return;
               emit(RoomsLoaded(
                 rooms: allRooms,
                 hasMore: nextLink != null,
@@ -228,7 +235,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 source: 'RoomsBloc',
                 stackTrace: st,
                 extra: {'error': e.toString()});
-            if (_active && identical(state, loadingState)) {
+            if (_active && !emit.isDone && identical(state, loadingState)) {
               emit(currentState.copyWith(
                 isLoadingMore: false,
                 paginationError: 'Could not load more spaces.',
@@ -238,14 +245,16 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
         }));
 
     on<BlockRoom>((event, emit) async {
-      await blockDatabase?.put(event.roomId, "");
+      if (!_active) return;
+      await _blocks?.put(event.roomId, "");
+      if (!_active || emit.isDone) return;
       add(const LoadRooms(forceRefresh: true));
     });
   }
 
   Future<void> _cacheRooms(List<Room> rooms, String? nextLink) async {
     if (!_active) return;
-    await roomsDatabase?.putAll({
+    await _rooms?.putAll({
       'rooms': rooms.map((room) => room.toJson()).toList(),
       'rooms_next_link': nextLink,
       'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,

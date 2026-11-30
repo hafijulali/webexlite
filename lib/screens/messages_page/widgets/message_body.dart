@@ -27,7 +27,7 @@ class MessageBody extends StatelessWidget {
 
   /// The same readable, unformatted fallback used by Copy and disabled mode.
   static String plainText({String? text, String? markdown, String? html}) {
-    if (_hasContent(text)) return text!;
+    if (_hasContent(text)) return readableMentions(text!);
     if (_hasContent(markdown)) return readableMentions(markdown!);
     if (!_hasContent(html)) return '';
 
@@ -58,7 +58,7 @@ class MessageBody extends StatelessWidget {
       }
     }
 
-    visit(parseFragment(html!));
+    visit(_readableHtml(html!));
     return output.toString().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
   }
 
@@ -85,20 +85,41 @@ class MessageBody extends StatelessWidget {
     'hr',
   };
 
+  static dom.DocumentFragment _readableHtml(String html) {
+    final fragment = parseFragment(html);
+    for (final element
+        in fragment.querySelectorAll(_hiddenHtmlTags.join(','))) {
+      element.remove();
+    }
+    for (final mention in fragment.querySelectorAll('spark-mention')) {
+      var inCode = false;
+      for (var ancestor = mention.parent;
+          ancestor != null;
+          ancestor = ancestor.parent) {
+        if (ancestor.localName == 'pre' || ancestor.localName == 'code') {
+          inCode = true;
+          break;
+        }
+      }
+      if (inCode) continue;
+      // Set text, never inner HTML: decoded labels stay inert while the
+      // converter applies the same emphasis as Webex's Markdown mention tokens.
+      mention.replaceWith(dom.Element.tag('strong')
+        ..text = readableMentions(mention.outerHtml));
+    }
+    return fragment;
+  }
+
   String get _richText {
     if (_hasContent(markdown)) {
       return readableMentions(markdown!, asMarkdown: true);
     }
     if (_hasContent(html)) {
-      final fragment = parseFragment(html!);
-      for (final element
-          in fragment.querySelectorAll(_hiddenHtmlTags.join(','))) {
-        element.remove();
-      }
+      final fragment = _readableHtml(html!);
       return html2md.convert(fragment.outerHtml,
           styleOptions: {'codeBlockStyle': 'fenced'});
     }
-    return text ?? '';
+    return readableMentions(text ?? '', asMarkdown: true);
   }
 
   static Future<void> _openLink(String? href) async {

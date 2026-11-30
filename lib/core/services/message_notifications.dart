@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'notification_platform.dart';
+import 'chat_notification_preferences.dart';
 
 class NotificationIntent {
   const NotificationIntent._(this.roomId, this._session);
@@ -28,16 +29,38 @@ class _NotificationSession {
 /// Mercury is only an invalidation signal. Content, identity and click targets
 /// must be verified through REST and are scoped to this in-memory login session.
 class MessageNotifications extends ChangeNotifier {
-  MessageNotifications({required this.platform, this.onDiagnostic});
+  MessageNotifications(
+      {required this.platform, this.onDiagnostic, this.preferences});
   final NotificationPlatform platform;
+  final ChatNotificationPreferences? preferences;
   final void Function(String message)? onDiagnostic;
   static const _timeout = Duration(seconds: 8);
   _NotificationSession? _session;
+  WebexApis? _pendingRestFallback;
   NotificationIntent? _pending;
   final _visibleRooms = <Object, String? Function()>{};
   Future<void> _platformWork = Future.value();
   NotificationIntent? get pending => _pending;
   bool isBoundTo(WebexApis api) => identical(_session?.api, api);
+
+  /// Resolve account-scoped UI preferences from this session's verified REST
+  /// identity, never a token, cached profile or a result from an earlier login.
+  Future<String?> identify(WebexApis api) async {
+    final session = _session;
+    if (session == null || !identical(session.api, api)) return null;
+    Future<Map<String, dynamic>>? request;
+    try {
+      request = session.identity ??= api.getMe().timeout(_timeout);
+      final me = await request;
+      if (!identical(_session, session)) return null;
+      final person = _resource(me['id'], 'PEOPLE');
+      if (person?.cluster != null) return person!.id;
+    } catch (_) {/* An optional identity lookup must not break the UI. */}
+    if (identical(_session, session) && identical(session.identity, request)) {
+      session.identity = null;
+    }
+    return null;
+  }
 
   void _diagnose(String message) {
     try {
@@ -56,11 +79,15 @@ class MessageNotifications extends ChangeNotifier {
 
   void bind(WebexApis api) {
     if (identical(_session?.api, api)) return; // Refresh is not a new account.
+    final fallbackRequested = identical(_pendingRestFallback, api);
     if (_session != null) endSession();
+    _pendingRestFallback = null;
     _session = _NotificationSession(api);
+    if (fallbackRequested) startRestFallback(api);
   }
 
   void endSession() {
+    _pendingRestFallback = null;
     _session?.pollTimer?.cancel();
     _session = null;
     _pending = null;
@@ -87,9 +114,13 @@ class MessageNotifications extends ChangeNotifier {
   /// Poll only after connection failure, without requesting broader permissions.
   void startRestFallback(WebexApis api) {
     final session = _session;
-    if (session == null ||
-        !identical(session.api, api) ||
-        session.pollTimer != null) {
+    if (session == null) {
+      // Connection failure may arrive before the awaited session update binds
+      // this coordinator. Keep intent only for the exact API awaiting binding.
+      _pendingRestFallback = api;
+      return;
+    }
+    if (!identical(session.api, api) || session.pollTimer != null) {
       return;
     }
     session.pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -318,6 +349,7 @@ class MessageNotifications extends ChangeNotifier {
               onClick: () => _clicked(canonicalRoom.id, session)),
           session,
           visibleRoom: canonicalRoom.id,
+          accountId: ownId as String,
           onSuppressed: () => handled = true);
       handled = handled || delivery == NotificationDelivery.submitted;
     } catch (_) {
@@ -334,12 +366,16 @@ class MessageNotifications extends ChangeNotifier {
 
   Future<NotificationDelivery> _submit(
       NotificationContent content, _NotificationSession? session,
-      {String? visibleRoom, VoidCallback? onSuppressed}) {
+      {String? visibleRoom, String? accountId, VoidCallback? onSuppressed}) {
     final result = _platformWork.then((_) async {
       if (!identical(_session, session) || session == null) {
         return NotificationDelivery.failed;
       }
-      if (visibleRoom != null && _isVisible(visibleRoom)) {
+      if (visibleRoom != null &&
+          (_isVisible(visibleRoom) ||
+              (accountId != null &&
+                  !(preferences?.effectiveEnabled(accountId, visibleRoom) ??
+                      true)))) {
         onSuppressed?.call();
         return NotificationDelivery.failed;
       }
