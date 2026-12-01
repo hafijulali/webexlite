@@ -15,9 +15,15 @@ import 'package:packer/network/apiclient.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
+import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/core/accounts/account_coordinator.dart';
+import 'package:webexlite/core/accounts/account_model.dart';
+import 'package:webexlite/core/accounts/account_storage.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
+import 'package:webexlite/core/services/room_participants.dart';
+import 'package:webexlite/screens/messages_page/mention_draft.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_state.dart';
@@ -26,6 +32,16 @@ import 'package:webexlite/screens/messages_page/messages_page.dart';
 bool _hasBoldSpan(InlineSpan span) =>
     (span.style?.fontWeight?.index ?? 0) >= FontWeight.w700.index ||
     (span is TextSpan && (span.children?.any(_hasBoldSpan) ?? false));
+
+class _CanonicalAccounts extends Fake implements AccountCoordinator {
+  _CanonicalAccounts(this.currentContext);
+  @override
+  final AccountContext currentContext;
+  @override
+  String get activeUid => currentContext.uid;
+  @override
+  bool get legacyMode => false;
+}
 
 class TestMercury implements MercuryClient {
   final Stream<Map<String, dynamic>> events;
@@ -52,6 +68,8 @@ class MessageTransport implements HttpClientAdapter {
   bool deleted = false;
   String? extraText;
   Completer<ResponseBody>? accountGate;
+  Completer<ResponseBody>? targetGate;
+  String? targetText;
   bool failAccount = false;
   String accountId = 'me';
   String? ownText;
@@ -107,6 +125,17 @@ class MessageTransport implements HttpClientAdapter {
       });
     }
     final room = options.queryParameters['roomId'];
+    if (options.path == '/messages/incoming') {
+      if (targetGate != null) return targetGate!.future;
+      return jsonResponse({
+        'id': 'incoming',
+        'roomId': room ?? 'room-a',
+        'roomType': 'group',
+        'personEmail': 'other@example.com',
+        'text': targetText ?? 'Incoming in room-a',
+        'created': '2026-11-28T06:00:00Z',
+      });
+    }
     if (emptyRoom) return jsonResponse({'items': <Object>[]});
     final reply = {
       'id': 'reply',
@@ -229,6 +258,7 @@ void main() {
     );
     bloc = MessagesBloc(webexApis: api);
     app.currentUserEmail = null;
+    app.accountCoordinator = null;
   });
 
   tearDown(() async {
@@ -236,6 +266,7 @@ void main() {
     await mercury.close();
     dio.close(force: true);
     app.currentUserEmail = null;
+    app.accountCoordinator = null;
     await Hive.close();
     app.messagesDatabase = null;
     app.settingsDatabase = null;
@@ -247,6 +278,27 @@ void main() {
     Hive.init(directory.path);
     app.messagesDatabase = await Hive.openBox<dynamic>('redesign-messages');
     app.settingsDatabase = await Hive.openBox<dynamic>('redesign-settings');
+  }
+
+  void canonicalIdentity(
+      {WebexApis? owner,
+      String id = 'me',
+      String email = 'ME@example.com',
+      String uid = '11111111-1111-4111-8111-111111111111'}) {
+    final bound = owner ?? api;
+    final record = AccountRecord(
+        uid: uid,
+        userId: id,
+        userEmail: email,
+        displayName: 'Saved account',
+        token: api.token,
+        authState: AccountAuthState.signedIn);
+    app.accountCoordinator = _CanonicalAccounts(AccountContext(
+        uid: uid,
+        epoch: app.currentAccountGeneration,
+        api: bound,
+        storage: AccountBoxes({}),
+        account: record));
   }
 
   Future<MessagesLoaded> loadCachedRoom() async {
@@ -262,6 +314,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
     if (transport.accountGate?.isCompleted == false) return;
+    if (transport.targetGate?.isCompleted == false) return;
     await tester.pumpAndSettle();
   }
 
@@ -327,6 +380,7 @@ void main() {
       Brightness brightness = Brightness.light,
       bool embedded = false,
       VoidCallback? onBack,
+      Message? initialMessage,
       double textScale = 1}) async {
     await tester.pumpWidget(Provider<WebexApis>.value(
       value: api,
@@ -345,6 +399,7 @@ void main() {
                   roomTitle: 'Project studio',
                   roomType: 'group',
                   embedded: embedded,
+                  initialMessage: initialMessage,
                   onBack: onBack)),
         ),
       ),
@@ -378,6 +433,184 @@ void main() {
     expect(renderedMarkdown(), findsOneWidget);
     expect(find.text('**Markdown message**'), findsNothing);
     expect(find.text('Incoming in room-a'), findsOneWidget);
+  });
+
+  testWidgets('compact header keeps search and moves unread into overflow',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await showRoom(tester);
+    expect(find.byTooltip('Search conversation'), findsOneWidget);
+    expect(find.byTooltip('Unread messages'), findsNothing);
+    expect(find.byTooltip('Conversation options'), findsOneWidget);
+    await tester.tap(find.byTooltip('Conversation options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Unread messages'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('embedded conversation exposes the same back action as mobile',
+      (tester) async {
+    var backs = 0;
+    await showRoom(tester, embedded: true, onBack: () => backs++);
+    final back = find.byTooltip('Back to messages');
+    expect(back, findsOneWidget);
+    expect(find.descendant(of: back, matching: find.byType(BackButtonIcon)),
+        findsOneWidget);
+    await tester.tap(back);
+    expect(backs, 1);
+  });
+
+  testWidgets('conversation search uses result rows that open message context',
+      (tester) async {
+    await showRoom(tester);
+    await tester.tap(find.byTooltip('Search conversation'));
+    await tester.pumpAndSettle();
+    final search = find.byWidgetPredicate((widget) =>
+        widget is TextField &&
+        widget.decoration?.hintText == 'Search this conversation');
+    await tester.enterText(search, 'Incoming');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await settle(tester);
+    final result = find.byKey(const ValueKey('message-search-result-incoming'));
+    expect(result, findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('incoming-message-incoming')), findsNothing);
+    await tester.tap(result);
+    await settle(tester);
+    expect(find.text('Message context'), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('unread-target-incoming')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('search results show readable Markdown-only message previews',
+      (tester) async {
+    await showRoom(tester);
+    await tester.tap(find.byTooltip('Search conversation'));
+    await tester.pumpAndSettle();
+    final field = find.byWidgetPredicate((widget) =>
+        widget is TextField &&
+        widget.decoration?.hintText == 'Search this conversation');
+    await tester.enterText(field, 'Markdown');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await settle(tester);
+    final result = find.byKey(const ValueKey('message-search-result-own'));
+    expect(result, findsOneWidget);
+    expect(
+        find.descendant(
+            of: result, matching: find.text('**Markdown message**')),
+        findsOneWidget);
+    expect(find.descendant(of: result, matching: find.text('Attachment')),
+        findsNothing);
+  });
+
+  testWidgets('canonical target navigation does not wait for background me',
+      (tester) async {
+    canonicalIdentity();
+    transport.accountGate = Completer<ResponseBody>();
+    transport.targetText =
+        List.generate(100, (i) => 'Long target line $i').join('\n');
+    try {
+      await showRoom(tester,
+          initialMessage: Message.fromJson({
+            'id': 'incoming',
+            'roomId': 'room-a',
+            'roomType': 'group',
+            'text': 'Incoming in room-a',
+            'created': '2026-11-28T06:00:00Z',
+          }));
+      final target = find.byKey(const ValueKey('unread-target-incoming'));
+      expect(target, findsOneWidget);
+      await tester.pumpAndSettle();
+      final list = tester.widget<ListView>(
+          find.ancestor(of: target, matching: find.byType(ListView)).first);
+      final controller = list.controller!;
+      expect(controller.position.maxScrollExtent, greaterThan(100));
+      controller.jumpTo(controller.position.maxScrollExtent * .6);
+      // Drain any already-started navigation animation while /me is still held.
+      await settle(tester);
+      await tester.pumpAndSettle();
+      final position = controller.offset;
+      transport.accountGate!.complete(MessageTransport.jsonResponse({
+        'id': 'me',
+        'emails': ['me@example.com']
+      }));
+      await settle(tester);
+      expect(controller.offset, closeTo(position, .1),
+          reason:
+              'A late metadata refresh must not finish an old jump after the user has scrolled');
+    } finally {
+      if (!transport.accountGate!.isCompleted)
+        transport.accountGate!
+            .complete(MessageTransport.jsonResponse({'id': 'me'}));
+      await settle(tester);
+    }
+  });
+
+  testWidgets('initial search target displays while history is held',
+      (tester) async {
+    transport.refreshGate = Completer<void>();
+    await tester.pumpWidget(Provider<WebexApis>.value(
+        value: api,
+        child: BlocProvider<MessagesBloc>.value(
+            value: bloc,
+            child: MaterialApp(
+                home: MessagesPage(
+                    roomId: 'room-a',
+                    roomTitle: 'Project studio',
+                    roomType: 'group',
+                    initialMessage: Message.fromJson({
+                      'id': 'incoming',
+                      'roomType': 'group',
+                      'roomId': 'room-a',
+                      'text': 'Incoming in room-a',
+                      'created': '2026-11-28T06:00:00Z',
+                    }))))));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(
+        find.byKey(const ValueKey('unread-target-incoming')), findsOneWidget);
+    expect(find.text('Message unavailable. Please try again.'), findsNothing);
+    transport.refreshGate!.complete();
+    await settle(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('new search cancels a pending result navigation', (tester) async {
+    await showRoom(tester);
+    await tester.tap(find.byTooltip('Search conversation'));
+    await tester.pumpAndSettle();
+    final search = find.byWidgetPredicate((widget) =>
+        widget is TextField &&
+        widget.decoration?.hintText == 'Search this conversation');
+    await tester.enterText(search, 'Incoming');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await settle(tester);
+    transport.targetGate = Completer<ResponseBody>();
+    await tester
+        .tap(find.byKey(const ValueKey('message-search-result-incoming')));
+    await tester.pump();
+    await tester.enterText(search, 'missing');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await settle(tester);
+    transport.targetGate!.complete(MessageTransport.jsonResponse({
+      'id': 'incoming',
+      'roomType': 'group',
+      'roomId': 'room-a',
+      'personEmail': 'other@example.com',
+      'text': 'Incoming in room-a',
+      'created': '2026-11-28T06:00:00Z',
+    }));
+    await settle(tester);
+    expect(find.text('Message context'), findsNothing);
+    expect(find.text('No matching messages'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('expanded Markdown replies follow the chat rendering toggle',
@@ -781,6 +1014,228 @@ void main() {
     expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
   });
 
+  Future<void> openReplyThread(WidgetTester tester) async {
+    transport.withMarkdownReply = true;
+    await showRoom(tester);
+    await tester.tap(find.text('View replies'));
+    await settle(tester);
+    expect(find.byKey(const ValueKey('reply-to-own')), findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-to-reply')), findsNothing);
+  }
+
+  Future<void> selectThreadReply(WidgetTester tester) async {
+    await tester.ensureVisible(find.byKey(const ValueKey('reply-to-own')));
+    await tester.tap(find.byKey(const ValueKey('reply-to-own')));
+    await tester.pump();
+    expect(find.text('Replying in thread'), findsOneWidget);
+  }
+
+  List<Map<String, dynamic>> sentMessages() => transport.requests
+      .where((request) => request.method == 'POST')
+      .map((request) => Map<String, dynamic>.from(request.data as Map))
+      .toList();
+
+  testWidgets('thread reply action targets root and persists across sends',
+      (tester) async {
+    await openReplyThread(tester);
+    await tester.enterText(getDraft(), 'Existing room draft');
+    await tester.pump();
+    await selectThreadReply(tester);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Existing room draft');
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().single,
+        {'roomId': 'room-a', 'text': 'Existing room draft', 'parentId': 'own'});
+    expect(find.text('Replying in thread'), findsOneWidget);
+    expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+    await tester.enterText(getDraft(), 'Second reply');
+    await tester.pump();
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().last,
+        {'roomId': 'room-a', 'text': 'Second reply', 'parentId': 'own'});
+    expect(find.text('Replying in thread'), findsOneWidget);
+  });
+
+  testWidgets('collapsing selected thread restores chat mode and keeps draft',
+      (tester) async {
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    await tester.enterText(getDraft(), 'Keep draft when collapsing');
+    await tester.pump();
+    await tester.ensureVisible(find.text('Hide replies'));
+    await tester.tap(find.text('Hide replies'));
+    await tester.pump();
+    expect(find.text('Replying in thread'), findsNothing);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Keep draft when collapsing');
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().single,
+        {'roomId': 'room-a', 'text': 'Keep draft when collapsing'});
+  });
+
+  testWidgets('cancel thread reply preserves draft and sends to chat',
+      (tester) async {
+    await openReplyThread(tester);
+    await tester.tap(find.byKey(const ValueKey('reply-to-own')));
+    await tester.pump();
+    expect(find.text('Replying in thread'), findsOneWidget);
+    await tester.enterText(getDraft(), 'Keep draft when canceling');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Cancel thread reply'));
+    await tester.pump();
+    expect(find.text('Replying in thread'), findsNothing);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Keep draft when canceling');
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().single['parentId'], isNull);
+  });
+
+  testWidgets('failed thread send retains target and retry sends same root',
+      (tester) async {
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    transport.failSend = true;
+    await tester.enterText(getDraft(), 'Retry in thread');
+    await tester.pump();
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(find.text('Replying in thread'), findsOneWidget);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Retry in thread');
+    transport.failSend = false;
+    await tester.tap(find.text('Retry'));
+    await settle(tester);
+    expect(sentMessages(), hasLength(2));
+    expect(sentMessages().every((message) => message['parentId'] == 'own'),
+        isTrue);
+    expect(find.text('Replying in thread'), findsOneWidget);
+    expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+  });
+
+  testWidgets('room switch clears thread target and old draft', (tester) async {
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    await tester.enterText(getDraft(), 'Old room reply');
+    await tester.pump();
+    await showRoom(tester, room: 'room-b');
+    expect(find.text('Replying in thread'), findsNothing);
+    expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+    await tester.enterText(getDraft(), 'New room message');
+    await tester.pump();
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().single,
+        {'roomId': 'room-b', 'text': 'New room message'});
+  });
+
+  testWidgets('account generation change clears thread target and old draft',
+      (tester) async {
+    final initialGeneration = app.currentAccountGeneration;
+    addTearDown(() => app.currentAccountGeneration = initialGeneration);
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    await tester.enterText(getDraft(), 'Old account reply');
+    await tester.pump();
+    app.currentAccountGeneration++;
+    await showRoom(tester);
+    expect(find.text('Replying in thread'), findsNothing);
+    expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+  });
+
+  testWidgets('late thread send cannot clear draft after target cancel',
+      (tester) async {
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    final sending = transport.sending = Completer<ResponseBody>();
+    await tester.enterText(getDraft(), 'Pending thread reply');
+    await tester.pump();
+    await tester.tap(getSend());
+    for (var i = 0; i < 6; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(sentMessages().single['parentId'], 'own');
+    await tester.tap(find.byTooltip('Cancel thread reply'));
+    await tester.pump();
+    expect(tester.widget<TextField>(getDraft()).readOnly, isTrue);
+    sending.complete(MessageTransport.jsonResponse({'id': 'thread-sent'}));
+    transport.sending = null;
+    await settle(tester);
+    expect(find.text('Replying in thread'), findsNothing);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Pending thread reply');
+    await tester.enterText(getDraft(), 'Newer chat draft');
+    await tester.pump();
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(
+        sentMessages().last, {'roomId': 'room-a', 'text': 'Newer chat draft'});
+  });
+
+  testWidgets('thread target round trip invalidates pending send completion',
+      (tester) async {
+    await openReplyThread(tester);
+    await selectThreadReply(tester);
+    final sending = transport.sending = Completer<ResponseBody>();
+    await tester.enterText(
+        getDraft(), 'Keep this reply after target round trip');
+    await tester.pump();
+    await tester.tap(getSend());
+    for (var i = 0; i < 6; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(sentMessages().single['parentId'], 'own');
+    await tester.tap(find.byTooltip('Cancel thread reply'));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const ValueKey('reply-to-own')));
+    await tester.tap(find.byKey(const ValueKey('reply-to-own')));
+    await tester.pump();
+    expect(find.text('Replying in thread'), findsOneWidget);
+    expect(tester.widget<TextField>(getDraft()).readOnly, isTrue);
+    sending.complete(MessageTransport.jsonResponse({'id': 'thread-sent'}));
+    transport.sending = null;
+    await settle(tester);
+    expect(tester.widget<TextField>(getDraft()).controller!.text,
+        'Keep this reply after target round trip');
+    expect(tester.widget<TextField>(getDraft()).readOnly, isFalse);
+    expect(find.text('Replying in thread'), findsOneWidget);
+  });
+
+  testWidgets('thread target changes preserve selected mention metadata',
+      (tester) async {
+    await openReplyThread(tester);
+    await tester.enterText(getDraft(), 'Hi @Al');
+    final draft = tester.widget<TextField>(getDraft()).controller!
+        as MentionDraftController;
+    draft.choose(const RoomParticipant(
+        personId: 'person-alice',
+        name: 'Alice',
+        email: 'alice@example.invalid'));
+    await tester.pump();
+    await selectThreadReply(tester);
+    await tester.tap(find.byTooltip('Cancel thread reply'));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('reply-to-own')));
+    await tester.pump();
+    expect(tester.widget<TextField>(getDraft()).controller, same(draft));
+    expect(draft.text, 'Hi @Alice ');
+    await tester.tap(getSend());
+    await settle(tester);
+    expect(sentMessages().single, {
+      'roomId': 'room-a',
+      'text': 'Hi @Alice ',
+      'parentId': 'own',
+      'markdown': 'Hi <@personId:person-alice|Alice> '
+    });
+  });
+
   testWidgets('pending delete keeps message and rejects duplicate requests',
       (tester) async {
     await showRoom(tester);
@@ -910,6 +1365,165 @@ void main() {
     expect(find.text('Other person'), findsOneWidget);
     expect(find.text('My real name'), findsOneWidget);
     expect(renderedMarkdown(), findsOneWidget);
+  });
+
+  testWidgets(
+      'canonical identity shows cached bubbles before held or offline me',
+      (tester) async {
+    // Warm the real bloc's retained history before opening its screen.
+    // Persistent-cache hydration is covered by cache_first_bloc_test.dart.
+    transport.ownText = 'Cached own message';
+    transport.ownMarkdown = null;
+    bloc.add(const LoadMessages('room-a'));
+    await settle(tester);
+    expect(bloc.state, isA<MessagesLoaded>());
+    canonicalIdentity();
+    transport.accountGate = Completer<ResponseBody>();
+    transport.refreshGate = Completer<void>();
+    try {
+      await showRoom(tester);
+      expect(find.text('Cached own message'), findsOneWidget);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.text('Preparing conversation…'), findsNothing);
+      expect(transport.requests.where((r) => r.path == '/people/me'),
+          hasLength(1));
+      transport.accountGate!.complete(
+          MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      transport.refreshGate!.complete();
+      await settle(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.text('Unable to identify your account'), findsNothing);
+    } finally {
+      if (!transport.accountGate!.isCompleted)
+        transport.accountGate!.complete(
+            MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      if (!transport.refreshGate!.isCompleted)
+        transport.refreshGate!.complete();
+      await settle(tester);
+    }
+  });
+
+  testWidgets(
+      'canonical identity normalizes email fallback without waiting for me',
+      (tester) async {
+    canonicalIdentity(id: 'canonical-person', email: '  ME@Example.Com ');
+    transport.accountGate = Completer<ResponseBody>();
+    try {
+      await showRoom(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.byKey(const ValueKey('incoming-message-incoming')),
+          findsOneWidget);
+    } finally {
+      transport.accountGate!.complete(
+          MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      await settle(tester);
+    }
+  });
+
+  testWidgets('canonical account reuses fresh profile metadata without me call',
+      (tester) async {
+    canonicalIdentity();
+    addTearDown(() => app.currentUserDatabase = null);
+    await tester.runAsync(() async {
+      Hive.init(directory.path);
+      app.currentUserDatabase = await Hive.openBox('cached-self');
+      await app.currentUserDatabase!.put('me', {
+        'id': 'me',
+        'emails': ['me@example.com'],
+        'displayName': 'Cached identity',
+      });
+      await app.currentUserDatabase!.put('_personCacheTimes.v1', {
+        'me': DateTime.now().millisecondsSinceEpoch,
+      });
+    });
+    await showRoom(tester);
+    expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+    expect(transport.requests.where((r) => r.path == '/people/me'), isEmpty);
+  });
+
+  for (final shape in ['missing', 'null', 'malformed']) {
+    testWidgets('canonical email survives successful me with $shape emails',
+        (tester) async {
+      canonicalIdentity(id: 'canonical-person');
+      transport.accountGate = Completer<ResponseBody>();
+      await showRoom(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      transport.accountGate!.complete(MessageTransport.jsonResponse({
+        'id': 'canonical-person',
+        if (shape == 'null') 'emails': null,
+        if (shape == 'malformed') 'emails': 'not-a-list',
+      }));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+    });
+  }
+
+  testWidgets(
+      'mismatched canonical API and global email cannot classify bubbles',
+      (tester) async {
+    final otherApi = WebexApis(customApiClient: DioApiClient(dio: dio));
+    canonicalIdentity(owner: otherApi);
+    app.currentUserEmail = 'me@example.com';
+    transport.accountGate = Completer<ResponseBody>();
+    try {
+      await showRoom(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+      expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+      expect(find.text('Preparing conversation…'), findsOneWidget);
+    } finally {
+      transport.accountGate!.complete(MessageTransport.jsonResponse({
+        'id': 'me',
+        'emails': ['me@example.com']
+      }));
+      await settle(tester);
+    }
+  });
+
+  testWidgets(
+      'late me cannot overwrite canonical identity after account and API switch',
+      (tester) async {
+    canonicalIdentity();
+    transport.accountGate = Completer<ResponseBody>();
+    await showRoom(tester);
+    final oldResponse = transport.accountGate!;
+    // The real account root keys its subtree by account; mirror that boundary.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(bloc.close);
+    app.currentAccountGeneration++;
+    api = WebexApis(
+        customApiClient: DioApiClient(dio: dio),
+        token: api.token,
+        mercuryClientFactory: (_) => TestMercury(mercury.stream));
+    bloc = MessagesBloc(webexApis: api);
+    canonicalIdentity(
+        id: 'other',
+        email: 'other@example.com',
+        uid: '22222222-2222-4222-8222-222222222222');
+    transport.accountGate = Completer<ResponseBody>();
+    try {
+      await showRoom(tester);
+      expect(
+          find.byKey(const ValueKey('incoming-message-own')), findsOneWidget);
+      oldResponse.complete(MessageTransport.jsonResponse({
+        'id': 'me',
+        'emails': ['me@example.com'],
+        'displayName': 'Expired account'
+      }));
+      await settle(tester);
+      expect(
+          find.byKey(const ValueKey('incoming-message-own')), findsOneWidget);
+      expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+      expect(find.text('Expired account'), findsNothing);
+    } finally {
+      if (!oldResponse.isCompleted)
+        oldResponse.complete(MessageTransport.jsonResponse({'id': 'me'}));
+      transport.accountGate!.complete(
+          MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await settle(tester);
+    }
   });
 
   testWidgets('bubbles wait for identity and first appear on the correct side',

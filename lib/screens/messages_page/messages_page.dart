@@ -6,13 +6,14 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/navigation/navigate.dart';
 import 'package:packer/widgets/wdigets.dart';
 import 'package:webexapis/routes/messages/model.dart';
-import 'package:webexapis/routes/people/model.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/mercury_events.dart';
 import '../../core/services/local_unread.dart';
+import '../../core/services/person_cache.dart';
 import '../../core/services/message_notifications.dart';
 import '../../custom/widgets/overlay.dart';
+import '../../custom/widgets/anchored_context_menu.dart';
 import '../../init.dart';
 import '../profile_page/profile_page.dart';
 import 'bloc/messages_bloc.dart';
@@ -36,6 +37,7 @@ class MessagesPage extends StatefulWidget {
   final bool isActive;
   final VoidCallback? onBack;
   final MessageNotifications? notifications;
+  final Message? initialMessage;
   const MessagesPage(
       {required this.roomId,
       required this.roomTitle,
@@ -44,6 +46,7 @@ class MessagesPage extends StatefulWidget {
       this.isActive = true,
       this.onBack,
       this.notifications,
+      this.initialMessage,
       super.key});
   @override
   State<MessagesPage> createState() => _MessagesPageState();
@@ -53,20 +56,40 @@ class _MessagesPageState extends State<MessagesPage>
     with WidgetsBindingObserver {
   final _searchController = TextEditingController();
   final _scrollController = ScrollController();
+  final _contextScrollController = ScrollController();
+  final _searchScrollController = ScrollController();
   final _people = <String, Future<String>>{};
+  final _peopleRetryAt = <String, DateTime>{};
+  (WebexApis, int, Object?)? _peopleOwner;
   StreamSubscription<Map<String, dynamic>>? _mercurySubscription;
   Map<String, dynamic>? _account;
-  int? _verifiedAccountGeneration;
+  // Classification may use the canonical account's saved identity. This is
+  // deliberately not a claim that /people/me has been freshly verified.
+  int? _identityAccountGeneration;
   bool _accountRequested = false;
+  Future<void>? _accountLoading;
   bool _accountError = false;
   bool _renderMarkdown = true;
   int _renderingGeneration = currentAccountGeneration;
   bool _searching = false;
   String? _submittedQuery;
+  String? _replyThreadId;
   late MessageThreads _threads;
   LocalUnread? _unread;
   final _renderedMessages = <String, Message>{};
-  MessagesLoaded? _renderedState;
+  final _messageAnchors = <String, GlobalKey>{};
+  final _viewportKey = GlobalKey();
+  bool _unreadPickerOpen = false;
+  Route<dynamic>? _unreadRoute;
+  WebexApis? _boundApi;
+  int _jumpRevision = 0;
+  bool _jumpLoading = false;
+  String? _highlightedMessage;
+  MessageThreads? _contextThreads;
+  List<Message>? _contextMessages;
+  bool _restoreHistoryOnContextExit = false;
+  MessageThreads get _displayThreads => _contextThreads ?? _threads;
+  MessagesState? _renderedState;
   bool _readScheduled = false;
   AppLifecycleState? _lifecycle;
   late final MessageNotifications _notifications;
@@ -77,6 +100,7 @@ class _MessagesPageState extends State<MessagesPage>
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
     _notifications = widget.notifications ?? messageNotifications;
+    _boundApi = context.read<WebexApis>();
     _notifications.trackVisibleRoom(
         this,
         () => mounted &&
@@ -88,6 +112,8 @@ class _MessagesPageState extends State<MessagesPage>
             : null);
     _createThreads();
     _scrollController.addListener(_loadOlderIfNeeded);
+    _searchScrollController.addListener(_loadMoreSearchIfNeeded);
+    _contextScrollController.addListener(_scheduleRead);
     _mercurySubscription =
         context.read<WebexApis?>()?.mercuryMessages.listen((frame) {
       if (mounted && mercuryEventAffectsRoom(frame, widget.roomId)) {
@@ -95,17 +121,41 @@ class _MessagesPageState extends State<MessagesPage>
       }
     });
     _loadRoom();
+    final initial = widget.initialMessage;
+    if (initial != null && initial.roomId == widget.roomId) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _jumpToUnread(initial);
+      });
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final api = context.read<WebexApis>();
+    if (!identical(api, _boundApi)) {
+      _boundApi = api;
+      _clearTargetContext();
+      _renderedMessages.clear();
+      _messageAnchors.clear();
+      _account = null;
+      _identityAccountGeneration = null;
+      _accountRequested = false;
+      _threads.dispose();
+      _createThreads();
+      _loadRoom();
+    }
     final unread = context.read<LocalUnread?>();
     if (!identical(_unread, unread)) {
-      _unread?.removeListener(_scheduleRead);
+      _unread?.removeListener(_unreadChanged);
       _unread = unread;
-      _unread?.addListener(_scheduleRead);
+      _unread?.addListener(_unreadChanged);
     }
+    _scheduleRead();
+  }
+
+  void _unreadChanged() {
+    if (mounted) setState(() {});
     _scheduleRead();
   }
 
@@ -131,6 +181,8 @@ class _MessagesPageState extends State<MessagesPage>
       _readScheduled = false;
       if (!mounted ||
           !widget.isActive ||
+          _unreadPickerOpen ||
+          _jumpLoading ||
           _submittedQuery != null ||
           (_lifecycle != null && _lifecycle != AppLifecycleState.resumed) ||
           !(ModalRoute.of(context)?.isCurrent ?? true) ||
@@ -138,7 +190,21 @@ class _MessagesPageState extends State<MessagesPage>
           !identical(context.read<MessagesBloc>().state, _renderedState)) {
         return;
       }
-      _unread?.acknowledgeRendered(widget.roomId, _renderedMessages.values);
+      final viewport = _viewportKey.currentContext?.findRenderObject();
+      if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize) {
+        return;
+      }
+      final viewportRect = viewport.localToGlobal(Offset.zero) & viewport.size;
+      final visible = _renderedMessages.values.where((message) {
+        if (_isOwn(message)) return false;
+        final box =
+            _messageAnchors[message.id]?.currentContext?.findRenderObject();
+        return box is RenderBox &&
+            box.attached &&
+            box.hasSize &&
+            (box.localToGlobal(Offset.zero) & box.size).overlaps(viewportRect);
+      }).toList();
+      _unread?.acknowledgeRendered(widget.roomId, visible);
     });
     // Notifications can arrive between frames (identity/message verification).
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -155,7 +221,9 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   void _loadOlderIfNeeded() {
+    _scheduleRead();
     if (!mounted ||
+        _contextMessages != null ||
         _submittedQuery != null ||
         !_scrollController.hasClients ||
         _scrollController.position.extentAfter > 240) {
@@ -175,21 +243,68 @@ class _MessagesPageState extends State<MessagesPage>
   Future<void> _loadAccount() async {
     final generation = currentAccountGeneration;
     final api = context.read<WebexApis>();
+    final coordinator = accountCoordinator;
+    final canonical = coordinator?.currentContext;
+    final localOwner = canonical != null &&
+            coordinator?.legacyMode == false &&
+            coordinator?.activeUid == canonical.uid &&
+            canonical.uid == canonical.account.uid &&
+            identical(canonical.api, api) &&
+            canonical.account.userId.trim().isNotEmpty
+        ? canonical
+        : null;
+    if (localOwner != null) {
+      // This runs before the first await during build: paint cache immediately,
+      // while refreshing optional identity metadata independently below.
+      _account = {
+        'id': localOwner.account.userId,
+        if (localOwner.account.userEmail != null)
+          'emails': [localOwner.account.userEmail!],
+        if (localOwner.account.displayName != null)
+          'displayName': localOwner.account.displayName,
+      };
+      _identityAccountGeneration = generation;
+      _renderMarkdown = _readMarkdownPreference();
+    }
     bool isCurrent() =>
         mounted &&
         generation == currentAccountGeneration &&
-        identical(api, context.read<WebexApis>());
-    // A legacy cached identity is not proof of the current authenticated user.
+        identical(api, context.read<WebexApis>()) &&
+        (localOwner == null ||
+            (accountCoordinator?.activeUid == localOwner.uid &&
+                accountCoordinator?.currentContext?.uid == localOwner.uid &&
+                identical(accountCoordinator?.currentContext?.api, api)));
+    // Unknown/legacy identity still needs /me; a canonical identity does not
+    // block cache rendering on this optional background metadata refresh.
     try {
-      final account = await api.getMe().timeout(const Duration(seconds: 15));
+      final account = await (localOwner == null
+              ? api.getMe()
+              : PersonCache(api).load(self: true, isCurrent: isCurrent))
+          .timeout(const Duration(seconds: 15));
       if (!isCurrent()) return;
       final id = account['id'];
       if (id is! String || id.trim().isEmpty) {
         throw const FormatException('Missing account identity');
       }
+      if (localOwner != null && id != localOwner.account.userId) {
+        throw const FormatException(
+            'Account identity does not match its owner');
+      }
       setState(() {
-        _account = account;
-        _verifiedAccountGeneration = generation;
+        final emails = {
+          ..._identityEmails(_account),
+          ..._identityEmails(account),
+        };
+        final displayName = account['displayName'];
+        _account = {
+          'id': id,
+          'emails': emails.toList(),
+          if (displayName is String && displayName.trim().isNotEmpty)
+            'displayName': displayName
+          else if (_account?['displayName'] is String)
+            'displayName': _account!['displayName'],
+        };
+        _identityAccountGeneration = generation;
         _accountError = false;
         _renderMarkdown = _readMarkdownPreference();
       });
@@ -199,7 +314,7 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   String? get _markdownPreferenceKey {
-    if (_verifiedAccountGeneration != currentAccountGeneration) return null;
+    if (_identityAccountGeneration != currentAccountGeneration) return null;
     final id = _account?['id'];
     if (id is! String || id.isEmpty) return null;
     // Encode components separately from the namespace to avoid ambiguous IDs.
@@ -215,8 +330,8 @@ class _MessagesPageState extends State<MessagesPage>
   void _toggleMarkdown() {
     final key = _markdownPreferenceKey;
     setState(() => _renderMarkdown = !_renderMarkdown);
-    // Until getMe confirms the account, a toggle affects this view only.
-    // Never bind an unverified legacy cached identity to persisted settings.
+    // Without a canonical or /me identity, a toggle affects this view only.
+    // Never bind an arbitrary legacy cached identity to persisted settings.
     if (key != null) {
       unawaited(_saveMarkdownPreference(key, _renderMarkdown));
     }
@@ -226,7 +341,8 @@ class _MessagesPageState extends State<MessagesPage>
     final box = accountPreferencesDatabase ?? settingsDatabase;
     final generation = currentAccountGeneration;
     try {
-      if (!mounted || databaseRestoreInProgress.value ||
+      if (!mounted ||
+          databaseRestoreInProgress.value ||
           generation != currentAccountGeneration) return;
       await box?.put(key, enabled);
     } catch (_) {
@@ -235,42 +351,72 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   bool _isOwn(Message message) {
-    if (_verifiedAccountGeneration != currentAccountGeneration) return false;
+    if (_identityAccountGeneration != currentAccountGeneration) return false;
     final id = _account?['id'];
     if (id is String && id.isNotEmpty && message.personId == id) return true;
     final email = message.personEmail?.trim().toLowerCase();
     if (email == null || email.isEmpty) return false;
-    final emails = <String>[
-      if (_account?['email'] is String) _account!['email'] as String,
-      ...((_account?['emails'] as List?) ?? []).whereType<String>(),
-    ];
-    return emails.any((value) => value.trim().toLowerCase() == email);
+    return _identityEmails(_account).contains(email);
+  }
+
+  Iterable<String> _identityEmails(Map<String, dynamic>? account) {
+    final multiple = account?['emails'];
+    return <String>[
+      if (account?['email'] is String) account!['email'] as String,
+      if (multiple is List) ...multiple.whereType<String>(),
+    ]
+        .map((value) => value.trim().toLowerCase())
+        .where((value) => value.isNotEmpty);
   }
 
   Future<String> _getPersonDisplayName(String? email) {
     if (email == null || email.isEmpty) return Future.value('Unknown sender');
-    return _people.putIfAbsent(email, () async {
+    final key = email.trim().toLowerCase();
+    final api = context.read<WebexApis>();
+    final owner = (api, currentAccountGeneration, peopleDatabase);
+    if (_peopleOwner != owner) {
+      _peopleOwner = owner;
+      _people.clear();
+      _peopleRetryAt.clear();
+    }
+    final cache = PersonCache(api);
+    final cached = cache.read(email: key);
+    // A page-level future is only a debounce, not an indefinite cache that can
+    // bypass the stored row's eight-hour expiry or strand an offline fallback.
+    if (cached?.isFresh != true &&
+        !DateTime.now().isBefore(_peopleRetryAt[key] ?? DateTime(1970))) {
+      _people.remove(key);
+    }
+    return _people.putIfAbsent(key, () {
       final generation = currentAccountGeneration;
-      bool current() => mounted && generation == currentAccountGeneration;
-      final cached = peopleDatabase?.get(email);
-      if (cached is Map) {
-        return Person.fromJson(Map<String, dynamic>.from(cached)).displayName ??
-            email;
-      }
-      try {
-        final response =
-            await context.read<WebexApis>().getPeople(email: email);
-        if (!current()) return email;
-        if (response['items'] is List &&
-            (response['items'] as List).isNotEmpty) {
-          final person = Person.fromJson(response['items'][0]);
-          if (!current()) return email;
-          await peopleDatabase?.put(email, person.toJson());
-          if (!current()) return email;
-          return person.displayName ?? email;
+      bool current() =>
+          mounted &&
+          generation == currentAccountGeneration &&
+          identical(api, context.read<WebexApis>());
+      String name(Map<String, dynamic> row) => row['displayName'] is String &&
+              (row['displayName'] as String).isNotEmpty
+          ? row['displayName'] as String
+          : email;
+      if (cached?.isFresh == true) return Future.value(name(cached!.data));
+      _peopleRetryAt[key] = DateTime.now().add(const Duration(seconds: 30));
+      final refresh = cache.load(email: key, isCurrent: current).then((row) {
+        final value = name(row);
+        if (current() && cache.read(email: key)?.isFresh == true) {
+          _peopleRetryAt.remove(key);
         }
-      } catch (_) {}
-      return email;
+        if (current() && cached != null) {
+          setState(() {
+            _people[key] = Future.value(value);
+          });
+        }
+        return value;
+      }, onError: (Object _) => cached == null ? email : name(cached.data));
+      // Keep the old label on screen while a stale entry is refreshed.
+      if (cached != null) {
+        unawaited(refresh);
+        return Future.value(name(cached.data));
+      }
+      return refresh;
     });
   }
 
@@ -295,9 +441,15 @@ class _MessagesPageState extends State<MessagesPage>
   @override
   void didUpdateWidget(covariant MessagesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      _clearTargetContext();
+    }
     if (oldWidget.roomId != widget.roomId) {
+      _clearTargetContext();
+      _replyThreadId = null;
       _renderMarkdown = _readMarkdownPreference();
       _renderedMessages.clear();
+      _messageAnchors.clear();
       _renderedState = null;
       _threads.dispose();
       _createThreads();
@@ -306,18 +458,28 @@ class _MessagesPageState extends State<MessagesPage>
       _submittedQuery = null;
       _loadRoom();
     }
+    if (widget.initialMessage != null &&
+        widget.initialMessage?.id != oldWidget.initialMessage?.id &&
+        widget.initialMessage!.roomId == widget.roomId) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _jumpToUnread(widget.initialMessage!);
+      });
+    }
     _scheduleRead();
   }
 
   @override
   void dispose() {
+    _clearTargetContext();
     _notifications.untrackVisibleRoom(this);
     WidgetsBinding.instance.removeObserver(this);
-    _unread?.removeListener(_scheduleRead);
+    _unread?.removeListener(_unreadChanged);
     _mercurySubscription?.cancel();
     _threads.dispose();
     _searchController.dispose();
     _scrollController.dispose();
+    _contextScrollController.dispose();
+    _searchScrollController.dispose();
     // An old keyed room may dispose after the new room takes ownership.
     if (currentRoomId == widget.roomId) {
       currentRoomId = null;
@@ -329,7 +491,7 @@ class _MessagesPageState extends State<MessagesPage>
 
   void _messageMenu(Message message, LongPressStartDetails details) {
     final colors = Theme.of(context).colorScheme;
-    showContextMenu(context, details: details, items: [
+    showAnchoredContextMenu(context, details: details, items: [
       ContextMenuItem(
           icon: Icons.copy,
           label: 'Copy',
@@ -357,17 +519,199 @@ class _MessagesPageState extends State<MessagesPage>
     ]);
   }
 
+  void _clearTargetContext() {
+    final route = _unreadRoute;
+    _unreadRoute = null;
+    _unreadPickerOpen = false;
+    if (route != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+    _jumpRevision++;
+    _jumpLoading = false;
+    _highlightedMessage = null;
+    _contextMessages = null;
+    _restoreHistoryOnContextExit = false;
+    _contextThreads?.dispose();
+    _contextThreads = null;
+  }
+
+  Future<void> _showUnread() async {
+    final messages = _unread?.unreadMessages(widget.roomId) ?? <Message>[];
+    if (messages.isEmpty) return;
+    final room = widget.roomId;
+    final generation = currentAccountGeneration;
+    final api = context.read<WebexApis>();
+    _unreadPickerOpen = true;
+    final selected = await showModalBottomSheet<Message>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (sheetContext) {
+          _unreadRoute = ModalRoute.of(sheetContext);
+          return SafeArea(
+            child: SizedBox(
+              height: MediaQuery.sizeOf(sheetContext).height * .65,
+              child: Column(children: [
+                Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text('Unread messages',
+                        style: Theme.of(context).textTheme.titleLarge)),
+                Expanded(
+                    child: ListView.builder(
+                  itemCount: messages.length,
+                  itemBuilder: (_, index) {
+                    final message = messages[index];
+                    final preview = MessageBody.plainText(
+                        text: message.text,
+                        markdown: message.markdown,
+                        html: message.html);
+                    return ListTile(
+                      leading: const Icon(Icons.mark_chat_unread_outlined),
+                      title: Text(preview.isEmpty ? 'Attachment' : preview,
+                          maxLines: 3, overflow: TextOverflow.ellipsis),
+                      subtitle: Text([
+                        message.personEmail ?? 'Message',
+                        if (message.parentId?.isNotEmpty == true) 'Reply',
+                        if (message.updated != null) 'Edited',
+                        if (message.created != null)
+                          '${_date(message.created!.toLocal())} ${_time(message.created!.toLocal())}',
+                      ].join(' · ')),
+                      onTap: () => Navigator.pop(sheetContext, message),
+                    );
+                  },
+                )),
+              ]),
+            ),
+          );
+        });
+    _unreadPickerOpen = false;
+    _unreadRoute = null;
+    if (!mounted ||
+        room != widget.roomId ||
+        generation != currentAccountGeneration ||
+        !identical(api, context.read<WebexApis>())) {
+      return;
+    }
+    if (selected != null) {
+      await _jumpToUnread(selected);
+    } else {
+      _scheduleRead();
+    }
+  }
+
+  Future<void> _jumpToUnread(Message selected) async {
+    final revision = ++_jumpRevision;
+    final room = widget.roomId;
+    final generation = currentAccountGeneration;
+    final api = context.read<WebexApis>();
+    bool current() =>
+        mounted &&
+        revision == _jumpRevision &&
+        room == widget.roomId &&
+        widget.isActive &&
+        generation == currentAccountGeneration &&
+        identical(api, context.read<WebexApis>());
+    setState(() => _jumpLoading = true);
+    try {
+      // Revalidate the selected version: a stale local preview is not proof
+      // that a message still exists or still belongs to this conversation.
+      final target = Message.fromJson(await api
+          .getMessage(selected.id, roomId: room)
+          .timeout(const Duration(seconds: 15)));
+      if (!current()) return;
+      if (target.id != selected.id || target.roomId != room) {
+        throw StateError('Message unavailable');
+      }
+      final parentId = target.parentId;
+      Message? parent;
+      if (parentId != null && parentId.isNotEmpty) {
+        for (final group in _threads.groups) {
+          if (group.id == parentId) parent = group.original;
+        }
+        parent ??= Message.fromJson(await api
+            .getMessage(parentId, roomId: room)
+            .timeout(const Duration(seconds: 15)));
+        if (!current()) return;
+        if (parent.id != parentId ||
+            parent.roomId != room ||
+            parent.parentId?.isNotEmpty == true) {
+          throw StateError('Original unavailable');
+        }
+      }
+      if (!mounted || !current()) return;
+      final anchor = _messageAnchors[target.id]?.currentContext ??
+          (parentId == null ? null : _messageAnchors[parentId]?.currentContext);
+      final state = context.read<MessagesBloc>().state;
+      final sameVersion = state is MessagesLoaded &&
+          state.messages.any((m) =>
+              m.id == target.id &&
+              jsonEncode(m.toJson()) == jsonEncode(target.toJson()));
+      if (anchor == null ||
+          !sameVersion ||
+          _submittedQuery != null ||
+          _contextMessages != null) {
+        // Bounded context injection materializes this exact parent + reply,
+        // without consuming normal room/reply pagination or guessing offsets
+        // for unbuilt lazy-list children. Returning restores the normal list.
+        _contextThreads?.dispose();
+        _contextThreads = MessageThreads(api: api, roomId: room)
+          ..addListener(_threadChanged);
+        _contextMessages = [if (parent != null) parent, target];
+        _contextThreads!.updateMessages(_contextMessages!);
+        if (parent != null) _contextThreads!.thread(parent.id).expanded = true;
+      } else if (parent != null) {
+        _threads.thread(parent.id).expanded = true;
+      }
+      setState(() {
+        _highlightedMessage = target.id;
+        _jumpLoading = false;
+        if (_submittedQuery != null) {
+          _restoreHistoryOnContextExit = true;
+          _submittedQuery = null;
+          _searchController.clear();
+          _searching = false;
+        }
+      });
+      if (_identityAccountGeneration != currentAccountGeneration) {
+        await _accountLoading;
+      }
+      if (!current()) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!current()) return;
+      final targetContext = _messageAnchors[target.id]?.currentContext;
+      if (targetContext == null || !targetContext.mounted) {
+        throw StateError('Message could not be displayed');
+      }
+      await Scrollable.ensureVisible(targetContext,
+          alignment: .5, duration: const Duration(milliseconds: 250));
+      if (current()) _scheduleRead();
+    } catch (_) {
+      if (!mounted || !current()) return;
+      setState(() => _jumpLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: const Text('Message unavailable. Please try again.'),
+          action: SnackBarAction(
+              label: 'Retry', onPressed: () => _jumpToUnread(selected))));
+    }
+  }
+
   AppBar _header() {
     final colors = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    final showBack = !widget.embedded || widget.onBack != null;
+    final hasUnread =
+        _unread?.unreadMessages(widget.roomId).isNotEmpty ?? false;
     return AppBar(
       automaticallyImplyLeading: false,
-      leading: widget.embedded
-          ? null
-          : IconButton(
+      leading: showBack
+          ? IconButton(
               tooltip: 'Back to messages',
               onPressed: widget.onBack ?? () => Navigator.maybePop(context),
-              icon: const Icon(Icons.arrow_back_outlined)),
-      titleSpacing: widget.embedded ? 20 : 0,
+              icon: const BackButtonIcon())
+          : null,
+      titleSpacing: showBack ? 0 : 20,
       title: Row(children: [
         Container(
             width: 36,
@@ -400,6 +744,11 @@ class _MessagesPageState extends State<MessagesPage>
         ])),
       ]),
       actions: [
+        if (!compact)
+          IconButton(
+              tooltip: 'Unread messages',
+              icon: const Icon(Icons.mark_chat_unread_outlined),
+              onPressed: hasUnread ? _showUnread : null),
         IconButton(
             tooltip: 'Search conversation',
             icon: const Icon(Icons.search),
@@ -407,6 +756,7 @@ class _MessagesPageState extends State<MessagesPage>
         PopupMenuButton<String>(
             tooltip: 'Conversation options',
             onSelected: (action) {
+              if (action == 'unread') _showUnread();
               if (action == 'refresh') _refresh();
               if (action == 'markdown') _toggleMarkdown();
               if (action == 'profile') {
@@ -423,6 +773,15 @@ class _MessagesPageState extends State<MessagesPage>
               }
             },
             itemBuilder: (_) => [
+                  if (compact)
+                    PopupMenuItem(
+                        value: 'unread',
+                        enabled: hasUnread,
+                        child: const Row(children: [
+                          Icon(Icons.mark_chat_unread_outlined, size: 20),
+                          SizedBox(width: 12),
+                          Text('Unread messages'),
+                        ])),
                   const PopupMenuItem(
                       value: 'refresh',
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -481,12 +840,14 @@ class _MessagesPageState extends State<MessagesPage>
                             tooltip: 'Clear search',
                             icon: const Icon(Icons.close),
                             onPressed: () {
+                              _clearTargetContext();
                               _searchController.clear();
                               _submittedQuery = null;
                               setState(() => _searching = false);
                               _refresh();
                             })),
                     onSubmitted: (query) {
+                      _clearTargetContext();
                       setState(() => _submittedQuery =
                           query.trim().isEmpty ? null : query.trim());
                       _refresh();
@@ -500,32 +861,70 @@ class _MessagesPageState extends State<MessagesPage>
   @override
   Widget build(BuildContext context) {
     if (_renderingGeneration != currentAccountGeneration) {
+      _clearTargetContext();
+      _renderedMessages.clear();
+      _messageAnchors.clear();
       _renderingGeneration = currentAccountGeneration;
+      _replyThreadId = null;
       _renderMarkdown = true;
       _account = null;
-      _verifiedAccountGeneration = null;
+      _identityAccountGeneration = null;
       _accountRequested = false;
       _accountError = false;
     }
     if (!_accountRequested) {
       _accountRequested = true;
-      _loadAccount();
+      _accountLoading = _loadAccount();
     }
     // Depend on route visibility, including a covering route being popped.
     ModalRoute.isCurrentOf(context);
-    _renderedMessages.clear();
     _renderedState = null;
     Constants().currentPageRoute =
         '${Constants().messagesPageRoute} ${widget.roomTitle}';
     return Scaffold(
         appBar: _header(),
         body: Column(children: [
+          if (_jumpLoading)
+            Row(children: [
+              const Expanded(child: LinearProgressIndicator()),
+              TextButton(
+                  onPressed: () => setState(() {
+                        _jumpRevision++;
+                        _jumpLoading = false;
+                      }),
+                  child: const Text('Cancel jump')),
+            ]),
+          if (_contextMessages != null)
+            Row(children: [
+              const SizedBox(width: 16),
+              const Expanded(child: Text('Message context')),
+              TextButton(
+                  onPressed: () {
+                    final restore = _restoreHistoryOnContextExit;
+                    setState(_clearTargetContext);
+                    if (restore) {
+                      context
+                          .read<MessagesBloc>()
+                          .add(LoadMessages(widget.roomId));
+                    }
+                  },
+                  child: const Text('Back to conversation')),
+            ]),
           Expanded(child: BlocBuilder<MessagesBloc, MessagesState>(
-              builder: (context, state) {
+              builder: (context, networkState) {
+            // A verified target can be displayed even if history is slow or
+            // unavailable. It must not depend on the unrelated history GET.
+            final state = _contextMessages != null &&
+                    networkState is! MessagesLoaded
+                ? MessagesLoaded(messages: _contextMessages!, hasMore: false)
+                : networkState;
+            if (state is MessagesSearchLoaded && _submittedQuery != null) {
+              return _searchResults(state);
+            }
             if (state is MessagesLoaded) {
-              // Do not paint provisional incoming bubbles before ownership is
-              // known, or acknowledge history that is not yet visible.
-              if (_verifiedAccountGeneration != currentAccountGeneration) {
+              // Unknown identity must not paint provisional incoming bubbles.
+              // A matching canonical account is already enough to classify.
+              if (_identityAccountGeneration != currentAccountGeneration) {
                 return Center(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
                   if (_accountError) ...[
@@ -546,11 +945,16 @@ class _MessagesPageState extends State<MessagesPage>
                   ],
                 ]));
               }
-              _renderedState = state;
+              _renderedState = networkState;
               _scheduleRead();
               WidgetsBinding.instance
                   .addPostFrameCallback((_) => _loadOlderIfNeeded());
               return Column(children: [
+                if (state.isRefreshing) const LinearProgressIndicator(),
+                if (state.refreshError != null)
+                  MaterialBanner(content: Text(state.refreshError!), actions: [
+                    TextButton(onPressed: _refresh, child: const Text('Retry')),
+                  ]),
                 if (state.deleteError != null)
                   MaterialBanner(
                     content: Text(state.deleteError!),
@@ -564,7 +968,8 @@ class _MessagesPageState extends State<MessagesPage>
                       ),
                     ],
                   ),
-                Expanded(child: _thread(state)),
+                Expanded(
+                    child: SizedBox(key: _viewportKey, child: _thread(state))),
               ]);
             }
             if (state is MessagesError) {
@@ -596,15 +1001,86 @@ class _MessagesPageState extends State<MessagesPage>
               key: ValueKey('composer-${widget.roomId}'),
               roomId: widget.roomId,
               roomTitle: widget.roomTitle,
+              parentId: _replyThreadId,
+              onCancelReply: () => setState(() => _replyThreadId = null),
               onSent: _refresh),
         ]));
   }
 
+  void _loadMoreSearchIfNeeded() {
+    if (!_searchScrollController.hasClients ||
+        _searchScrollController.position.extentAfter > 240 ||
+        _submittedQuery == null) {
+      return;
+    }
+    final state = context.read<MessagesBloc>().state;
+    if (state is MessagesSearchLoaded &&
+        state.hasMore &&
+        !state.isLoadingMore &&
+        !state.isSearching &&
+        state.paginationError == null) {
+      context.read<MessagesBloc>().add(const LoadMoreSearchMessages());
+    }
+  }
+
+  Widget _searchResults(MessagesSearchLoaded state) {
+    return Column(children: [
+      if (state.isSearching) const LinearProgressIndicator(),
+      Expanded(
+          child: ListView.builder(
+        key: ValueKey('message-search-${widget.roomId}-${state.query}'),
+        controller: _searchScrollController,
+        itemCount: state.messages.length + 1,
+        itemBuilder: (context, index) {
+          if (index == state.messages.length) {
+            return Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(children: [
+                  if (state.messages.isEmpty && !state.isSearching)
+                    const Text('No matching messages'),
+                  if (state.paginationError != null)
+                    Text(state.paginationError!),
+                  if (state.isLoadingMore)
+                    const CircularProgressIndicator()
+                  else if (state.hasMore && !state.isSearching)
+                    TextButton.icon(
+                        onPressed: () => context
+                            .read<MessagesBloc>()
+                            .add(const LoadMoreSearchMessages()),
+                        icon: const Icon(Icons.search),
+                        label: Text(state.paginationError == null
+                            ? 'Search older messages'
+                            : 'Retry search')),
+                ]));
+          }
+          final message = state.messages[index];
+          final created = message.created?.toLocal();
+          final preview = MessageBody.plainText(
+              text: message.text,
+              markdown: message.markdown,
+              html: message.html);
+          return ListTile(
+            key: ValueKey('message-search-result-${message.id}'),
+            leading: const Icon(Icons.chat_bubble_outline),
+            title: Text(preview.isNotEmpty ? preview : 'Attachment',
+                maxLines: 3, overflow: TextOverflow.ellipsis),
+            subtitle: Text([
+              if (message.personEmail != null) message.personEmail!,
+              if (created != null) '${_date(created)} ${_time(created)}'
+            ].join(' · ')),
+            onTap: () => _jumpToUnread(message),
+          );
+        },
+      )),
+    ]);
+  }
+
   Widget _thread(MessagesLoaded state) {
-    _threads.updateMessages(state.messages,
+    final threads = _displayThreads;
+    threads.updateMessages(_contextMessages ?? state.messages,
         deletedIds: state.deletedMessageIds);
-    final groups = _threads.groups;
-    if (state.messages.isEmpty) {
+    final groups = threads.groups;
+    if (groups.isEmpty) {
       return Center(
           child: Padding(
               padding: const EdgeInsets.all(24),
@@ -622,14 +1098,17 @@ class _MessagesPageState extends State<MessagesPage>
               ])));
     }
     return ListView.builder(
-        key: PageStorageKey('thread-${widget.roomId}'),
-        controller: _scrollController,
+        key: PageStorageKey(
+            'thread-${widget.roomId}-${_contextMessages != null ? 'context' : 'history'}'),
+        controller: _contextMessages != null
+            ? _contextScrollController
+            : _scrollController,
         reverse: true,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
         itemCount: groups.length + 1,
         itemBuilder: (context, index) {
           if (index == groups.length) {
-            return state.hasMore
+            return _contextMessages == null && state.hasMore
                 ? Center(
                     child: state.isLoadingMore
                         ? const Padding(
@@ -673,35 +1152,79 @@ class _MessagesPageState extends State<MessagesPage>
         });
   }
 
-  Widget _bubble(Message message) {
+  Widget _bubble(Message message, {Widget? metadataAction}) {
     _renderedMessages[message.id] = message;
     _scheduleRead();
     final own = _isOwn(message);
-    return _MessageBubble(
-        message: message,
-        renderMarkdown: _renderMarkdown,
-        isOwn: own,
-        senderName: own && _account?['displayName'] is String
-            ? Future.value(_account!['displayName'] as String)
-            : _getPersonDisplayName(message.personEmail),
-        onMenu: (details) => _messageMenu(message, details));
+    return AnimatedContainer(
+        key: _messageAnchors.putIfAbsent(message.id, () => GlobalKey()),
+        duration: const Duration(milliseconds: 200),
+        decoration: BoxDecoration(
+            color: _highlightedMessage == message.id
+                ? Theme.of(context)
+                    .colorScheme
+                    .primaryContainer
+                    .withValues(alpha: .55)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(12)),
+        child: KeyedSubtree(
+            key: _highlightedMessage == message.id
+                ? ValueKey('unread-target-${message.id}')
+                : null,
+            child: _MessageBubble(
+                message: message,
+                renderMarkdown: _renderMarkdown,
+                isOwn: own,
+                metadataAction: metadataAction,
+                senderName: own && _account?['displayName'] is String
+                    ? Future.value(_account!['displayName'] as String)
+                    : _getPersonDisplayName(message.personEmail),
+                onMenu: (details) => _messageMenu(message, details))));
+  }
+
+  ButtonStyle get _metadataActionStyle => TextButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      minimumSize: const Size(48, 48),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      textStyle: Theme.of(context).textTheme.labelSmall);
+
+  Widget _replyButton(String threadId) => TextButton(
+      key: ValueKey('reply-to-$threadId'),
+      style: _metadataActionStyle,
+      onPressed: () => setState(() => _replyThreadId = threadId),
+      child: const Text('Reply'));
+
+  Widget _threadToggle(MessageThreadGroup group) {
+    final thread = _displayThreads.thread(group.id);
+    return TextButton(
+        style: _metadataActionStyle,
+        onPressed: () {
+          if (thread.expanded && _replyThreadId == group.id) {
+            setState(() => _replyThreadId = null);
+          }
+          _displayThreads.open(group.id);
+        },
+        child: Text(thread.expanded ? 'Hide replies' : 'View replies'));
   }
 
   Widget _threadGroup(MessageThreadGroup group) {
-    final thread = _threads.thread(group.id);
+    final threads = _displayThreads;
+    final thread = threads.thread(group.id);
     if (group.original == null &&
         !thread.loadingParent &&
         thread.parentError == null) {
-      final threads = _threads;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && identical(threads, _threads)) {
+        if (mounted && identical(threads, _displayThreads)) {
           threads.loadParent(group.id);
         }
       });
     }
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (group.original != null)
-        _bubble(group.original!)
+        _bubble(group.original!,
+            metadataAction: thread.expanded || threads.hasThread(group.id)
+                ? _threadToggle(group)
+                : _replyButton(group.id))
       else
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
@@ -711,22 +1234,12 @@ class _MessagesPageState extends State<MessagesPage>
             const Expanded(child: Text('Original message unavailable')),
             if (thread.parentError != null)
               TextButton(
-                  onPressed: () => _threads.loadParent(group.id),
+                  onPressed: () => threads.loadParent(group.id),
                   child: const Text('Retry original')),
           ]),
         ),
-      if (thread.expanded || _threads.hasThread(group.id))
-        Align(
-            alignment: group.original != null && _isOwn(group.original!)
-                ? Alignment.centerRight
-                : Alignment.centerLeft,
-            child: TextButton.icon(
-              onPressed: () => _threads.open(group.id),
-              icon: Icon(
-                  thread.expanded ? Icons.expand_less : Icons.forum_outlined,
-                  size: 18),
-              label: Text(thread.expanded ? 'Hide replies' : 'View replies'),
-            )),
+      if (group.original == null)
+        Align(alignment: Alignment.centerLeft, child: _threadToggle(group)),
       if (thread.expanded)
         Padding(
           padding: const EdgeInsets.only(left: 24, bottom: 12),
@@ -756,7 +1269,7 @@ class _MessagesPageState extends State<MessagesPage>
                           child: TextButton(
                               onPressed: thread.loading
                                   ? null
-                                  : () => _threads.loadReplies(group.id,
+                                  : () => threads.loadReplies(group.id,
                                       more: thread.retryMore),
                               child: const Text('Retry replies'))),
                     ] else if (thread.nextLink != null)
@@ -765,14 +1278,24 @@ class _MessagesPageState extends State<MessagesPage>
                           child: TextButton(
                               onPressed: thread.loading
                                   ? null
-                                  : () => _threads.loadReplies(group.id,
-                                      more: true),
+                                  : () =>
+                                      threads.loadReplies(group.id, more: true),
                               child: const Text('Load older replies'))),
-                    for (final reply in group.replies) _bubble(reply),
+                    for (final reply in group.replies)
+                      _bubble(reply,
+                          metadataAction: reply.id == group.replies.last.id
+                              ? _replyButton(group.id)
+                              : null),
                   ],
                 )),
           ),
         ),
+      if (thread.expanded && group.replies.isEmpty)
+        Align(
+            alignment: group.original != null && _isOwn(group.original!)
+                ? Alignment.centerRight
+                : Alignment.centerLeft,
+            child: _replyButton(group.id)),
     ]);
   }
 }
@@ -787,11 +1310,13 @@ class _MessageBubble extends StatelessWidget {
   final bool renderMarkdown;
   final Future<String> senderName;
   final ValueChanged<LongPressStartDetails> onMenu;
+  final Widget? metadataAction;
   const _MessageBubble(
       {required this.message,
       required this.isOwn,
       required this.renderMarkdown,
       required this.senderName,
+      this.metadataAction,
       required this.onMenu});
 
   @override
@@ -809,7 +1334,7 @@ class _MessageBubble extends StatelessWidget {
         child: Align(
           alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
           child: Padding(
-              padding: const EdgeInsets.only(bottom: 20),
+              padding: const EdgeInsets.only(bottom: 12),
               child: GestureDetector(
                 onLongPressStart: onMenu,
                 onSecondaryTapDown: (details) => onMenu(LongPressStartDetails(
@@ -872,16 +1397,25 @@ class _MessageBubble extends StatelessWidget {
                                           top: body.isEmpty ? 0 : 10),
                                       child: MessageAttachments(files: files)),
                               ])),
-                      if (message.created != null)
+                      if (message.created != null || metadataAction != null)
                         Padding(
                             padding: const EdgeInsets.only(
                                 top: 6, left: 2, right: 2),
-                            child: Text(_time(message.created!.toLocal()),
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .labelSmall
-                                    ?.copyWith(
-                                        color: colors.onSurfaceVariant))),
+                            child:
+                                Row(mainAxisSize: MainAxisSize.min, children: [
+                              if (message.created != null)
+                                Text(_time(message.created!.toLocal()),
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                            color: colors.onSurfaceVariant)),
+                              if (metadataAction != null) ...[
+                                if (message.created != null)
+                                  const SizedBox(width: 4),
+                                metadataAction!,
+                              ],
+                            ])),
                     ]),
               )),
         ),

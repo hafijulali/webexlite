@@ -18,6 +18,11 @@ class MeetingsLoaded extends MeetingsState {
   final bool isLoadingMore;
   final String? nextLink;
   final String? paginationError;
+  final bool isRefreshing;
+  final bool isStale;
+  final bool isCurrentQuery;
+  final String? refreshError;
+  final int snapshotRevision;
 
   const MeetingsLoaded({
     required this.meetings,
@@ -25,6 +30,11 @@ class MeetingsLoaded extends MeetingsState {
     this.isLoadingMore = false,
     this.nextLink,
     this.paginationError,
+    this.isRefreshing = false,
+    this.isStale = false,
+    this.isCurrentQuery = true,
+    this.refreshError,
+    this.snapshotRevision = 0,
   });
 
   MeetingsLoaded copyWith({
@@ -33,19 +43,39 @@ class MeetingsLoaded extends MeetingsState {
     bool? isLoadingMore,
     String? nextLink,
     String? paginationError,
+    bool? isRefreshing,
+    bool? isStale,
+    bool? isCurrentQuery,
+    String? refreshError,
+    bool clearNextLink = false,
   }) {
     return MeetingsLoaded(
       meetings: meetings ?? this.meetings,
       hasMore: hasMore ?? this.hasMore,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
-      nextLink: nextLink ?? this.nextLink,
+      nextLink: clearNextLink ? null : nextLink ?? this.nextLink,
       paginationError: paginationError,
+      isRefreshing: isRefreshing ?? this.isRefreshing,
+      isStale: isStale ?? this.isStale,
+      isCurrentQuery: isCurrentQuery ?? this.isCurrentQuery,
+      refreshError: refreshError,
+      snapshotRevision: snapshotRevision,
     );
   }
 
   @override
-  List<Object?> get props =>
-      [meetings, hasMore, isLoadingMore, nextLink, paginationError];
+  List<Object?> get props => [
+        meetings,
+        hasMore,
+        isLoadingMore,
+        nextLink,
+        paginationError,
+        isRefreshing,
+        isStale,
+        isCurrentQuery,
+        refreshError,
+        snapshotRevision
+      ];
 }
 
 class MeetingsError extends MeetingsState {

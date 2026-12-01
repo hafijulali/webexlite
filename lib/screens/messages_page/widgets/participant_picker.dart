@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import '../../../core/services/room_participants.dart';
 
 class ParticipantPicker extends StatefulWidget {
@@ -8,6 +9,7 @@ class ParticipantPicker extends StatefulWidget {
   final bool failed;
   final ValueChanged<RoomParticipant> onPick;
   final VoidCallback onRetry;
+  final VoidCallback? onNearEnd;
   const ParticipantPicker(
       {super.key,
       required this.people,
@@ -15,7 +17,8 @@ class ParticipantPicker extends StatefulWidget {
       required this.loading,
       required this.failed,
       required this.onPick,
-      required this.onRetry});
+      required this.onRetry,
+      this.onNearEnd});
 
   @override
   State<ParticipantPicker> createState() => _ParticipantPickerState();
@@ -24,12 +27,14 @@ class ParticipantPicker extends StatefulWidget {
 class _ParticipantPickerState extends State<ParticipantPicker> {
   final _scroll = ScrollController();
   final _rows = <String, GlobalKey>{};
+  bool _userScrolling = false;
 
   @override
   void didUpdateWidget(covariant ParticipantPicker oldWidget) {
     super.didUpdateWidget(oldWidget);
     final ids = widget.people.map((person) => person.personId).toSet();
     _rows.removeWhere((id, _) => !ids.contains(id));
+    if (oldWidget.selected == widget.selected) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || widget.people.isEmpty) return;
       final index = widget.selected.clamp(0, widget.people.length - 1).toInt();
@@ -58,7 +63,7 @@ class _ParticipantPickerState extends State<ParticipantPicker> {
         clipBehavior: Clip.antiAlias,
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: height),
-          child: widget.loading
+          child: widget.loading && widget.people.isEmpty
               ? const Padding(
                   padding: EdgeInsets.all(12),
                   child: Row(children: [
@@ -69,7 +74,7 @@ class _ParticipantPickerState extends State<ParticipantPicker> {
                     SizedBox(width: 10),
                     Expanded(child: Text('Loading participants…'))
                   ]))
-              : widget.failed
+              : widget.failed && widget.people.isEmpty
                   ? SingleChildScrollView(
                       child: Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -85,18 +90,41 @@ class _ParticipantPickerState extends State<ParticipantPicker> {
                       ? const Padding(
                           padding: EdgeInsets.all(12),
                           child: Text('No matching participants'))
-                      : SingleChildScrollView(
-                          controller: _scroll,
-                          // At most 50 suggestions are built. Actual row geometry
-                          // handles both missing emails and enlarged font sizes.
-                          child:
-                              Column(mainAxisSize: MainAxisSize.min, children: [
-                            for (var index = 0;
-                                index < widget.people.length;
-                                index++)
-                              _row(context, index),
-                          ]),
-                        ),
+                      : NotificationListener<ScrollNotification>(
+                          onNotification: (notification) {
+                            if (notification is UserScrollNotification) {
+                              _userScrolling = notification.direction !=
+                                  ScrollDirection.idle;
+                            }
+                            if (notification is ScrollUpdateNotification &&
+                                (notification.dragDetails != null ||
+                                    _userScrolling) &&
+                                notification.metrics.extentAfter < 100) {
+                              widget.onNearEnd?.call();
+                            }
+                            if (notification is ScrollEndNotification) {
+                              _userScrolling = false;
+                            }
+                            return false;
+                          },
+                          child: SingleChildScrollView(
+                            controller: _scroll,
+                            // Buffered suggestions expand on user scroll. Row geometry
+                            // handles both missing emails and enlarged font sizes.
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (widget.failed)
+                                    TextButton(
+                                        onPressed: widget.onRetry,
+                                        child:
+                                            const Text('Retry participants')),
+                                  for (var index = 0;
+                                      index < widget.people.length;
+                                      index++)
+                                    _row(context, index),
+                                ]),
+                          )),
         ),
       ),
     );

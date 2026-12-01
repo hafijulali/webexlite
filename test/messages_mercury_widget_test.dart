@@ -15,6 +15,8 @@ import 'package:webexapis/realtime/mercury_client.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
+import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
+import 'package:webexlite/screens/messages_page/bloc/messages_state.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 
 class ControlledMercury implements MercuryClient {
@@ -36,6 +38,39 @@ class ControlledMercury implements MercuryClient {
 
   @override
   Future<void> sendMessage(Map<String, dynamic> message) async {}
+}
+
+class _HeldMessagesApi extends Fake implements WebexApis {
+  final responses = <Completer<Map<String, dynamic>>>[];
+  final rooms = <String>[];
+  int active = 0;
+  int peak = 0;
+
+  @override
+  Future<Map<String, dynamic>> getMessages(
+      {int max = 10, String roomId = '', String? before, String? after}) async {
+    active++;
+    if (active > peak) peak = active;
+    final response = Completer<Map<String, dynamic>>();
+    responses.add(response);
+    rooms.add(roomId);
+    try {
+      return await response.future;
+    } finally {
+      active--;
+    }
+  }
+}
+
+class _NavigatingMessagesBloc extends MessagesBloc {
+  _NavigatingMessagesBloc({required super.webexApis, required this.navigate});
+  final MessagesEvent navigate;
+
+  @override
+  void onTransition(Transition<MessagesEvent, MessagesState> transition) {
+    super.onTransition(transition);
+    if (transition.nextState is MessagesError) add(navigate);
+  }
 }
 
 void main() {
@@ -155,6 +190,164 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  test('forced message refresh burst has one request and one trailing refresh',
+      () async {
+    final controlled = _HeldMessagesApi();
+    final bloc = MessagesBloc(webexApis: controlled);
+    try {
+      bloc.add(LoadMessages(roomId));
+      await Future<void>.delayed(Duration.zero);
+      expect(controlled.responses, hasLength(1));
+      // These are the forced events emitted by the page's Mercury listener.
+      for (var i = 0; i < 20; i++) {
+        bloc.add(LoadMessages(roomId, forceRefresh: true));
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(controlled.responses, hasLength(1));
+      expect(controlled.peak, 1);
+      final firstLoaded = bloc.stream.firstWhere(
+          (state) => state is MessagesLoaded && !state.isRefreshing);
+      controlled.responses.first.complete({'items': []});
+      await firstLoaded;
+      await Future<void>.delayed(Duration.zero);
+      expect(controlled.responses, hasLength(2));
+      controlled.responses.last.complete({
+        'items': [
+          {
+            'id': 'latest',
+            'roomId': roomId,
+            'roomType': 'group',
+            'text': 'Latest after burst',
+            'created': '2026-11-28T06:00:00Z',
+          }
+        ]
+      });
+      await bloc.stream.firstWhere((state) =>
+          state is MessagesLoaded &&
+          !state.isRefreshing &&
+          state.messages.any((m) => m.id == 'latest'));
+      expect(controlled.responses, hasLength(2));
+      expect(controlled.peak, 1);
+      expect(
+          (app.messagesDatabase!.get(roomId) as List).single['id'], 'latest');
+    } finally {
+      for (final response in controlled.responses) {
+        if (!response.isCompleted) response.complete({'items': []});
+      }
+      await bloc.close();
+    }
+  });
+
+  test('failed refresh retains cache and still drains its dirty refresh',
+      () async {
+    await app.messagesDatabase!.put(roomId, [
+      {
+        'id': 'cached',
+        'roomId': roomId,
+        'roomType': 'group',
+        'text': 'Cached message',
+      }
+    ]);
+    final controlled = _HeldMessagesApi();
+    final bloc = MessagesBloc(webexApis: controlled);
+    try {
+      bloc.add(LoadMessages(roomId));
+      await Future<void>.delayed(Duration.zero);
+      bloc.add(LoadMessages(roomId, forceRefresh: true));
+      await Future<void>.delayed(Duration.zero);
+      final failed =
+          bloc.stream.firstWhere((s) => s is MessagesLoaded && !s.isRefreshing);
+      controlled.responses.first.completeError(StateError('offline'));
+      await failed;
+      await Future<void>.delayed(Duration.zero);
+      expect(controlled.responses, hasLength(2));
+      expect((bloc.state as MessagesLoaded).messages.single.id, 'cached');
+      expect(controlled.peak, 1);
+    } finally {
+      for (final response in controlled.responses) {
+        if (!response.isCompleted) response.complete({'items': []});
+      }
+      await bloc.close();
+    }
+  });
+
+  for (final action in ['search', 'room', 'account', 'close']) {
+    test('$action supersession discards the old room dirty refresh', () async {
+      final generation = app.currentAccountGeneration;
+      final controlled = _HeldMessagesApi();
+      final bloc = MessagesBloc(webexApis: controlled);
+      Future<void>? closing;
+      try {
+        bloc.add(LoadMessages(roomId));
+        await Future<void>.delayed(Duration.zero);
+        bloc.add(LoadMessages(roomId, forceRefresh: true));
+        await Future<void>.delayed(Duration.zero);
+        switch (action) {
+          case 'search':
+            bloc.add(SearchMessages(roomId: roomId, query: 'needle'));
+          case 'room':
+            bloc.add(const LoadMessages('other-room'));
+          case 'account':
+            ++app.currentAccountGeneration;
+          case 'close':
+            closing = bloc.close();
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(controlled.responses,
+            hasLength(action == 'search' || action == 'room' ? 2 : 1));
+        controlled.responses.first.complete({'items': []});
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(controlled.responses,
+            hasLength(action == 'search' || action == 'room' ? 2 : 1),
+            reason: 'An obsolete load must not schedule its dirty follow-up.');
+        if (action == 'room') {
+          // The old finalizer must not erase the newer room's active token.
+          bloc.add(const LoadMessages('other-room', forceRefresh: true));
+          await Future<void>.delayed(Duration.zero);
+          expect(controlled.rooms, [roomId, 'other-room']);
+        }
+        expect(app.messagesDatabase!.get(roomId), isNull);
+      } finally {
+        for (final response in controlled.responses) {
+          if (!response.isCompleted) response.complete({'items': []});
+        }
+        await (closing ?? bloc.close());
+        app.currentAccountGeneration = generation;
+      }
+    });
+  }
+
+  for (final search in [false, true]) {
+    test(
+        'queued ${search ? 'search' : 'room'} beats a failed load trailing refresh',
+        () async {
+      final controlled = _HeldMessagesApi();
+      final bloc = _NavigatingMessagesBloc(
+          webexApis: controlled,
+          navigate: search
+              ? SearchMessages(roomId: roomId, query: 'needle')
+              : const LoadMessages('other-room'));
+      try {
+        bloc.add(LoadMessages(roomId));
+        await Future<void>.delayed(Duration.zero);
+        bloc.add(LoadMessages(roomId, forceRefresh: true));
+        await Future<void>.delayed(Duration.zero);
+        controlled.responses.first.completeError(StateError('offline'));
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(controlled.rooms, [roomId, search ? roomId : 'other-room'],
+            reason:
+                'An enqueued trailing refresh must recheck its generation.');
+      } finally {
+        for (final response in controlled.responses) {
+          if (!response.isCompleted) response.complete({'items': []});
+        }
+        await bloc.close();
+      }
+    });
+  }
+
   testWidgets('Mercury invalidates only its room and stops after page disposal',
       (tester) async {
     await tester.runAsync(() async {
@@ -224,7 +417,8 @@ void main() {
     });
   });
 
-  testWidgets('overlapping Mercury refreshes cannot restore an older response',
+  testWidgets(
+      'queued Mercury refresh fetches the newest snapshot after a burst',
       (tester) async {
     await tester.runAsync(() async {
       holdSecondResponse = Completer<void>();
@@ -265,11 +459,14 @@ void main() {
         await pumpUntil(() => requests.length == 2);
         // A second event arrives while the older snapshot is still in flight.
         mercury.events.add(activity('room-123'));
+        await tester.pump();
+        expect(requests, hasLength(2),
+            reason: 'The same-room signal must not overlap the held request.');
+        holdSecondResponse!.complete();
+        await secondResponseFinished!.future;
         await pumpUntil(
             () => find.text('Newest REST message').evaluate().isNotEmpty);
         expect(requests, hasLength(3));
-        holdSecondResponse!.complete();
-        await secondResponseFinished!.future;
         for (var i = 0; i < 10; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 10));
           await tester.pump();

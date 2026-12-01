@@ -95,142 +95,186 @@ class _CallsPageState extends State<CallsPage> {
             ),
           );
         } else if (state is CallsLoaded) {
-          if (state.calls.isEmpty) {
-            return Center(
-              child: Card(
-                margin: const EdgeInsets.all(32),
-                child: InkWell(
-                  onTap: widget.onGoToFirstPage,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .primary
-                                .withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(12),
+          return LayoutBuilder(
+              builder: (context, constraints) => Column(children: [
+                    if (state.isRefreshing) const LinearProgressIndicator(),
+                    if (state.isStale || state.refreshError != null)
+                      ConstrainedBox(
+                          constraints: BoxConstraints(
+                              maxHeight: constraints.maxHeight * .4),
+                          child: SingleChildScrollView(
+                              child: Column(children: [
+                            if (state.isStale)
+                              const Padding(
+                                  padding: EdgeInsets.all(8),
+                                  child: Text(
+                                      'Showing saved call history. It may be out of date.')),
+                            if (state.refreshError != null)
+                              Padding(
+                                  padding: const EdgeInsets.all(8),
+                                  child: Column(children: [
+                                    Text(state.refreshError!),
+                                    TextButton(
+                                        onPressed: () => context
+                                            .read<CallsBloc>()
+                                            .add(const LoadCalls(
+                                                forceRefresh: true)),
+                                        child: Text(state.refreshRetryLabel)),
+                                  ])),
+                          ]))),
+                    Expanded(child: Builder(builder: (context) {
+                      if (state.calls.isEmpty) {
+                        return Center(
+                          child: Card(
+                            margin: const EdgeInsets.all(32),
+                            child: InkWell(
+                              onTap: widget.onGoToFirstPage,
+                              borderRadius: BorderRadius.circular(12),
+                              child: Padding(
+                                padding: const EdgeInsets.all(32),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.all(12),
+                                      decoration: BoxDecoration(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .primary
+                                            .withValues(alpha: 0.1),
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      child: Icon(
+                                        Icons.call,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .primary,
+                                        size: 32,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 16),
+                                    Text(
+                                      'No recent calls',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'No recent Webex Calling history was returned.',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.copyWith(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .onSurface
+                                                .withValues(alpha: 0.7),
+                                          ),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ),
-                          child: Icon(
-                            Icons.call,
-                            color: Theme.of(context).colorScheme.primary,
-                            size: 32,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'No recent calls',
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'No recent Webex Calling history was returned.',
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.7),
-                                  ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }
+                        );
+                      }
 
-          return PackerCardList<Call>(
-            items: state.calls,
-            hasMore: false,
-            itemBuilder: (call) {
-              final timeString = formatDateTime(call.created);
-              final party = call.privacyEnabled
-                  ? 'Private caller'
-                  : call.name?.trim().isNotEmpty == true
-                      ? call.name!
-                      : call.number?.trim().isNotEmpty == true
-                          ? call.number!
-                          : call.personEmail ?? 'Unknown caller';
-              final kind = switch (call.type) {
-                'placed' => 'Outgoing call',
-                'received' => 'Incoming call',
-                'missed' => 'Missed call',
-                _ => call.status ?? 'Call',
-              };
+                      return PackerCardList<Call>(
+                        items: state.calls,
+                        hasMore: false,
+                        itemBuilder: (call) {
+                          final timeString = formatDateTime(call.created);
+                          final party = call.privacyEnabled
+                              ? 'Private caller'
+                              : call.name?.trim().isNotEmpty == true
+                                  ? call.name!
+                                  : call.number?.trim().isNotEmpty == true
+                                      ? call.number!
+                                      : call.personEmail ?? 'Unknown caller';
+                          final kind = switch (call.type) {
+                            'placed' => 'Outgoing call',
+                            'received' => 'Incoming call',
+                            'missed' => 'Missed call',
+                            _ => call.status ?? 'Call',
+                          };
 
-              return Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context)
-                          .colorScheme
-                          .primary
-                          .withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      call.type == 'missed'
-                          ? Icons.call_missed
-                          : call.direction == 'inbound'
-                              ? Icons.call_received
-                              : Icons.call_made,
-                      color: call.type == 'missed'
-                          ? Theme.of(context).colorScheme.error
-                          : Theme.of(context).colorScheme.primary,
-                      size: 24,
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          party,
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 4),
-                        if (!call.privacyEnabled &&
-                            call.number?.isNotEmpty == true &&
-                            call.number != party)
-                          Text(call.number!,
-                              style: Theme.of(context).textTheme.bodySmall),
-                        Text(
-                          kind,
-                          style:
-                              Theme.of(context).textTheme.bodySmall?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.7),
-                                  ),
-                        ),
-                        Text(timeString,
-                            style: Theme.of(context).textTheme.bodySmall),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-            },
-          );
+                          return Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .primary
+                                      .withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  call.type == 'missed'
+                                      ? Icons.call_missed
+                                      : call.direction == 'inbound'
+                                          ? Icons.call_received
+                                          : Icons.call_made,
+                                  color: call.type == 'missed'
+                                      ? Theme.of(context).colorScheme.error
+                                      : Theme.of(context).colorScheme.primary,
+                                  size: 24,
+                                ),
+                              ),
+                              const SizedBox(width: 16),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      party,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    if (!call.privacyEnabled &&
+                                        call.number?.isNotEmpty == true &&
+                                        call.number != party)
+                                      Text(call.number!,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall),
+                                    Text(
+                                      kind,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .onSurface
+                                                .withValues(alpha: 0.7),
+                                          ),
+                                    ),
+                                    Text(timeString,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      );
+                    })),
+                  ]));
         }
 
         return const SizedBox.shrink();

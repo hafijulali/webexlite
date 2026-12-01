@@ -93,8 +93,8 @@ void main() {
   });
 
   Future<void> load({bool more = false}) async {
-    final ready = bloc.stream
-        .firstWhere((state) => state is MessagesLoaded && !state.isLoadingMore);
+    final ready = bloc.stream.firstWhere((state) =>
+        state is MessagesLoaded && !state.isLoadingMore && !state.isRefreshing);
     bloc.add(more ? const LoadMoreMessages() : const LoadMessages('room'));
     await ready.timeout(const Duration(seconds: 2));
   }
@@ -176,7 +176,7 @@ void main() {
     await bloc.close();
     bloc = MessagesBloc(webexApis: api);
     await load();
-    expect(api.loads, 1);
+    expect(api.loads, 2);
     expect((bloc.state as MessagesLoaded).hasMore, isTrue);
     await load(more: true);
     expect((bloc.state as MessagesLoaded).messages, hasLength(55));

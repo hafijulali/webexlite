@@ -59,6 +59,7 @@ class AccountCoordinator extends ChangeNotifier {
   final Future<void> Function()? cancelPendingOAuth;
   final DateTime Function() _now;
   WebexServiceSession? _session;
+  Future<void> Function()? _stopLegacySession;
   AccountContext? _context;
   bool _busy = false, _legacyMode = false, _closed = false;
   bool _reconcileScheduled = false, _transition = false;
@@ -173,6 +174,32 @@ class AccountCoordinator extends ChangeNotifier {
         }
       });
 
+  /// Explicit compatibility entry; raw credential watchers cannot use this gate.
+  Future<T> runLegacySession<T>(
+          Future<T> Function(bool Function() ownsSession) activate,
+          {required bool Function() canActivate,
+          required Future<void> Function() stop}) =>
+      _operation(() async {
+        bool ownsSession() =>
+            !_closed &&
+            _legacyMode &&
+            accounts.isEmpty &&
+            activeUid == null &&
+            _context == null &&
+            canActivate();
+        _checkAuthority(ownsSession);
+        _setTransition(true);
+        try {
+          final result = await activate(ownsSession);
+          _checkAuthority(ownsSession);
+          _stopLegacySession = stop;
+          return result;
+        } catch (_) {
+          await stop();
+          rethrow;
+        }
+      });
+
   Future<void> switchTo(String uid) => _operation(() async {
         await cancelPendingOAuth?.call();
         await _resolveLegacy();
@@ -214,10 +241,13 @@ class AccountCoordinator extends ChangeNotifier {
     ++_epoch;
     final previous = _session;
     _session = null;
+    final stopLegacy = _stopLegacySession;
+    _stopLegacySession = null;
     try {
       _publish(null);
       await awaitUiDisposed?.call();
     } finally {
+      await stopLegacy?.call();
       await previous?.update(null);
     }
   }
@@ -413,6 +443,8 @@ class AccountCoordinator extends ChangeNotifier {
       _publish(null);
     } finally {
       try {
+        await _stopLegacySession?.call();
+        _stopLegacySession = null;
         await _session?.update(null);
       } finally {
         _session = null;

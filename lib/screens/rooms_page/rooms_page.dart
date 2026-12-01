@@ -34,11 +34,13 @@ class RoomsPage extends StatefulWidget {
       this.notificationPreferences,
       this.accountId,
       this.sectionId,
+      this.unreadOnly = false,
       this.favoritesOnly = false});
 
   final ValueChanged<Room>? onRoomSelected;
   final String? selectedRoomId;
   final bool favoritesOnly;
+  final bool unreadOnly;
   final String? sectionId;
   final ChatNotificationPreferences? notificationPreferences;
   final String? accountId;
@@ -156,6 +158,7 @@ class _RoomsPageState extends State<RoomsPage> {
         onRoomSelected: widget.onRoomSelected,
         selectedRoomId: widget.selectedRoomId,
         favoritesOnly: widget.favoritesOnly,
+        unreadOnly: widget.unreadOnly,
         sectionId: widget.sectionId,
         scrollController: _scrollController,
         notificationPreferences: _notificationPreferences,
@@ -171,6 +174,7 @@ class _RoomsList extends StatelessWidget {
       {this.onRoomSelected,
       this.selectedRoomId,
       required this.favoritesOnly,
+      required this.unreadOnly,
       required this.sectionId,
       required this.notificationPreferences,
       required this.notificationAccountId,
@@ -183,6 +187,7 @@ class _RoomsList extends StatelessWidget {
   final ValueChanged<Room>? onRoomSelected;
   final String? selectedRoomId;
   final bool favoritesOnly;
+  final bool unreadOnly;
   final String? sectionId;
 
   Future<void> _chooseSection(
@@ -420,29 +425,44 @@ class _RoomsList extends StatelessWidget {
                   ? selected?.rooms ?? <Room>[]
                   : favoritesOnly
                       ? _savedFavorites()
-                      : state.rooms;
+                      : [
+                          ...state.rooms,
+                          if (unreadOnly) ...[
+                            ..._savedFavorites(),
+                            ...sections.expand((section) => section.rooms),
+                          ],
+                        ];
               final seen = <String>{};
               final hasMore =
                   sectionId == null && !favoritesOnly && state.hasMore;
               final rooms = source
                   .where((room) =>
                       seen.add(room.id) &&
+                      (!unreadOnly || (unread?.hasUnread(room.id) ?? false)) &&
                       !(blockDatabase?.containsKey(room.id) ?? false))
                   .toList();
               if (rooms.isEmpty && !hasMore) {
                 return _empty(
                     context,
-                    favoritesOnly ? Icons.star_border : Icons.forum_outlined,
+                    unreadOnly
+                        ? Icons.mark_chat_unread_outlined
+                        : favoritesOnly
+                            ? Icons.star_border
+                            : Icons.forum_outlined,
                     sectionId != null
                         ? 'No chats in this section'
-                        : favoritesOnly
-                            ? 'No favorites yet'
-                            : 'No spaces yet',
+                        : unreadOnly
+                            ? 'No unread chats'
+                            : favoritesOnly
+                                ? 'No favorites yet'
+                                : 'No spaces yet',
                     sectionId != null
                         ? 'Right-click or long-press a chat in All to add it to a section.'
-                        : favoritesOnly
-                            ? 'Right-click or long-press a space to add it to favorites.'
-                            : 'Your Webex conversations will appear here.');
+                        : unreadOnly
+                            ? 'Chats with new incoming messages will appear here.'
+                            : favoritesOnly
+                                ? 'Right-click or long-press a space to add it to favorites.'
+                                : 'Your Webex conversations will appear here.');
               }
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),

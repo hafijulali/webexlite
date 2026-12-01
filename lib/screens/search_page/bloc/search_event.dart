@@ -20,6 +20,10 @@ class LoadRecentSearches extends SearchEvent {
   const LoadRecentSearches();
 }
 
+class LoadMoreSearchResults extends SearchEvent {
+  const LoadMoreSearchResults();
+}
+
 class ClearRecentSearches extends SearchEvent {
   const ClearRecentSearches();
 }

@@ -5,9 +5,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/services/database_backup_app.dart';
+import '../../core/services/database_backup_export.dart';
 import '../../init.dart' as app;
 
-enum DatabaseBackupAction { export, import }
+enum DatabaseBackupAction { export, import, exportJson }
 
 Future<void> showDatabaseBackupDialog(BuildContext context,
         {DatabaseBackupOperations? operations,
@@ -37,9 +38,10 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
   static const _importUnavailable =
       'Import is temporarily unavailable. Try again when the database is ready.';
   bool _busy = false;
-  bool _confirming = false;
   String? _message;
   FilePicker get _picker => widget.picker ?? FilePicker.platform;
+  bool get _jsonExport =>
+      widget.initialAction == DatabaseBackupAction.exportJson;
 
   @override
   void initState() {
@@ -51,34 +53,10 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
     }
   }
 
-  Future<bool> _confirm(String title, String message, String action) async {
-    setState(() => _confirming = true);
-    try {
-      return await showDialog<bool>(
-              context: context,
-              barrierDismissible: false,
-              builder: (context) => AlertDialog(
-                      scrollable: true,
-                      title: Text(title),
-                      content: Text(message),
-                      actions: [
-                        TextButton(
-                            onPressed: () => Navigator.pop(context, false),
-                            child: const Text('Cancel')),
-                        FilledButton(
-                            onPressed: () => Navigator.pop(context, true),
-                            child: Text(action)),
-                      ])) ??
-          false;
-    } finally {
-      if (mounted) setState(() => _confirming = false);
-    }
-  }
-
   Future<void> _run(DatabaseBackupAction action) async {
     if (_busy) return;
-    if (action == DatabaseBackupAction.export &&
-        app.databaseRestoreNeedsRecovery) {
+    final exporting = action != DatabaseBackupAction.import;
+    if (exporting && app.databaseRestoreNeedsRecovery) {
       setState(() => _message = 'Import a complete backup to recover the app.');
       return;
     }
@@ -90,15 +68,21 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
       _busy = true;
       _message = null;
     });
+    var restoring = false;
     try {
-      if (action == DatabaseBackupAction.export) {
-        final bytes = await widget.operations.exportBackup();
+      if (exporting) {
+        final backup = await widget.operations.exportBackup();
         if (!mounted) return;
+        final bytes = action == DatabaseBackupAction.exportJson
+            ? const DatabaseBackupExporter().encodeJsonFilesFromBackup(backup)
+            : backup;
         final stamp =
             DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
         final path = await _picker.saveFile(
-            dialogTitle: 'Save WebexLite backup',
-            fileName: 'webexlite-backup-$stamp.zip',
+            dialogTitle: _jsonExport
+                ? 'Save WebexLite JSON export'
+                : 'Save WebexLite backup',
+            fileName: 'webexlite-${_jsonExport ? 'json' : 'backup'}-$stamp.zip',
             type: FileType.custom,
             allowedExtensions: ['zip'],
             bytes: bytes);
@@ -141,30 +125,26 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
           bytes = data.takeBytes();
         }
         final snapshot = widget.operations.inspectBackup(bytes);
-        if (!mounted) return;
-        final records =
-            snapshot.values.fold<int>(0, (sum, box) => sum + box.length);
-        if (!await _confirm(
-            'Replace local database?',
-            '${snapshot.length} databases · $records records.\n\n'
-                'Replace current local data with this backup?',
-            'Replace data')) {
-          return;
-        }
         if (!mounted || !widget.operations.canImport) return;
+        restoring = true;
         await widget.operations.restoreBackup(snapshot);
         if (mounted) setState(() => _message = 'Database restored.');
       }
     } on FormatException {
       if (mounted) {
-        setState(() => _message =
-            'Could not read this backup. Choose a valid WebexLite ZIP.');
+        setState(() => _message = exporting
+            ? 'Could not export the database. Try again.'
+            : restoring
+                ? 'Restore could not finish. Keep your backup and restart the app before trying again.'
+                : 'Could not read this backup. Choose a valid WebexLite ZIP.');
       }
     } catch (_) {
       if (mounted) {
-        setState(() => _message = action == DatabaseBackupAction.export
+        setState(() => _message = exporting
             ? 'Could not export the database. Try again.'
-            : 'Restore could not finish. Keep your backup and restart the app before trying again.');
+            : restoring
+                ? 'Restore could not finish. Keep your backup and restart the app before trying again.'
+                : 'Could not read the selected file. Try selecting it again.');
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -175,36 +155,44 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
   Widget build(BuildContext context) => PopScope(
       canPop: !_busy,
       child: AlertDialog(
-          title: const Text('Database backup'),
+          title: Text(
+              _jsonExport ? 'Export databases to JSON' : 'Database backup'),
           content: SizedBox(
               width: 400,
               child: SingleChildScrollView(
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Text(app.databaseRestoreNeedsRecovery
                     ? 'Import a complete backup to recover the app.'
-                    : 'Export or restore your saved app databases.'),
+                    : _jsonExport
+                        ? 'Save all app databases as JSON files in one ZIP.'
+                        : 'Export or restore your saved app databases.'),
                 const SizedBox(height: 20),
                 if (!app.databaseRestoreNeedsRecovery) ...[
                   FilledButton.icon(
                       onPressed: _busy
                           ? null
-                          : () => _run(DatabaseBackupAction.export),
+                          : () => _run(_jsonExport
+                              ? DatabaseBackupAction.exportJson
+                              : DatabaseBackupAction.export),
                       icon: const Icon(Icons.upload_file_outlined),
-                      label: const Text('Export ZIP')),
+                      label:
+                          Text(_jsonExport ? 'Export JSON ZIP' : 'Export ZIP')),
                   const SizedBox(height: 12),
                 ],
-                OutlinedButton.icon(
-                    onPressed: _busy || !widget.operations.canImport
-                        ? null
-                        : () => _run(DatabaseBackupAction.import),
-                    icon: const Icon(Icons.file_download_outlined),
-                    label: const Text('Import ZIP')),
-                if (!widget.operations.canImport &&
+                if (!_jsonExport)
+                  OutlinedButton.icon(
+                      onPressed: _busy || !widget.operations.canImport
+                          ? null
+                          : () => _run(DatabaseBackupAction.import),
+                      icon: const Icon(Icons.file_download_outlined),
+                      label: const Text('Import ZIP')),
+                if (!_jsonExport &&
+                    !widget.operations.canImport &&
                     _message != _importUnavailable)
                   const Padding(
                       padding: EdgeInsets.only(top: 12),
                       child: Text(_importUnavailable)),
-                if (_busy && !_confirming)
+                if (_busy)
                   const Padding(
                       padding: EdgeInsets.only(top: 16),
                       child: LinearProgressIndicator()),

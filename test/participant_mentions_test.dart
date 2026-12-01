@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
@@ -86,6 +89,24 @@ class _MentionApi implements WebexApis {
       throw UnsupportedError('${invocation.memberName}');
 }
 
+// Widget tests use fake async; normal service tests below cover real Hive IO.
+class _MemoryPreferences implements Box<dynamic> {
+  final _values = <dynamic, dynamic>{};
+  @override
+  bool get isOpen => true;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      _values[key] ?? defaultValue;
+  @override
+  Future<void> put(dynamic key, dynamic value) async {
+    _values[key] = value;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName}');
+}
+
 Finder get _draft => find.byKey(const ValueKey('message-draft'));
 TextEditingController _controller(WidgetTester tester) =>
     tester.widget<TextField>(_draft).controller!;
@@ -126,6 +147,467 @@ void main() {
   late int generation;
   setUp(() => generation = app.currentAccountGeneration);
   tearDown(() => app.currentAccountGeneration = generation);
+
+  group('room roster DB cache', () {
+    late Directory directory;
+    late Box<dynamic> box;
+    late Box<dynamic>? previous;
+    setUp(() async {
+      directory = await Directory.systemTemp.createTemp('room-roster-');
+      Hive.init(directory.path);
+      box = await Hive.openBox<dynamic>('account-a');
+      previous = app.accountPreferencesDatabase;
+      app.accountPreferencesDatabase = box;
+    });
+    tearDown(() async {
+      app.accountPreferencesDatabase = previous;
+      await Hive.close();
+      await directory.delete(recursive: true);
+    });
+
+    test('hit preserves fetched time and expires at exactly eight hours',
+        () async {
+      final api = _MentionApi();
+      var now = DateTime.utc(2026, 12, 1);
+      final first = RoomParticipants(api, now: () => now);
+      await first.load('room-a', isCurrent: () => true);
+      final fetchedAt = first.fetchedAt;
+      now = now.add(const Duration(hours: 7, minutes: 59));
+      final hit = RoomParticipants(api, now: () => now);
+      await hit.load('room-a', isCurrent: () => true);
+      expect(hit.fetchedAt, fetchedAt);
+      expect(api.apiClient.requests, hasLength(1));
+      now = now.add(const Duration(minutes: 1));
+      await RoomParticipants(api, now: () => now)
+          .load('room-a', isCurrent: () => true);
+      expect(api.apiClient.requests, hasLength(2));
+    });
+
+    test('rooms and preference boxes isolate complete empty rosters', () async {
+      final api = _MentionApi();
+      api.apiClient.members = [];
+      Future<List<RoomParticipant>> load(String room) =>
+          RoomParticipants(api).load(room, isCurrent: () => true);
+      await load('room-a');
+      expect(await load('room-a'), isEmpty);
+      await load('room-b');
+      app.accountPreferencesDatabase = await Hive.openBox<dynamic>('account-b');
+      await load('room-a');
+      expect(api.apiClient.requests, hasLength(3));
+    });
+
+    test('malformed future and expired records are misses', () async {
+      final api = _MentionApi();
+      final now = DateTime.utc(2026, 12, 1);
+      for (final record in [
+        'bad',
+        {
+          'fetchedAt':
+              now.add(const Duration(seconds: 1)).millisecondsSinceEpoch,
+          'people': []
+        },
+        {
+          'fetchedAt':
+              now.subtract(const Duration(hours: 8)).millisecondsSinceEpoch,
+          'people': []
+        },
+        {
+          'fetchedAt': now.millisecondsSinceEpoch,
+          'people': [
+            {'personId': '<bad>', 'name': 'Bad', 'email': ''}
+          ]
+        },
+      ]) {
+        await box.put('roomParticipants.v1', {'room-a': record});
+        expect(
+            await RoomParticipants(api, now: () => now)
+                .load('room-a', isCurrent: () => true),
+            hasLength(2));
+      }
+      expect(api.apiClient.requests, hasLength(4));
+    });
+
+    test('duplicate cached participant IDs trigger safe network repair',
+        () async {
+      final api = _MentionApi();
+      await box.put('roomParticipants.v1', {
+        'room-a': {
+          'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+          'people': [
+            for (var i = 0; i < 2; i++)
+              {
+                'personId': _aliceId,
+                'name': 'Alice $i',
+                'email': 'alice@example.com'
+              }
+          ]
+        }
+      });
+      final roster =
+          await RoomParticipants(api).load('room-a', isCurrent: () => true);
+      expect(roster.map((person) => person.personId).toSet(), hasLength(2));
+      expect(api.apiClient.requests, hasLength(1));
+    });
+
+    test('out of range cached timestamp falls back to network', () async {
+      final api = _MentionApi();
+      await box.put('roomParticipants.v1', {
+        'room-a': {'fetchedAt': -8640000000000001, 'people': []}
+      });
+      expect(await RoomParticipants(api).load('room-a', isCurrent: () => true),
+          hasLength(2));
+      expect(api.apiClient.requests, hasLength(1));
+    });
+
+    test('stale provided API cannot read or write published account roster',
+        () async {
+      final stale = _MentionApi();
+      final active = _MentionApi();
+      final previous = app.activeWebexApi.value;
+      app.activeWebexApi.value = active;
+      addTearDown(() => app.activeWebexApi.value = previous);
+      await RoomParticipants(active).load('room-a', isCurrent: () => true);
+      final before = box.get('roomParticipants.v1');
+      await expectLater(
+          RoomParticipants(stale).load('room-a', isCurrent: () => true),
+          throwsStateError);
+      await expectLater(
+          RoomParticipants(stale).load('room-b', isCurrent: () => true),
+          throwsStateError);
+      expect(stale.apiClient.requests, isEmpty);
+      expect(box.get('roomParticipants.v1'), before);
+    });
+
+    test('failed pagination never saves a partial roster', () async {
+      final api = _MentionApi();
+      api.apiClient.response = (query) async {
+        if (query['cursor'] != null) throw StateError('page failed');
+        return api.apiClient.page(query, next: '?roomId=room-a&cursor=next');
+      };
+      await expectLater(
+          RoomParticipants(api).load('room-a', isCurrent: () => true),
+          throwsStateError);
+      expect(box.get('roomParticipants.v1'), isNull);
+    });
+
+    test('concurrent callers share fetch without borrowing caller lifetime',
+        () async {
+      final api = _MentionApi();
+      final pending = Completer<Response<dynamic>>();
+      api.apiClient.response = (_) => pending.future;
+      var current = true;
+      final first =
+          RoomParticipants(api).load('room-a', isCurrent: () => current);
+      final rejected = expectLater(first, throwsStateError);
+      final second =
+          RoomParticipants(api).load('room-a', isCurrent: () => true);
+      expect(api.apiClient.requests, hasLength(1));
+      current = false;
+      pending.complete(api.apiClient.page({'roomId': 'room-a'}));
+      await rejected;
+      expect(await second, hasLength(2));
+    });
+
+    test('generation box replacement and restore fence reject late fetches',
+        () async {
+      final api = _MentionApi();
+      final second = await Hive.openBox<dynamic>('account-b');
+      final publishedApi = app.activeWebexApi.value;
+      for (final mutate in <void Function()>[
+        () => app.currentAccountGeneration++,
+        () => app.accountPreferencesDatabase = second,
+        () => app.databaseRestoreInProgress.value = true,
+        () => app.activeWebexApi.value = _MentionApi(),
+      ]) {
+        app.accountPreferencesDatabase = box;
+        final pending = Completer<Response<dynamic>>();
+        api.apiClient.response = (_) => pending.future;
+        final result =
+            RoomParticipants(api).load('room-a', isCurrent: () => true);
+        final assertion = expectLater(result, throwsStateError);
+        mutate();
+        pending.complete(api.apiClient.page({'roomId': 'room-a'}));
+        await assertion;
+        app.databaseRestoreInProgress.value = false;
+        app.activeWebexApi.value = publishedApi;
+        expect(box.get('roomParticipants.v1'), isNull);
+        expect(second.get('roomParticipants.v1'), isNull);
+      }
+    });
+
+    test('missing or closed preferences still permits network lookup',
+        () async {
+      final api = _MentionApi();
+      app.accountPreferencesDatabase = null;
+      expect(await RoomParticipants(api).load('room-a', isCurrent: () => true),
+          hasLength(2));
+      app.accountPreferencesDatabase = box;
+      await box.close();
+      expect(await RoomParticipants(api).load('room-a', isCurrent: () => true),
+          hasLength(2));
+    });
+
+    test('refreshing another room preserves stale offline roster data',
+        () async {
+      final api = _MentionApi();
+      var now = DateTime.utc(2026, 12, 1);
+      await RoomParticipants(api, now: () => now)
+          .load('room-a', isCurrent: () => true);
+      now = now.add(const Duration(hours: 9));
+      await RoomParticipants(api, now: () => now)
+          .load('room-b', isCurrent: () => true);
+      expect((box.get('roomParticipants.v1') as Map).containsKey('room-a'),
+          isTrue);
+    });
+
+    test('cache retains at most one hundred rooms', () async {
+      final api = _MentionApi();
+      final now = DateTime.utc(2026, 12, 1);
+      await box.put('roomParticipants.v1', {
+        'expired': {'fetchedAt': 0, 'people': []}
+      });
+      for (var index = 0; index < 102; index++) {
+        await RoomParticipants(api, now: () => now)
+            .load('room-$index', isCurrent: () => true);
+      }
+      final cached = box.get('roomParticipants.v1') as Map;
+      expect(cached, hasLength(100));
+      expect(cached.containsKey('expired'), isFalse);
+      expect(cached.containsKey('room-101'), isTrue);
+    });
+  });
+
+  testWidgets('stale cached participants stay selectable during held refresh',
+      (tester) async {
+    final previous = app.accountPreferencesDatabase;
+    final box = _MemoryPreferences();
+    app.accountPreferencesDatabase = box;
+    addTearDown(() => app.accountPreferencesDatabase = previous);
+    await box.put('roomParticipants.v1', {
+      'room-a': {
+        'fetchedAt': DateTime.now()
+            .subtract(const Duration(hours: 9))
+            .millisecondsSinceEpoch,
+        'people': [
+          {
+            'personId': _aliceId,
+            'name': 'Cached Alice',
+            'email': 'alice@example.com'
+          }
+        ],
+      }
+    });
+    final api = _MentionApi();
+    final pending = Completer<Response<dynamic>>();
+    api.apiClient.response = (_) => pending.future;
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    expect(find.text('Cached Alice'), findsOneWidget);
+    await _pick(tester);
+    expect(_controller(tester).text, '@Cached Alice ');
+    pending.completeError(StateError('offline'));
+    await tester.pump();
+    await _type(tester, '@ali');
+    expect(find.text('Cached Alice'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'stale failure keeps retry visible and retries on later target demand',
+      (tester) async {
+    final previous = app.accountPreferencesDatabase;
+    final box = _MemoryPreferences();
+    app.accountPreferencesDatabase = box;
+    addTearDown(() => app.accountPreferencesDatabase = previous);
+    await box.put('roomParticipants.v1', {
+      'room-a': {
+        'fetchedAt': DateTime.now()
+            .subtract(const Duration(hours: 9))
+            .millisecondsSinceEpoch,
+        'people': [
+          {
+            'personId': _aliceId,
+            'name': 'Cached Alice',
+            'email': 'alice@example.com'
+          }
+        ]
+      }
+    });
+    final api = _MentionApi();
+    api.apiClient.fail = true;
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    expect(find.text('Cached Alice'), findsOneWidget);
+    expect(find.text('Retry participants'), findsOneWidget);
+    await _type(tester, 'plain');
+    await _type(tester, '@alic');
+    expect(api.apiClient.requests, hasLength(1));
+    await _type(tester, 'plain');
+    await tester.pump(const Duration(seconds: 31));
+    api.apiClient.fail = false;
+    await _type(tester, '@ali');
+    expect(api.apiClient.requests, hasLength(2));
+    expect(find.text('Alice Cooper'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'query misses refresh once while matching cached queries stay local',
+      (tester) async {
+    final api = _MentionApi();
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    await _type(tester, '@alice');
+    expect(api.apiClient.requests, hasLength(1));
+    api.apiClient.members.add({
+      'personId': 'new-person',
+      'personDisplayName': 'Zelda',
+      'personEmail': ''
+    });
+    await _type(tester, '@zel');
+    expect(find.text('Zelda'), findsOneWidget);
+    await _type(tester, '@missing');
+    await _type(tester, '@missing-more');
+    expect(api.apiClient.requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('first query against fresh cache refreshes a missing result',
+      (tester) async {
+    final previous = app.accountPreferencesDatabase;
+    app.accountPreferencesDatabase = _MemoryPreferences();
+    addTearDown(() => app.accountPreferencesDatabase = previous);
+    final api = _MentionApi();
+    await RoomParticipants(api).load('room-a', isCurrent: () => true);
+    api.apiClient.members.add({
+      'personId': 'new-person',
+      'personDisplayName': 'Zelda',
+      'personEmail': ''
+    });
+    await _show(tester, api);
+    await _type(tester, '@zel');
+    expect(find.text('Zelda'), findsOneWidget);
+    expect(api.apiClient.requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'wheel reveals buffered matches but programmatic scroll stays local',
+      (tester) async {
+    final api = _MentionApi();
+    api.apiClient.members = [
+      for (var i = 0; i < 60; i++)
+        {
+          'personId': 'person-$i',
+          'personDisplayName': 'Person ${i.toString().padLeft(2, '0')}',
+          'personEmail': ''
+        }
+    ];
+    await _show(tester, api);
+    await _type(tester, '@');
+    final scroll = find.descendant(
+        of: find.byKey(const ValueKey('participant-picker')),
+        matching: find.byType(SingleChildScrollView));
+    final position = tester.getCenter(scroll);
+    await tester.sendEventToBinding(PointerScrollEvent(
+        position: position, scrollDelta: const Offset(0, 4000)));
+    await tester.pump();
+    expect(find.text('Person 59'), findsOneWidget);
+    expect(api.apiClient.requests, hasLength(1));
+    final controller = tester.widget<SingleChildScrollView>(scroll).controller!;
+    controller.jumpTo(controller.position.maxScrollExtent);
+    await tester.pump();
+    expect(api.apiClient.requests, hasLength(1));
+    controller.jumpTo(0);
+    await tester.pump();
+    await tester.sendEventToBinding(PointerScrollEvent(
+        position: position, scrollDelta: const Offset(0, 5000)));
+    await tester.pump();
+    expect(api.apiClient.requests, hasLength(2));
+    for (var i = 0; i < 5; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+    }
+    expect(api.apiClient.requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('scroll reveals buffered local matches before one demand refresh',
+      (tester) async {
+    final api = _MentionApi();
+    api.apiClient.members = [
+      for (var i = 0; i < 60; i++)
+        {
+          'personId': 'person-$i',
+          'personDisplayName': 'Person ${i.toString().padLeft(2, '0')}',
+          'personEmail': ''
+        }
+    ];
+    await _show(tester, api);
+    await _type(tester, '@');
+    final scroll = find.descendant(
+        of: find.byKey(const ValueKey('participant-picker')),
+        matching: find.byType(SingleChildScrollView));
+    await tester.drag(scroll, const Offset(0, -4000));
+    await tester.pump();
+    expect(find.text('Person 59'), findsOneWidget);
+    expect(api.apiClient.requests, hasLength(1));
+    for (var i = 0; i < 3; i++) {
+      await tester.drag(scroll, const Offset(0, -4000));
+      await tester.pump();
+    }
+    expect(api.apiClient.requests, hasLength(2));
+    await _type(tester, '@Person 59');
+    expect(find.text('Person 59'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('complete room roster survives composer recreation in account DB',
+      (tester) async {
+    final box = _MemoryPreferences();
+    final previous = app.accountPreferencesDatabase;
+    app.accountPreferencesDatabase = box;
+    addTearDown(() {
+      app.accountPreferencesDatabase = previous;
+    });
+    final api = _MentionApi();
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    await tester.pumpWidget(const SizedBox());
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    expect(find.text('Alice Cooper'), findsOneWidget);
+    expect(api.apiClient.requests, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('expired hidden picker refetches on demand, not every keystroke',
+      (tester) async {
+    final api = _MentionApi();
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    await _type(tester, '@alic');
+    expect(api.apiClient.requests, hasLength(1));
+    await _type(tester, 'plain draft');
+    await tester.pump(const Duration(hours: 8));
+    expect(api.apiClient.requests, hasLength(1));
+    await _type(tester, '@ali');
+    expect(api.apiClient.requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('open picker refreshes its roster after eight hours',
+      (tester) async {
+    final api = _MentionApi();
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    api.apiClient.members[0]['personDisplayName'] = 'Alice Updated';
+    await tester.pump(const Duration(hours: 8));
+    await tester.pump();
+    expect(api.apiClient.requests, hasLength(2));
+    expect(find.text('Alice Updated'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   for (final enabled in [true, false]) {
     testWidgets(

@@ -17,13 +17,23 @@ class WebexServiceSession {
   WebexApis? get current => _api;
 
   /// Serializes removal/login races; token refresh retains API and stream identity.
-  Future<WebexApis?> update(Token? token) {
-    final update = _updates.then((_) => _apply(token));
+  Future<WebexApis?> update(Token? token) => _queue(token, connect: true);
+
+  /// Mounts a restored session without starting any background network work.
+  Future<WebexApis?> prepare(Token token) => _queue(token, connect: false);
+
+  void connect() {
+    final api = _api;
+    if (api != null) _connect(api);
+  }
+
+  Future<WebexApis?> _queue(Token? token, {required bool connect}) {
+    final update = _updates.then((_) => _apply(token, connect: connect));
     _updates = update.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return update;
   }
 
-  Future<WebexApis?> _apply(Token? token) async {
+  Future<WebexApis?> _apply(Token? token, {required bool connect}) async {
     if (token == null) {
       final previous = _api;
       _api = null;
@@ -40,7 +50,7 @@ class WebexServiceSession {
       existing.setToken(token);
       // REST refresh mutates api.token before its persisted Hive event arrives.
       // The client itself makes this idempotent while a healthy socket is live.
-      _connect(existing);
+      if (connect) _connect(existing);
       return existing;
     }
     final api = createApi(token);
@@ -48,7 +58,7 @@ class WebexServiceSession {
     _events = api.mercuryMessages.listen((frame) {
       if (identical(_api, api)) onEvent?.call(frame);
     });
-    _connect(api);
+    if (connect) _connect(api);
     return api;
   }
 

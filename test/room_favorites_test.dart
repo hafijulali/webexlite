@@ -212,8 +212,10 @@ void main() {
       await openSavedRoomMenu(tester);
       await tester.runAsync(() async {
         await tester.tap(find.text(action));
-        await app.favoritesDatabase!.flush();
         await app.blockDatabase!.flush();
+        // Block first persists its flag, then removes the saved favorite.
+        // Drain in that same order before checking the asynchronously reloaded UI.
+        await app.favoritesDatabase!.flush();
       });
       await tester.pumpAndSettle();
       expect(

@@ -20,6 +20,7 @@ Future<void> _acquire() async {
   final directory = kReleaseMode
       ? await getApplicationDocumentsDirectory()
       : await getTemporaryDirectory();
+  await directory.create(recursive: true);
   final file = File('${directory.path}/.webexlite-storage-writer.lock');
   final handle = await file.open(mode: FileMode.append);
   try {

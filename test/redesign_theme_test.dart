@@ -4,6 +4,61 @@ import 'package:packer/packer.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets('back navigation uses a circular chevron in $brightness',
+        (tester) async {
+      var pressed = false;
+      final theme =
+          brightness == Brightness.dark ? AppTheme.dark : AppTheme.light;
+      await tester.pumpWidget(MaterialApp(
+        theme: theme,
+        home: Scaffold(
+          appBar: AppBar(
+            leading: BackButton(onPressed: () => pressed = true),
+          ),
+        ),
+      ));
+      expect(find.byIcon(Icons.chevron_left_rounded), findsOneWidget);
+      final circle = tester.widget<DecoratedBox>(find
+          .descendant(
+              of: find.byType(BackButton), matching: find.byType(DecoratedBox))
+          .first);
+      expect((circle.decoration as BoxDecoration).shape, BoxShape.circle);
+      expect((circle.decoration as BoxDecoration).color,
+          theme.colorScheme.surfaceContainerHigh);
+      expect(tester.getSize(find.byType(BackButton)).shortestSide,
+          greaterThanOrEqualTo(48));
+      await tester.tap(find.byTooltip('Back'));
+      expect(pressed, isTrue);
+    });
+  }
+
+  testWidgets('automatic app-bar back uses the same chevron and still pops',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.dark,
+      home: Builder(
+          builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                          builder: (_) => Scaffold(
+                              appBar: AppBar(title: const Text('Next'))))),
+                  child: const Text('Open'),
+                ),
+              )),
+    ));
+    expect(find.byTooltip('Back'), findsNothing);
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.chevron_left_rounded), findsOneWidget);
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open'), findsOneWidget);
+    expect(find.byTooltip('Back'), findsNothing);
+  });
+
   test(
       'every named preset applies its palette without changing component layout',
       () {

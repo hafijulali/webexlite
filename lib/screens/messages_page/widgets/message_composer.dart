@@ -1,9 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../../core/services/room_participants.dart';
-import '../../../init.dart' show currentAccountGeneration;
+import '../../../init.dart'
+    show
+        currentAccountGeneration,
+        accountPreferencesDatabase,
+        databaseRestoreInProgress,
+        databaseRestoreNeedsRecovery;
 import '../mention_draft.dart';
 import 'participant_picker.dart';
 
@@ -13,11 +20,13 @@ class MessageComposer extends StatefulWidget {
   final String? roomTitle;
   final String? parentId;
   final VoidCallback? onSent;
+  final VoidCallback? onCancelReply;
   const MessageComposer(
       {super.key,
       required this.roomId,
       this.roomTitle,
       this.parentId,
+      this.onCancelReply,
       this.onSent});
   @override
   State<MessageComposer> createState() => _MessageComposerState();
@@ -29,15 +38,20 @@ class _MessageComposerState extends State<MessageComposer> {
   bool _sending = false;
   bool _failed = false;
   int _roomGeneration = 0;
+  int _targetGeneration = 0;
   WebexApis? _api;
   int? _accountGeneration;
   List<RoomParticipant>? _participants;
+  Timer? _participantsExpiry;
   bool _loadingParticipants = false;
   bool _participantsFailed = false;
   int _selectedParticipant = 0;
   String? _dismissedQuery;
   String? _lastQuery;
   bool _resetting = false;
+  int _visibleParticipants = 50;
+  bool _participantsStale = false;
+  Timer? _demandRefreshCooldown;
 
   @override
   void initState() {
@@ -66,11 +80,15 @@ class _MessageComposerState extends State<MessageComposer> {
     _sending = false;
     _failed = false;
     _participants = null;
+    _participantsExpiry?.cancel();
     _loadingParticipants = false;
     _participantsFailed = false;
     _selectedParticipant = 0;
     _dismissedQuery = null;
     _lastQuery = null;
+    _visibleParticipants = 50;
+    _participantsStale = false;
+    _demandRefreshCooldown?.cancel();
   }
 
   String? get _queryKey {
@@ -87,7 +105,7 @@ class _MessageComposerState extends State<MessageComposer> {
         .where((person) =>
             person.name.toLowerCase().contains(query) ||
             person.email.toLowerCase().contains(query))
-        .take(50)
+        .take(_visibleParticipants)
         .toList();
   }
 
@@ -99,45 +117,106 @@ class _MessageComposerState extends State<MessageComposer> {
       setState(() {});
       return;
     }
-    if (_lastQuery != _queryKey) _selectedParticipant = 0;
+    if (_lastQuery != _queryKey) {
+      _selectedParticipant = 0;
+      _visibleParticipants = 50;
+    }
     _lastQuery = _queryKey;
     if (_pickerOpen &&
-        _participants == null &&
-        !_loadingParticipants &&
-        !_participantsFailed) {
-      _loadParticipants();
+        (_participants == null || _participantsStale) &&
+        !_loadingParticipants) {
+      if (_participantsFailed) {
+        _refreshParticipantsOnDemand();
+      } else {
+        _loadParticipants();
+      }
+    } else if (_pickerOpen && _participants != null && _suggestions.isEmpty) {
+      _refreshParticipantsOnDemand();
     }
     setState(() {});
   }
 
-  Future<void> _loadParticipants() async {
+  void _refreshParticipantsOnDemand() {
+    if (_loadingParticipants) return;
+    if (_demandRefreshCooldown?.isActive == true) return;
+    _demandRefreshCooldown = Timer(const Duration(seconds: 30), () {});
+    _loadParticipants(refresh: true);
+  }
+
+  void _participantsScrolled() {
+    final query = _controller.query?.text.trim().toLowerCase() ?? '';
+    final count = (_participants ?? const <RoomParticipant>[])
+        .where((person) =>
+            person.name.toLowerCase().contains(query) ||
+            person.email.toLowerCase().contains(query))
+        .length;
+    if (count > _visibleParticipants) {
+      setState(() => _visibleParticipants += 50);
+    } else {
+      _refreshParticipantsOnDemand();
+    }
+  }
+
+  Future<void> _loadParticipants({bool refresh = false}) async {
     final api = _api;
     if (api == null || _loadingParticipants) return;
     final generation = _roomGeneration;
     final account = currentAccountGeneration;
+    final preferences = accountPreferencesDatabase;
     final room = widget.roomId;
     bool current() =>
         mounted &&
         generation == _roomGeneration &&
         account == currentAccountGeneration &&
+        identical(preferences, accountPreferencesDatabase) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery &&
         identical(api, _api);
     setState(() {
       _loadingParticipants = true;
       _participantsFailed = false;
     });
     try {
-      final people = await RoomParticipants(api).load(room, isCurrent: current);
+      final loader = RoomParticipants(api);
+      var freshCache = false;
+      final people = await loader
+          .load(room, isCurrent: current, refresh: refresh, onCached: (people) {
+        freshCache =
+            DateTime.now().difference(loader.fetchedAt!) < RoomParticipants.ttl;
+        if (current()) setState(() => _participants = people);
+      });
       if (!current()) return;
+      _participantsExpiry?.cancel();
+      final remaining = loader.fetchedAt!
+          .add(RoomParticipants.ttl)
+          .difference(DateTime.now());
+      _participantsExpiry =
+          Timer(remaining.isNegative ? Duration.zero : remaining, () {
+        if (!current()) return;
+        setState(() {
+          _participantsStale = true;
+          _participantsFailed = false;
+        });
+        if (_pickerOpen) _loadParticipants(refresh: true);
+      });
       setState(() {
         _participants = people;
+        _participantsStale = false;
         _loadingParticipants = false;
       });
+      if (!refresh && freshCache && _pickerOpen && _suggestions.isEmpty) {
+        _refreshParticipantsOnDemand();
+      }
     } catch (_) {
       if (!current()) return;
       setState(() {
         _participantsFailed = true;
+        _participantsStale = true;
         _loadingParticipants = false;
       });
+      if (_demandRefreshCooldown?.isActive != true) {
+        _demandRefreshCooldown = Timer(const Duration(seconds: 30), () {});
+      }
     }
   }
 
@@ -155,10 +234,13 @@ class _MessageComposerState extends State<MessageComposer> {
   void didUpdateWidget(covariant MessageComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.roomId != widget.roomId ||
-        oldWidget.parentId != widget.parentId ||
         _accountGeneration != currentAccountGeneration) {
       _accountGeneration = currentAccountGeneration;
       _resetDraft();
+    } else if (oldWidget.parentId != widget.parentId) {
+      _targetGeneration++;
+      _failed = false;
+      _focus.requestFocus();
     }
   }
 
@@ -172,13 +254,16 @@ class _MessageComposerState extends State<MessageComposer> {
     if (_sending || draft.trim().isEmpty || widget.roomId.isEmpty) return;
     final generation = _roomGeneration;
     final onSent = widget.onSent;
+    final parentId = widget.parentId;
+    final targetGeneration = _targetGeneration;
+    final sentValue = _controller.value;
     setState(() {
       _sending = true;
       _failed = false;
     });
     try {
-      final result = await _api!.postMessage(_controller.message(
-          roomId: widget.roomId, parentId: widget.parentId));
+      final result = await _api!.postMessage(
+          _controller.message(roomId: widget.roomId, parentId: parentId));
       // Never discard a draft until the server confirms a created message.
       if (result['id'] == null) throw StateError('Message was not confirmed');
       if (!mounted ||
@@ -186,7 +271,10 @@ class _MessageComposerState extends State<MessageComposer> {
           _accountGeneration != currentAccountGeneration) {
         return;
       }
-      _controller.clear();
+      if (_targetGeneration == targetGeneration &&
+          _controller.value == sentValue) {
+        _controller.clear();
+      }
       setState(() => _sending = false);
       onSent?.call();
     } catch (_) {
@@ -197,7 +285,7 @@ class _MessageComposerState extends State<MessageComposer> {
       }
       setState(() {
         _sending = false;
-        _failed = true;
+        _failed = _targetGeneration == targetGeneration;
       });
     }
   }
@@ -248,6 +336,8 @@ class _MessageComposerState extends State<MessageComposer> {
 
   @override
   void dispose() {
+    _demandRefreshCooldown?.cancel();
+    _participantsExpiry?.cancel();
     _controller.removeListener(_draftChanged);
     _controller.dispose();
     _focus.dispose();
@@ -266,6 +356,15 @@ class _MessageComposerState extends State<MessageComposer> {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
+              if (widget.parentId != null)
+                Row(children: [
+                  const Expanded(child: Text('Replying in thread')),
+                  if (widget.onCancelReply != null)
+                    IconButton(
+                        tooltip: 'Cancel thread reply',
+                        onPressed: widget.onCancelReply,
+                        icon: const Icon(Icons.close, size: 18)),
+                ]),
               if (_pickerOpen)
                 ParticipantPicker(
                     people: _suggestions,
@@ -273,7 +372,8 @@ class _MessageComposerState extends State<MessageComposer> {
                     loading: _loadingParticipants,
                     failed: _participantsFailed,
                     onPick: _pickParticipant,
-                    onRetry: _loadParticipants),
+                    onRetry: () => _loadParticipants(refresh: true),
+                    onNearEnd: _participantsScrolled),
               if (_failed)
                 Padding(
                     padding: const EdgeInsets.only(bottom: 8),

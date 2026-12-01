@@ -6,19 +6,47 @@ import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
-import '../../init.dart' show currentAccountGeneration;
+import '../../init.dart'
+    show
+        currentAccountGeneration,
+        accountCoordinator,
+        activeWebexApi,
+        databaseRestoreInProgress,
+        databaseRestoreNeedsRecovery;
+import 'mercury_events.dart';
 
-/// Local read watermarks only. Never writes Webex read receipts.
+/// Local exact message-version reads. Never writes Webex read receipts.
 /// Room activity invalidates a snapshot; only verified messages establish unread.
 class LocalUnread extends ChangeNotifier {
   LocalUnread({required WebexApis api, Box<dynamic>? settings})
       : _api = api,
         _settings = settings,
-        _generation = currentAccountGeneration;
+        _generation = currentAccountGeneration {
+    final coordinator = accountCoordinator;
+    final owner = coordinator?.currentContext;
+    if (owner != null &&
+        coordinator?.legacyMode == false &&
+        coordinator?.activeUid == owner.uid &&
+        owner.account.uid == owner.uid &&
+        identical(owner.api, _api) &&
+        identical(owner.storage.boxes['preferences'], _settings) &&
+        owner.account.userId.trim().isNotEmpty &&
+        _active) {
+      _personId = owner.account.userId;
+      _restore();
+      _identity = Future.value();
+    }
+    try {
+      _events = _api.mercuryMessages.listen((frame) {
+        unawaited(_observeEvent(frame));
+      }, onError: (Object _) {});
+    } catch (_) {/* REST reconciliation remains available without Mercury. */}
+  }
 
   final WebexApis _api;
   final Box<dynamic>? _settings;
   final int _generation;
+  final WebexApis? _publishedApi = activeWebexApi.value;
   final _rooms = <String, _RoomRead>{};
   final _pending = <String, Room>{};
   final _sessionVerified = <String>{};
@@ -28,14 +56,103 @@ class LocalUnread extends ChangeNotifier {
   Future<void> _writes = Future.value();
   String? _personId;
   bool _disposed = false;
+  StreamSubscription<Map<String, dynamic>>? _events;
+  final _eventWork = <String>{};
+  final _eventAgain = <String>{};
 
-  bool get _active => !_disposed && _generation == currentAccountGeneration;
+  bool get _active =>
+      !_disposed &&
+      _generation == currentAccountGeneration &&
+      identical(_publishedApi, activeWebexApi.value) &&
+      (_publishedApi == null || identical(_publishedApi, _api)) &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery;
   String get _key => 'local-unread-v1:$_personId';
 
   bool hasUnread(String roomId) {
     if (!_active || _personId == null) return false;
     final room = _rooms[roomId];
-    return room != null && room.incoming > room.read;
+    return room != null && room.unread.isNotEmpty;
+  }
+
+  List<Message> unreadMessages(String roomId) {
+    if (!_active || _personId == null) return const [];
+    final messages = _rooms[roomId]?.unread.values.toList() ?? <Message>[];
+    messages.sort((a, b) {
+      final comparison = _version(a).compareTo(_version(b));
+      return comparison != 0 ? comparison : a.id.compareTo(b.id);
+    });
+    return List.unmodifiable(messages);
+  }
+
+  static int _version(Message message) =>
+      (message.updated ?? message.created)!.toUtc().microsecondsSinceEpoch;
+
+  void _observeVerified(_RoomRead room, Iterable<Message> messages,
+      {required bool baseline}) {
+    for (final message in messages) {
+      final version = _version(message);
+      final seen = room.seen[message.id] ??
+          (room.unread[message.id] == null
+              ? null
+              : _version(room.unread[message.id]!));
+      if (seen != null && seen >= version) continue;
+      room.seen.remove(message.id);
+      room.seen[message.id] = version;
+      if (!baseline &&
+          message.personId != _personId &&
+          (seen != null || version > room.checked)) {
+        room.unread[message.id] = message;
+      }
+    }
+    // Pending snapshots are never evicted. Only the duplicate-version cache is
+    // bounded; old versions below the completed scan ceiling stay historical.
+    while (room.seen.length > 2000) {
+      final removable = room.seen.entries.where((entry) =>
+          entry.value <= room.checked && !room.unread.containsKey(entry.key));
+      if (removable.isEmpty) break;
+      room.seen.remove(removable.first.key);
+    }
+  }
+
+  Future<void> _observeEvent(Map<String, dynamic> frame) async {
+    if (!_active || _personId == null) return;
+    for (final entry in _rooms.entries.toList()) {
+      final messageId = mercuryMessageIdForRoom(frame, entry.key);
+      if (messageId == null) continue;
+      final work = '${entry.key}/$messageId';
+      if (!_eventWork.add(work)) {
+        _eventAgain.add(work);
+        return;
+      }
+      try {
+        final raw = await _api
+            .getMessage(messageId, roomId: entry.key)
+            .timeout(const Duration(seconds: 20));
+        if (!_active) return;
+        final message = Message.fromJson(raw);
+        if (message.id != messageId ||
+            message.roomId != entry.key ||
+            message.created == null ||
+            message.personId?.isNotEmpty != true ||
+            message.personId == _personId) {
+          return;
+        }
+        final current = _rooms[entry.key];
+        if (current == null) return;
+        _observeVerified(current, [message], baseline: false);
+        notifyListeners();
+        await _persist();
+      } catch (_) {
+        /* Failed verification cannot manufacture unread state. */
+      } finally {
+        _eventWork.remove(work);
+        if (_eventAgain.remove(work) && _active) {
+          unawaited(_observeEvent(frame));
+        }
+      }
+      return;
+    }
   }
 
   Future<void> _identify() async {
@@ -45,19 +162,28 @@ class LocalUnread extends ChangeNotifier {
       final id = me['id'];
       if (id is! String || id.trim().isEmpty) return;
       _personId = id;
-      try {
-        final saved = _settings?.get(_key);
-        if (saved is Map) {
-          for (final entry in saved.entries) {
-            if (entry.key is String && entry.value is Map) {
-              final value = _RoomRead.restore(entry.value as Map);
-              if (value != null) _rooms[entry.key as String] = value;
+      _restore();
+      if (_active) notifyListeners();
+    } catch (_) {/* An unknown legacy identity cannot read another account. */}
+  }
+
+  void _restore() {
+    if (!_active || _personId == null) return;
+    try {
+      final saved = _settings?.get(_key);
+      if (saved is Map) {
+        for (final entry in saved.entries) {
+          if (entry.key is String && entry.value is Map) {
+            final value = _RoomRead.restore(entry.value as Map);
+            if (value != null) {
+              value.unread.removeWhere((_, message) =>
+                  message.roomId != entry.key || message.personId == _personId);
+              _rooms[entry.key as String] = value;
             }
           }
         }
-      } catch (_) {/* Closed/unavailable storage must not break messaging. */}
-      if (_active) notifyListeners();
-    } catch (_) {/* No verified identity: no account-bound reads or writes. */}
+      }
+    } catch (_) {/* Closed/unavailable storage must not break messaging. */}
   }
 
   Future<void> observeRooms(Iterable<Room> rooms, {bool force = false}) async {
@@ -139,6 +265,7 @@ class LocalUnread extends ChangeNotifier {
             (room.lastActivity != headActivity &&
                 !_older(room.lastActivity, headActivity)));
     var complete = false;
+    final observed = <Message>[];
     try {
       // Persist the cursor when the budget is reached. A later ordinary refresh
       // continues the old scan instead of repeating its first thousand messages.
@@ -153,13 +280,15 @@ class LocalUnread extends ChangeNotifier {
         final messages = items.map((raw) {
           final message =
               Message.fromJson(Map<String, dynamic>.from(raw as Map));
-          if (message.roomId != room.id ||
+          if (message.id.isEmpty ||
+              message.roomId != room.id ||
               message.created == null ||
               message.personId?.isNotEmpty != true) {
             throw const FormatException('Unverified message identity or time');
           }
           return message;
         }).toList();
+        observed.addAll(messages);
         var oldest = 0;
         for (final message in messages) {
           final time = message.created!.toUtc().microsecondsSinceEpoch;
@@ -211,12 +340,24 @@ class LocalUnread extends ChangeNotifier {
                   newest: newest,
                   headActivity: headActivity,
                   rescanHead: rescanHead));
-      _rooms[room.id] = _RoomRead(
+      final next = _RoomRead(
           activity: complete ? activity : previous?.activity,
           checked: complete ? newest : previous?.checked ?? 0,
           incoming: incoming,
           read: current?.read ?? incoming,
-          recovery: nextRecovery);
+          recovery: nextRecovery,
+          unread: current?.unread,
+          seen: current?.seen);
+      // Compare to the old completed ceiling, not the newly advanced one.
+      final prior = _RoomRead(
+          activity: next.activity,
+          checked: previous?.checked ?? 0,
+          incoming: previous?.incoming ?? 0,
+          read: current?.read ?? incoming,
+          unread: next.unread,
+          seen: next.seen);
+      _observeVerified(prior, observed, baseline: previous == null);
+      _rooms[room.id] = next;
       if (complete && nextRecovery == null) _sessionVerified.add(room.id);
       notifyListeners();
       await _persist();
@@ -227,26 +368,28 @@ class LocalUnread extends ChangeNotifier {
     }
   }
 
-  /// Call only after a successful, unfiltered, visibly active message frame.
-  /// Taking the maximum rendered timestamp (not now/room activity) prevents a
-  /// stale load from clearing an incoming message that has not been displayed.
+  /// Read only visible versions (and older revisions of those same IDs).
+  /// Navigation may verify a newer revision than the pending snapshot; a stale
+  /// visible revision must never clear a more recently verified pending edit.
   void acknowledgeRendered(String roomId, Iterable<Message> messages) {
     if (!_active || _personId == null) return;
     final previous = _rooms[roomId];
     if (previous == null) return;
-    var read = previous.read;
+    var changed = false;
     for (final message in messages) {
       if (message.roomId != roomId || message.created == null) continue;
-      final time = message.created!.toUtc().microsecondsSinceEpoch;
-      if (time > read) read = time;
+      final version = _version(message);
+      if (version > (previous.seen[message.id] ?? -1)) {
+        previous.seen[message.id] = version;
+        changed = true;
+      }
+      final pending = previous.unread[message.id];
+      if (pending != null && _version(pending) <= version) {
+        previous.unread.remove(message.id);
+        changed = true;
+      }
     }
-    if (read == previous.read) return;
-    _rooms[roomId] = _RoomRead(
-        activity: previous.activity,
-        checked: previous.checked,
-        incoming: previous.incoming,
-        read: read,
-        recovery: previous.recovery);
+    if (!changed) return;
     notifyListeners();
     unawaited(_persist());
   }
@@ -269,18 +412,25 @@ class LocalUnread extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    unawaited(_events?.cancel());
     _pending.clear();
     super.dispose();
   }
 }
 
 class _RoomRead {
-  const _RoomRead(
+  _RoomRead(
       {required this.activity,
       required this.checked,
       required this.incoming,
       required this.read,
-      this.recovery});
+      this.recovery,
+      Map<String, Message>? unread,
+      Map<String, int>? seen})
+      : unread = unread ?? {},
+        seen = seen ?? {};
+  final Map<String, Message> unread;
+  final Map<String, int> seen;
   final String? activity;
   final int checked;
   final int incoming;
@@ -291,6 +441,9 @@ class _RoomRead {
         'checked': checked,
         'incoming': incoming,
         'read': read,
+        'version': 2,
+        'unread': unread.map((id, message) => MapEntry(id, message.toJson())),
+        'seen': Map<String, int>.from(seen),
         if (recovery != null) 'recovery': recovery!.toJson(),
       };
   static _RoomRead? restore(Map value) {
@@ -300,12 +453,43 @@ class _RoomRead {
         (value['activity'] != null && value['activity'] is! String)) {
       return null;
     }
+    final unread = <String, Message>{};
+    final seen = <String, int>{};
+    final savedUnread = value['unread'];
+    if (savedUnread is Map) {
+      for (final entry in savedUnread.entries) {
+        try {
+          final message =
+              Message.fromJson(Map<String, dynamic>.from(entry.value as Map));
+          if (message.id == entry.key &&
+              message.created != null &&
+              message.personId?.isNotEmpty == true) {
+            unread[message.id] = message;
+          }
+        } catch (_) {/* Ignore invalid individual stored entries. */}
+      }
+    }
+    final savedSeen = value['seen'];
+    if (savedSeen is Map) {
+      for (final entry in savedSeen.entries) {
+        if (entry.key is String && entry.value is int) {
+          seen[entry.key as String] = entry.value as int;
+        }
+      }
+    }
     return _RoomRead(
         activity: value['activity'] as String?,
-        checked: value['checked'] as int,
+        // Legacy max-read state has no exact targets. Re-scan its unread gap
+        // rather than treating the previous completed ceiling as seen IDs.
+        checked: value['version'] != 2 &&
+                (value['incoming'] as int) > (value['read'] as int)
+            ? value['read'] as int
+            : value['checked'] as int,
         incoming: value['incoming'] as int,
         read: value['read'] as int,
-        recovery: _Recovery.restore(value['recovery']));
+        recovery: _Recovery.restore(value['recovery']),
+        unread: unread,
+        seen: seen);
   }
 }
 

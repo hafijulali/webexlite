@@ -108,6 +108,25 @@ void main() {
       .setMockMethodCallHandler(
           const MethodChannel('plugins.flutter.io/path_provider'),
           (_) async => Directory.systemTemp.path);
+  test('prepare mounts locally and connect releases background work', () async {
+    final api = FakeWebexApis();
+    final session = WebexServiceSession(createApi: (token) {
+      api.token = token;
+      return api;
+    });
+    expect(await session.prepare(token('restored')), same(api));
+    expect(session.current, same(api));
+    expect(api.connections, 0);
+    expect(api.listeners, 1);
+    session.connect();
+    expect(api.connections, 1);
+    await session.update(null);
+    expect(api.signOuts, 1);
+    session.connect();
+    expect(api.connections, 1);
+    await api.events.close();
+  });
+
   test('refresh reuses one API, connection and event subscription', () async {
     final created = <FakeWebexApis>[];
     var eventCount = 0;

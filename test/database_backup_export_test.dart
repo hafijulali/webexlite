@@ -16,6 +16,129 @@ Map<String, dynamic> databaseJson(Uint8List bytes) {
 }
 
 void main() {
+  Uint8List zipEnvelope(Map<String, dynamic> envelope,
+      {String name = 'database.json'}) {
+    final json = utf8.encode(jsonEncode(envelope));
+    return Uint8List.fromList(ZipEncoder()
+        .encode(Archive()..addFile(ArchiveFile(name, json.length, json))));
+  }
+
+  test('splits trusted backup into manifest and lossless per-database JSON',
+      () {
+    final exporter = DatabaseBackupExporter();
+    final source = exporter.encode({
+      'values': {
+        0: [
+          DateTime.utc(2026),
+          Uint8List.fromList([0, 255]),
+          double.nan,
+          double.infinity
+        ]
+      },
+      'empty_box': {},
+    });
+    final original = databaseJson(source);
+    final split =
+        (exporter as dynamic).encodeJsonFilesFromBackup(source) as Uint8List;
+    final files = ZipDecoder().decodeBytes(split, verify: true).files;
+    expect(files.map((f) => f.name).toList(),
+        ['manifest.json', 'databases/values.json', 'databases/empty_box.json']);
+    final manifest = jsonDecode(utf8.decode(files.first.content)) as Map;
+    expect(manifest['createdAt'], original['createdAt']);
+    expect(manifest['format'], original['format']);
+    expect(manifest['version'], original['version']);
+    expect(manifest['databases'], {
+      'values': 'databases/values.json',
+      'empty_box': 'databases/empty_box.json',
+    });
+    expect(utf8.decode(files.first.content), contains('\n  "format"'));
+    final values = jsonDecode(utf8.decode(files[1].content)) as Map;
+    expect(values['boxes'], {'values': original['boxes']['values']});
+    final empty = jsonDecode(utf8.decode(files[2].content)) as Map;
+    expect(empty['boxes'], {'empty_box': []});
+  });
+
+  test('split rejects invalid source envelope and unsafe database names', () {
+    final valid = databaseJson(DatabaseBackupExporter().encode({'box': {}}));
+    for (final bytes in [
+      Uint8List.fromList([1, 2, 3]),
+      zipEnvelope(valid, name: '../database.json'),
+      zipEnvelope({...valid, 'format': 'unknown'}),
+      zipEnvelope({
+        ...valid,
+        'boxes': {'../escape': []}
+      }),
+      zipEnvelope({
+        ...valid,
+        'boxes': {'box': [], 'BOX': []}
+      }),
+      zipEnvelope({
+        ...valid,
+        'boxes': {'box': 'not entries'}
+      }),
+    ]) {
+      expect(
+          () => (DatabaseBackupExporter() as dynamic)
+              .encodeJsonFilesFromBackup(bytes),
+          throwsFormatException);
+    }
+  });
+
+  test('split applies aggregate JSON and archive output bounds', () {
+    final exporter = DatabaseBackupExporter();
+    final source = exporter.encode({for (var i = 0; i < 15; i++) 'box_$i': {}});
+    final originalBytes = ZipDecoder().decodeBytes(source).single.size;
+    expect(
+        () => (DatabaseBackupExporter(maxJsonBytes: originalBytes) as dynamic)
+            .encodeJsonFilesFromBackup(source),
+        throwsFormatException);
+    expect(
+        () =>
+            (DatabaseBackupExporter(maxArchiveBytes: source.length) as dynamic)
+                .encodeJsonFilesFromBackup(source),
+        throwsFormatException);
+  });
+
+  test('split preserves original multi-account manifest metadata unchanged',
+      () {
+    final source = DatabaseBackupExporter().encode({
+      DatabaseBackupV2.metadataBox: {
+        'manifest': DatabaseBackupV2.manifestFor([])
+      },
+      'settings': {
+        'accountState': {
+          'schemaVersion': 1,
+          'activeUid': null,
+          'selectionRevision': 0,
+          'catalogRevision': 0,
+        }
+      },
+      'accounts': {},
+      for (final name in DatabaseBackupV2.legacyNames) 'quarantine_$name': {},
+    });
+    final original = databaseJson(source);
+    final split = DatabaseBackupExporter().encodeJsonFilesFromBackup(source);
+    final files = ZipDecoder().decodeBytes(split).files;
+    final manifest = jsonDecode(utf8.decode(files.first.content)) as Map;
+    expect(manifest['manifest'], original['manifest']);
+    expect(manifest['version'], 2);
+    expect(manifest['createdAt'], original['createdAt']);
+    expect(files, hasLength((original['boxes'] as Map).length + 1));
+    for (final file in files.skip(1)) {
+      expect((jsonDecode(utf8.decode(file.content)) as Map)['manifest'],
+          original['manifest']);
+    }
+    final totalJson = files.fold<int>(0, (sum, file) => sum + file.size);
+    expect(
+        () => DatabaseBackupExporter(maxJsonBytes: totalJson)
+            .encodeJsonFilesFromBackup(source),
+        returnsNormally);
+    expect(
+        () => DatabaseBackupExporter(maxJsonBytes: totalJson - 1)
+            .encodeJsonFilesFromBackup(source),
+        throwsFormatException);
+  });
+
   test('exports exactly one portable versioned database JSON file', () {
     final before = DateTime.now().toUtc();
     final bytes = DatabaseBackupExporter().encode({

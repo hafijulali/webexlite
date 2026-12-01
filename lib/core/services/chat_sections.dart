@@ -5,6 +5,7 @@ import '../../init.dart';
 
 // Increment on both edges so a dialog opened before a completed restore is stale.
 int _restoreEpoch = 0;
+int _nextSectionIncarnation = 0;
 bool _watchingRestore = false;
 int get _currentRestoreEpoch {
   if (!_watchingRestore) {
@@ -15,10 +16,11 @@ int get _currentRestoreEpoch {
 }
 
 class ChatSection {
-  const ChatSection(this.id, this.name, this.rooms);
+  const ChatSection(this.id, this.name, this.rooms, [this._incarnation]);
   final String id;
   final String name;
   final List<Room> rooms;
+  final Object? _incarnation;
 }
 
 /// A short-lived handle bound to the account that opened a dialog or menu.
@@ -66,7 +68,8 @@ class ChatSections {
           } catch (_) {/* Ignore malformed saved rooms. */}
         }
       }
-      result.add(ChatSection(entry.key, value['name'] as String, rooms));
+      result.add(ChatSection(
+          entry.key, value['name'] as String, rooms, value['incarnation']));
     }
     return result;
   }
@@ -75,8 +78,9 @@ class ChatSections {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw const FormatException('Enter a section name.');
     final id = trimmed.toLowerCase();
-    if (id == 'all' || id == 'favorites') {
-      throw const FormatException('Choose a name other than All or Favorites.');
+    if (_isBuiltIn(id)) {
+      throw const FormatException(
+          'Choose a name other than All, Favorites or Unread.');
     }
     if (trimmed.length > 60) {
       throw const FormatException('Use 60 characters or fewer.');
@@ -85,7 +89,12 @@ class ChatSections {
     if (data.containsKey(id)) {
       throw const FormatException('A section with this name already exists.');
     }
-    data[id] = {'name': trimmed, 'rooms': <String, dynamic>{}};
+    data[id] = {
+      'name': trimmed,
+      'rooms': <String, dynamic>{},
+      'incarnation':
+          '${DateTime.now().microsecondsSinceEpoch}-${_nextSectionIncarnation++}',
+    };
     await _save(data);
     return id;
   }
@@ -102,7 +111,23 @@ class ChatSections {
     } else {
       saved.remove(room.id);
     }
-    data[id] = {'name': section['name'], 'rooms': saved};
+    data[id] = {...section, 'rooms': saved};
+    await _save(data);
+  }
+
+  static bool _isBuiltIn(String id) =>
+      const ['all', 'favorites', 'unread', '+'].contains(id.toLowerCase());
+
+  Future<void> delete(ChatSection section) async {
+    if (!isCurrent) throw StateError('Section storage is unavailable.');
+    final data = _snapshot();
+    final current = data[section.id];
+    if (_isBuiltIn(section.id) ||
+        current is! Map ||
+        current['incarnation'] != section._incarnation) {
+      throw StateError('Section is no longer available.');
+    }
+    data.remove(section.id);
     await _save(data);
   }
 

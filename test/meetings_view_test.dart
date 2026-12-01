@@ -68,6 +68,19 @@ class _Api extends WebexApis {
   Future<Map<String, dynamic>> getMeeting(String id) => details();
 }
 
+class _UnwritableMeetingsBox extends Fake implements Box<dynamic> {
+  _UnwritableMeetingsBox([this.entries = const {}]);
+  final Map<dynamic, dynamic> entries;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      entries[key] ?? defaultValue;
+  @override
+  bool containsKey(dynamic key) => entries.containsKey(key);
+  @override
+  Future<void> putAll(Map<dynamic, dynamic> entries) async =>
+      throw StateError('disk full');
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _Api api;
@@ -83,8 +96,8 @@ void main() {
 
   Future<MeetingsLoaded> load(MeetingsBloc bloc,
       {bool more = false, bool refresh = false}) async {
-    final ready = bloc.stream
-        .firstWhere((state) => state is MeetingsLoaded && !state.isLoadingMore);
+    final ready = bloc.stream.firstWhere((state) =>
+        state is MeetingsLoaded && !state.isLoadingMore && !state.isRefreshing);
     bloc.add(
         more ? const LoadMoreMeetings() : LoadMeetings(forceRefresh: refresh));
     return await ready.timeout(const Duration(seconds: 2)) as MeetingsLoaded;
@@ -140,6 +153,52 @@ void main() {
     expect(find.text("Today's Meetings (7)"), findsOneWidget);
     expect((bloc.state as MeetingsLoaded).meetings, hasLength(7));
     expect(find.text('All Meetings'), findsNothing);
+  });
+
+  testWidgets('Today continues paging fresh API rows when persistence fails',
+      (tester) async {
+    final previous = app.meetingsDatabase;
+    app.meetingsDatabase = _UnwritableMeetingsBox();
+    addTearDown(() => app.meetingsDatabase = previous);
+    api.first = {
+      'items': [meeting('tomorrow')],
+      'nextLink': 'next-page'
+    };
+    api.next = (_) async => {
+          'items': [todayMeeting('today')]
+        };
+    final bloc = await mountMeetings(tester, settle: false);
+    await tester.pump();
+    expect(api.cursors, ['next-page']);
+    await tester.pumpAndSettle();
+    expect(find.text('Meeting today'), findsOneWidget);
+    expect(find.textContaining('could not be saved'), findsOneWidget);
+    expect((bloc.state as MeetingsLoaded).hasMore, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'offline refresh retains meetings without pretending pagination is running',
+      (tester) async {
+    final previous = app.meetingsDatabase;
+    addTearDown(() => app.meetingsDatabase = previous);
+    final now = DateTime.now();
+    app.meetingsDatabase = _UnwritableMeetingsBox({
+      'meetings': [todayMeeting('saved')],
+      'meetings_cached_at': 0,
+      'meetings_query_version': 1,
+      'meetings_query_day':
+          DateTime(now.year, now.month, now.day).toIso8601String(),
+      'meetings_next_link': 'next-page',
+    });
+    api.first = {'items': 'malformed'};
+    await mountMeetings(tester, settle: false);
+    await tester.pump();
+    expect(find.text('Meeting saved'), findsOneWidget);
+    expect(find.textContaining('Could not load meetings'), findsOneWidget);
+    expect(find.text('Checking remaining meetings…'), findsNothing);
+    expect(api.cursors, isEmpty);
+    expect(tester.takeException(), isNull);
   });
 
   for (final empty in [false, true]) {
@@ -377,8 +436,8 @@ void main() {
             .millisecondsSinceEpoch,
         'meetings_next_link': 'old-page',
         'meetings_query_version': 1,
-        'meetings_query_day': DateTime(now.year, now.month, now.day)
-            .toIso8601String(),
+        'meetings_query_day':
+            DateTime(now.year, now.month, now.day).toIso8601String(),
       });
       bloc = MeetingsBloc(webexApis: api);
       final result = await load(bloc);

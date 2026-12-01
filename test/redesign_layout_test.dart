@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -31,8 +33,30 @@ class _FixtureApi extends WebexApis {
   _FixtureApi()
       : super(
             logger: _QuietFixtureLogger(),
-            customApiClient: _FixtureApiClient());
+            customApiClient: _FixtureApiClient()) {
+    Future<Map<String, dynamic>>? response;
+    (apiClient as _FixtureApiClient).read = (url, params) async {
+      if (url == '/people') {
+        final query = (params['displayName'] ?? params['email']).toString();
+        response = search(query: query);
+        response!.ignore(); // Both concurrent fixture consumers attach below.
+      }
+      // Global search now refreshes source pages concurrently, not the SDK's
+      // blocking all-room aggregator. Keep existing navigation fixtures shared.
+      await Future<void>.delayed(Duration.zero);
+      final all =
+          url == '/messages' ? <String, dynamic>{'items': []} : await response!;
+      final type = url == '/rooms' ? 'room' : 'person';
+      return {
+        'items': (all['items'] as List)
+            .where((r) => r['type'] == type)
+            .map((r) => r['data'])
+            .toList()
+      };
+    };
+  }
   final requestedRooms = <String>[];
+  final requestedMessageContexts = <String>[];
   final searchedQueries = <String>[];
   Future<Map<String, dynamic>> Function(String)? searchResponse;
   final resolvedPeople = <String>[];
@@ -94,6 +118,19 @@ class _FixtureApi extends WebexApis {
       ]
     };
   }
+
+  @override
+  Future<Map<String, dynamic>> getMessage(String messageId,
+      {required String roomId}) async {
+    requestedMessageContexts.add(messageId);
+    return {
+      'id': messageId,
+      'roomId': roomId,
+      'roomType': 'group',
+      'text': 'Needle cached original',
+      'created': '2026-11-28T06:00:00Z'
+    };
+  }
 }
 
 // Implement rather than extend: DioApiClient's field initializer creates its
@@ -105,6 +142,16 @@ class _FixtureApiClient implements DioApiClient {
   BaseOptions get options => _dio.options;
   @override
   Interceptors get interceptors => _dio.interceptors;
+  Future<Map<String, dynamic>> Function(String, Map<String, dynamic>)? read;
+  @override
+  Future<Response<dynamic>> get(String url,
+          {Map<String, String>? headers,
+          Object? data,
+          Map<String, dynamic>? queryParams,
+          Options? options}) async =>
+      Response(
+          requestOptions: RequestOptions(),
+          data: await read!(url, queryParams ?? {}));
 
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnsupportedError(
@@ -161,6 +208,35 @@ class _PendingSectionBox extends Fake implements Box<dynamic> {
   Future<void> put(dynamic key, dynamic value) => pending.future;
 }
 
+// Navigation tests do not exercise disk durability. Keep cache writes inside
+// the widget fake clock; real Hive ownership is tested independently.
+class _MemoryCacheBox extends Fake implements Box<dynamic> {
+  final _items = <dynamic, dynamic>{};
+  @override
+  bool get isOpen => true;
+  @override
+  Iterable<dynamic> get keys => _items.keys;
+  @override
+  Iterable<dynamic> get values => _items.values;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      _items[key] ?? defaultValue;
+  @override
+  Future<void> put(dynamic key, dynamic value) async {
+    _items[key] = value;
+  }
+
+  @override
+  Future<void> putAll(Map<dynamic, dynamic> entries) async {
+    _items.addAll(entries);
+  }
+
+  @override
+  Future<void> delete(dynamic key) async {
+    _items.remove(key);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
@@ -203,6 +279,9 @@ void main() {
     await Hive.close();
     app.settingsDatabase = null;
     app.searchDatabase = null;
+    app.roomsDatabase = null;
+    app.peopleDatabase = null;
+    app.messagesDatabase = null;
     app.accessToken = null;
     await directory.delete(recursive: true);
   });
@@ -233,12 +312,44 @@ void main() {
   }
 
   for (final width in [390.0, 1200.0]) {
+    testWidgets('Unread is a protected default section at width $width',
+        (tester) async {
+      await mount(tester, width);
+      final chips =
+          tester.widgetList<ChoiceChip>(find.byType(ChoiceChip)).toList();
+      expect(chips.map((chip) => (chip.label as Text).data).take(3),
+          ['All', 'Unread', 'Favorites']);
+      final unread = find.widgetWithText(ChoiceChip, 'Unread');
+      await tester.tap(unread);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(unread).selected, isTrue);
+      expect(find.text('No unread chats'), findsOneWidget);
+      await tester.longPress(unread);
+      await tester.pumpAndSettle();
+      expect(find.text('Delete section'), findsNothing);
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Favorites'));
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Favorites'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(unread).selected, isFalse);
+      await tester.ensureVisible(unread);
+      await tester.tap(unread);
+      await tester.pumpAndSettle();
+      expect(
+          tester.widget<RoomsPage>(find.byType(RoomsPage)).unreadOnly, isTrue);
+      await tester.enterText(find.byType(TextField).first, 'engineering');
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(unread).selected, isFalse);
+      expect(
+          tester.widget<RoomsPage>(find.byType(RoomsPage)).unreadOnly, isFalse);
+    });
+
     testWidgets('custom section creation at width $width', (tester) async {
       app.accountPreferencesDatabase =
           await tester.runAsync(() => Hive.openBox('section-preferences'));
       addTearDown(() => app.accountPreferencesDatabase = null);
       await mount(tester, width);
       expect(find.byTooltip('Create section'), findsOneWidget);
+      await tester.ensureVisible(find.byTooltip('Create section'));
       await tester.tap(find.byTooltip('Create section'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Create'));
@@ -252,11 +363,14 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(find.widgetWithText(ChoiceChip, 'Tech'), findsOneWidget);
+      final customChip =
+          tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Tech'));
+      expect(customChip.selected, isTrue);
+      expect(customChip.showCheckmark, isFalse);
       expect(
           tester.getCenter(find.byTooltip('Create section')).dx,
-          greaterThan(tester
-              .getCenter(find.widgetWithText(ChoiceChip, 'Tech'))
-              .dx),
+          greaterThan(
+              tester.getCenter(find.widgetWithText(ChoiceChip, 'Tech')).dx),
           reason: 'The add-section chip stays after custom sections.');
       expect(find.text('No chats in this section'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -312,6 +426,41 @@ void main() {
     });
   }
 
+  testWidgets('legacy custom Unread is preserved and disambiguated',
+      (tester) async {
+    app.accountPreferencesDatabase =
+        await tester.runAsync(() => Hive.openBox('section-preferences'));
+    addTearDown(() => app.accountPreferencesDatabase = null);
+    final saved = {
+      'unread': {
+        'name': 'Unread',
+        'rooms': {
+          'legacy-chat': {
+            'id': 'legacy-chat',
+            'title': 'Legacy section chat',
+            'type': 'group',
+            'creatorId': 'creator',
+            'created': '2026-11-28T06:00:00Z',
+          }
+        },
+      }
+    };
+    await tester.runAsync(() =>
+        app.accountPreferencesDatabase!.put(ChatSections.storageKey, saved));
+    await mount(tester, 1200);
+    final custom = find.widgetWithText(ChoiceChip, 'Unread (custom)');
+    expect(find.widgetWithText(ChoiceChip, 'Unread'), findsOneWidget);
+    await tester.ensureVisible(custom);
+    await tester.tap(custom);
+    await tester.pumpAndSettle();
+    expect(find.text('Legacy section chat'), findsOneWidget);
+    expect(
+        tester.widget<RoomsPage>(find.byType(RoomsPage)).unreadOnly, isFalse);
+    expect(app.accountPreferencesDatabase!.get(ChatSections.storageKey), saved);
+    expect(tester.getCenter(find.byTooltip('Create section')).dx,
+        greaterThan(tester.getCenter(custom).dx));
+  });
+
   testWidgets(
       'section shows saved chat outside loaded page and hides blocked chat',
       (tester) async {
@@ -348,6 +497,117 @@ void main() {
     expect(find.text('No chats in this section'), findsOneWidget);
   });
 
+  for (final width in [390.0, 1200.0]) {
+    testWidgets('custom section deletion at width $width', (tester) async {
+      app.accountPreferencesDatabase =
+          await tester.runAsync(() => Hive.openBox('section-preferences'));
+      addTearDown(() => app.accountPreferencesDatabase = null);
+      await tester.runAsync(() async {
+        await ChatSections.capture().create('Tech');
+        await ChatSections.capture().create('Work');
+      });
+      await mount(tester, width);
+      final tech = find.widgetWithText(ChoiceChip, 'Tech');
+      await tester.ensureVisible(tech);
+      await tester.tap(tech);
+      await tester.pumpAndSettle();
+      await tester.longPress(tech);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+      await tester.tap(find.text('Delete section'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('chats will be kept'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(tech).selected, isTrue);
+      await tester.longPress(tech);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete section'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await app.accountPreferencesDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      expect(tech, findsNothing);
+      expect(find.widgetWithText(ChoiceChip, 'Work'), findsOneWidget);
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'All'));
+      expect(
+          tester
+              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All'))
+              .selected,
+          isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('right-click deletion preserves another selected section',
+      (tester) async {
+    app.accountPreferencesDatabase =
+        await tester.runAsync(() => Hive.openBox('section-preferences'));
+    addTearDown(() => app.accountPreferencesDatabase = null);
+    await tester.runAsync(() async {
+      await ChatSections.capture().create('Tech');
+      await ChatSections.capture().create('Work');
+    });
+    await mount(tester, 1200);
+    final work = find.widgetWithText(ChoiceChip, 'Work');
+    await tester.ensureVisible(work);
+    await tester.tap(work);
+    await tester.pumpAndSettle();
+    final tech = find.widgetWithText(ChoiceChip, 'Tech');
+    await tester.ensureVisible(tech);
+    await tester.tap(tech, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete section'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await app.accountPreferencesDatabase!.flush();
+    });
+    await tester.pumpAndSettle();
+    expect(tech, findsNothing);
+    expect(tester.widget<ChoiceChip>(work).selected, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final change in ['account', 'restore', 'replacement']) {
+    testWidgets('stale section delete confirmation preserves $change',
+        (tester) async {
+      app.accountPreferencesDatabase =
+          await tester.runAsync(() => Hive.openBox('section-preferences'));
+      final generation = app.currentAccountGeneration;
+      addTearDown(() {
+        app.accountPreferencesDatabase = null;
+        app.currentAccountGeneration = generation;
+        app.databaseRestoreInProgress.value = false;
+      });
+      await tester.runAsync(() => ChatSections.capture().create('Tech'));
+      await mount(tester, 390);
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
+      await tester.longPress(find.widgetWithText(ChoiceChip, 'Tech'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete section'));
+      await tester.pumpAndSettle();
+      if (change == 'account') {
+        app.currentAccountGeneration++;
+      } else if (change == 'restore') {
+        app.databaseRestoreInProgress.value = true;
+        app.databaseRestoreInProgress.value = false;
+      } else {
+        await tester.runAsync(() async {
+          final store = ChatSections.capture();
+          await store.delete(store.sections.single);
+          await store.create('Tech');
+        });
+      }
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(ChatSections.capture().sections.single.name, 'Tech');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final restore in [false, true]) {
     testWidgets(
         'stale section dialogs cannot write after ${restore ? 'restore' : 'account change'}',
@@ -361,6 +621,7 @@ void main() {
         app.databaseRestoreInProgress.value = false;
       });
       await mount(tester, 390);
+      await tester.ensureVisible(find.byTooltip('Create section'));
       await tester.tap(find.byTooltip('Create section'));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -384,6 +645,7 @@ void main() {
     app.accountPreferencesDatabase = box;
     addTearDown(() => app.accountPreferencesDatabase = null);
     await mount(tester, 390);
+    await tester.ensureVisible(find.byTooltip('Create section'));
     await tester.tap(find.byTooltip('Create section'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const ValueKey('section-name')), 'Tech');
@@ -407,6 +669,7 @@ void main() {
     app.accountPreferencesDatabase = box;
     addTearDown(() => app.accountPreferencesDatabase = null);
     await mount(tester, 390);
+    await tester.ensureVisible(find.byTooltip('Create section'));
     await tester.tap(find.byTooltip('Create section'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const ValueKey('section-name')), 'Tech');
@@ -506,6 +769,33 @@ void main() {
     expect(find.byType(NavigationBar), findsOneWidget);
   });
 
+  testWidgets('desktop Back deselects the chat and preserves inbox search',
+      (tester) async {
+    await mount(tester, 1440);
+    await tester.enterText(find.byType(TextField).first, 'engineering');
+    await tester.tap(find.byKey(const ValueKey('room-room-a')));
+    await tester.pumpAndSettle();
+    expect(find.byType(MessagesPage), findsOneWidget);
+    final back = find.byTooltip('Back to messages');
+    expect(back, findsOneWidget);
+    await tester.tap(back);
+    await tester.pumpAndSettle();
+    expect(find.byType(MessagesPage, skipOffstage: false), findsNothing);
+    expect(find.text('Select a conversation'), findsOneWidget);
+    expect(tester.widget<RoomsPage>(find.byType(RoomsPage)).selectedRoomId,
+        isNull);
+    expect(find.text('engineering'), findsOneWidget);
+    tester.view.physicalSize = const Size(390, 900);
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(1440, 900);
+    await tester.pumpAndSettle();
+    expect(find.text('Select a conversation'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('room-room-a')));
+    await tester.pumpAndSettle();
+    expect(find.byType(MessagesPage), findsOneWidget);
+    expect(api.requestedRooms, ['room-a', 'room-a']);
+  });
+
   testWidgets('1280 by 800 launch size shows the desktop workspace',
       (tester) async {
     await mount(tester, 1280);
@@ -573,10 +863,10 @@ void main() {
   testWidgets('search still submits, selects results and clears the field',
       (tester) async {
     await mount(tester, 390);
-    await tester.enterText(find.byType(TextField).first, 'engineering');
+    await tester.enterText(find.byType(TextField).first, 'Search');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(api.searchedQueries, ['engineering']);
+    expect(api.searchedQueries, ['Search']);
     await tester.tap(find.text('Search result space'));
     await tester.pumpAndSettle();
     expect(api.requestedRooms, ['search-room']);
@@ -590,6 +880,172 @@ void main() {
     expect(
         tester.widget<TextField>(find.byType(TextField).first).controller!.text,
         isEmpty);
+  });
+
+  testWidgets('global search shows local matches immediately while refreshing',
+      (tester) async {
+    await tester.runAsync(() async {
+      app.roomsDatabase = await Hive.openBox('rooms');
+      await app.roomsDatabase!.put('rooms', [
+        {'id': 'cached', 'title': 'Needle cached room'}
+      ]);
+    });
+    final pending = Completer<Map<String, dynamic>>();
+    api.searchResponse = (_) => pending.future;
+    await mount(tester, 1440);
+    await tester.enterText(find.byType(TextField).first, 'Needle');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Needle cached room'), findsOneWidget);
+    expect(api.searchedQueries, isEmpty);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Needle cached room'), findsOneWidget);
+    pending.complete({'items': []});
+    await tester.pumpAndSettle();
+    expect(find.text('Needle cached room'), findsOneWidget);
+  });
+
+  testWidgets('macOS mouse Load more keeps global search open and query intact',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await tester.runAsync(() async {
+      app.roomsDatabase = await Hive.openBox('rooms');
+      await app.roomsDatabase!.put(
+          'rooms',
+          List.generate(
+              25, (i) => {'id': 'cached-$i', 'title': 'Needle cached $i'}));
+    });
+    await mount(tester, 1440);
+    final field = find.byType(TextField).first;
+    await tester.enterText(field, 'Needle');
+    await tester.pumpAndSettle();
+    final bloc = tester.element(find.byType(HomePage)).read<SearchBloc>();
+    expect((bloc.state as SearchLoaded).results, hasLength(10));
+    final list = find.byKey(const ValueKey('global-search-Needle'));
+    final position = tester
+        .state<ScrollableState>(
+            find.descendant(of: list, matching: find.byType(Scrollable)))
+        .position;
+    // Expose the footer without a ScrollUpdateNotification: the separate drag
+    // regression covers automatic paging; this one must exercise the button.
+    position.correctPixels(position.maxScrollExtent);
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    position.notifyListeners();
+    await tester.pump();
+    expect((bloc.state as SearchLoaded).results, hasLength(10),
+        reason: 'Revealing the button must not pre-load its next batch.');
+    final button = find.widgetWithText(TextButton, 'Load more results');
+    expect(button.hitTestable(), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: tester.getCenter(button));
+    await mouse.down(tester.getCenter(button));
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect((bloc.state as SearchLoaded).results.length, greaterThan(10),
+        reason: 'The mouse click must reveal the next buffered results.');
+    expect(list, findsOneWidget,
+        reason: 'Pagination must not dismiss the search overlay.');
+    expect(tester.widget<TextField>(field).controller!.text, 'Needle');
+    expect(tester.widget<TextField>(field).focusNode!.hasFocus, isFalse,
+        reason: 'Publishing a page must not steal focus back from the menu.');
+    await mouse.down(tester.getCenter(find.text('Messages').first));
+    await mouse.up();
+    // A result publication queued during dismissal must not reopen the menu.
+    bloc.add(const LoadMoreSearchResults());
+    await tester.pumpAndSettle();
+    expect(list, findsNothing,
+        reason: 'Clicking outside must still dismiss the overlay.');
+    bloc.add(const LoadMoreSearchResults());
+    await tester.pumpAndSettle();
+    expect(list, findsNothing,
+        reason: 'A later result emission must not reopen a dismissed overlay.');
+    expect(tester.widget<TextField>(field).controller!.text, 'Needle');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('global search scroll reveals the next buffered local matches',
+      (tester) async {
+    await tester.runAsync(() async {
+      app.roomsDatabase = await Hive.openBox('rooms');
+      await app.roomsDatabase!.put(
+          'rooms',
+          List.generate(
+              25, (i) => {'id': 'cached-$i', 'title': 'Needle cached $i'}));
+    });
+    await mount(tester, 1440);
+    await tester.enterText(find.byType(TextField).first, 'Needle');
+    await tester.pumpAndSettle();
+    final bloc = tester.element(find.byType(HomePage)).read<SearchBloc>();
+    expect((bloc.state as SearchLoaded).results.length, 10);
+    await tester.drag(find.byKey(const ValueKey('global-search-Needle')),
+        const Offset(0, -700));
+    await tester.pumpAndSettle();
+    expect(
+        (bloc.state as SearchLoaded).results.length, greaterThanOrEqualTo(20));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'global search labels markdown-only and HTML-only message matches',
+      (tester) async {
+    app.messagesDatabase = _MemoryCacheBox();
+    await app.messagesDatabase!.put('room', [
+      {
+        'id': 'markdown-only',
+        'roomId': 'room',
+        'markdown': 'Needle markdown-only result'
+      },
+      {
+        'id': 'html-only',
+        'roomId': 'room',
+        'html': '<p>Needle HTML-only result</p>'
+      },
+    ]);
+    await mount(tester, 1440);
+    await tester.enterText(find.byType(TextField).first, 'Needle');
+    await tester.pumpAndSettle();
+    expect(find.text('Needle markdown-only result'), findsOneWidget);
+    expect(find.text('Needle HTML-only result'), findsOneWidget);
+    expect(find.text('Result'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'a global message result opens its exact room and message context',
+      (tester) async {
+    app.searchDatabase = _MemoryCacheBox();
+    app.messagesDatabase = _MemoryCacheBox();
+    await app.messagesDatabase!.put('context-room', [
+      {
+        'id': 'context-message',
+        'roomId': 'context-room',
+        'roomType': 'group',
+        'text': 'Needle cached original',
+        'created': '2026-11-28T06:00:00Z'
+      }
+    ]);
+    await mount(tester, 1440);
+    await tester.enterText(find.byType(TextField).first, 'Needle');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Needle cached original'));
+    await tester.pumpAndSettle();
+    final conversation = tester.widget<MessagesPage>(find.byType(MessagesPage));
+    expect(conversation.roomId, 'context-room');
+    expect(conversation.initialMessage?.id, 'context-message');
+    expect(api.requestedMessageContexts, ['context-message']);
+    await tester.tap(find.text('Back to conversation'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'Needle');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Needle cached original'));
+    await tester.pumpAndSettle();
+    expect(
+        api.requestedMessageContexts, ['context-message', 'context-message']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('searches while typing and shows an explicit empty result',
@@ -655,6 +1111,35 @@ void main() {
     pending.complete(
         {'id': 'late-direct', 'title': 'Codex User', 'type': 'direct'});
     await tester.pumpAndSettle();
+    expect(api.requestedRooms, ['room-a']);
+  });
+
+  testWidgets('Back prevents a pending person lookup reopening a conversation',
+      (tester) async {
+    final pending = Completer<Map<String, dynamic>?>();
+    api.resolvePerson = () => pending.future;
+    api.searchResponse = (_) async => {
+          'items': [
+            {
+              'type': 'person',
+              'data': {'id': 'person-codex', 'displayName': 'Codex User'}
+            },
+          ],
+        };
+    await mount(tester, 1440);
+    await tester.tap(find.byKey(const ValueKey('room-room-a')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'Codex');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codex User'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Back to messages'));
+    await tester.pumpAndSettle();
+    pending.complete(
+        {'id': 'late-direct', 'title': 'Codex User', 'type': 'direct'});
+    await tester.pumpAndSettle();
+    expect(find.byType(MessagesPage, skipOffstage: false), findsNothing);
+    expect(find.text('Select a conversation'), findsOneWidget);
     expect(api.requestedRooms, ['room-a']);
   });
 
@@ -724,8 +1209,16 @@ void main() {
     expect(find.text('No spaces or people found'), findsNothing);
   });
 
-  test('legacy unfiltered caches are replaced and new caches are reused',
+  test('saved search content is filtered locally and refreshed in background',
       () async {
+    api.searchResponse = (_) async => {
+          'items': [
+            {
+              'type': 'room',
+              'data': {'id': 'search-room', 'title': 'Codex space'}
+            }
+          ],
+        };
     app.searchDatabase = await Hive.openBox('search');
     await app.searchDatabase!.putAll({
       'codex': [
@@ -738,16 +1231,18 @@ void main() {
     });
     final bloc = SearchBloc(webexApis: api);
     try {
-      var loaded = bloc.stream.firstWhere((state) => state is SearchLoaded);
+      var loaded = bloc.stream
+          .firstWhere((state) => state is SearchLoaded && !state.isRefreshing);
       bloc.add(const PerformSearch('Codex'));
       var state =
           await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
       expect(api.searchedQueries, ['Codex']);
       expect(state.results.single.data['id'], 'search-room');
-      loaded = bloc.stream.firstWhere((state) => state is SearchLoaded);
+      loaded = bloc.stream
+          .firstWhere((state) => state is SearchLoaded && !state.isRefreshing);
       bloc.add(const PerformSearch('CODEX'));
       state = await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
-      expect(api.searchedQueries, ['Codex']);
+      expect(api.searchedQueries, ['Codex', 'CODEX']);
       expect(state.results.single.data['id'], 'search-room');
     } finally {
       await bloc.close();
@@ -778,6 +1273,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(NavigationBar), findsOneWidget);
     expect(find.text('engineering'), findsOneWidget);
+    expect(find.byType(MessagesPage, skipOffstage: false), findsNothing);
+    tester.view.physicalSize = const Size(1440, 900);
+    await tester.pumpAndSettle();
+    expect(find.text('Select a conversation'), findsOneWidget);
   });
 
   testWidgets(

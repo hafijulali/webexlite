@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:collection/collection.dart';
 
 import 'dart:io';
 
@@ -25,6 +26,7 @@ import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
 import 'core/services/legacy_account_migration.dart';
 import 'core/services/webex_service_session.dart';
+import 'core/services/webex_rest_transport.dart';
 import 'core/services/message_notifications.dart';
 import 'core/services/notification_platform.dart';
 import 'core/services/app_logging.dart';
@@ -120,6 +122,9 @@ Future<void> Function()? databaseRestoreUiBarrier;
 Future<void> pauseServicesForDatabaseRestore(
     {WebexServiceSession? services}) async {
   ++currentAccountGeneration;
+  accountPreferencesDatabase = null;
+  _pendingLegacyConnection = null;
+  _pendingLegacyAuthority = null;
   currentUserEmail = null;
   messageNotifications.endSession();
   activeWebexApi.value = null;
@@ -127,7 +132,7 @@ Future<void> pauseServicesForDatabaseRestore(
   accessToken = null;
   await databaseRestoreUiBarrier?.call();
   // Drain queued service changes and close Mercury before touching databases.
-  await (services ?? _serviceSession).update(null);
+  await (services ?? _legacyAccountServices ?? _serviceSession).update(null);
 }
 
 Future<WebexApis?> resumeServicesAfterDatabaseRestore(
@@ -397,15 +402,114 @@ Future<void> initApp() async {
 
 Future<void> _initCloud() async {}
 
-Future<WebexApis?> initServices() async {
+Future<WebexApis?> initServices({WebexServiceSession? services}) async {
   tz_latest.initializeTimeZones();
   tz.setLocalLocation(tz.getLocation('Asia/Kolkata'));
   if (accountsDatabase != null) {
     await initializeAccountServices();
-    if (!accountCoordinator!.legacyMode) return activeWebexApi.value;
+    final coordinator = accountCoordinator!;
+    if (coordinator.legacyMode && !databaseRestoreNeedsRecovery) {
+      return resumeLegacyAccountServices(
+          coordinator: coordinator,
+          expectedCredential:
+              settingsDatabase?.get(Constants().tokenSettingsKey),
+          expectedState: coordinator.repository.state,
+          services: services);
+    }
+    return activeWebexApi.value;
   }
   final storedToken = settingsDatabase?.get(Constants().tokenSettingsKey);
-  return applyStoredToken(storedToken);
+  return applyStoredToken(storedToken, services: services);
+}
+
+/// Resumes the original unbound runtime only under explicit coordinator authority.
+Future<WebexApis?> resumeLegacyAccountServices({
+  required AccountCoordinator coordinator,
+  required dynamic expectedCredential,
+  required AccountState expectedState,
+  WebexServiceSession? services,
+}) async {
+  const equality = DeepCollectionEquality();
+  // Snapshot before the coordinator busy notification can invoke other writers.
+  final credential = jsonDecode(jsonEncode(expectedCredential));
+  final state = expectedState.toMap();
+  final activeServices = services ?? _serviceSession;
+  bool ownsCredential() =>
+      identical(accountCoordinator, coordinator) &&
+      !databaseRestoreNeedsRecovery &&
+      equality.equals(coordinator.repository.state.toMap(), state) &&
+      equality.equals(
+          settingsDatabase?.get(Constants().tokenSettingsKey), credential);
+  return coordinator.runLegacySession(
+      (ownsSession) async {
+        final saved =
+            Token.fromStorage(Map<String, dynamic>.from(credential as Map));
+        if (saved.accessToken.isEmpty) {
+          throw const FormatException('Missing credential');
+        }
+        _publishAccountContext(null);
+        final api = await activeServices.prepare(saved);
+        if (!ownsSession()) throw StateError('Legacy session superseded');
+        // All caches belong to this sole legacy runtime, never a canonical UID.
+        currentUserDatabase = legacyDatabaseBoxes['currentuser'];
+        blockDatabase = legacyDatabaseBoxes['block'];
+        peopleDatabase = legacyDatabaseBoxes['people'];
+        searchDatabase = legacyDatabaseBoxes['search'];
+        roomsDatabase = legacyDatabaseBoxes['rooms'];
+        messagesDatabase = legacyDatabaseBoxes['messages'];
+        meetingsDatabase = legacyDatabaseBoxes['meetings'];
+        callsDatabase = legacyDatabaseBoxes['calls'];
+        favoritesDatabase = legacyDatabaseBoxes['favorites'];
+        accountPreferencesDatabase = legacyDatabaseBoxes['settings'];
+        token = saved;
+        accessToken = saved.accessToken;
+        _legacyAccountServices = activeServices;
+        _pendingLegacyConnection = api;
+        _pendingLegacyAuthority = ownsCredential;
+        if (api != null) messageNotifications.bind(api);
+        activeWebexApi.value = api;
+        return api;
+      },
+      canActivate: ownsCredential,
+      stop: () async {
+        // Invalidate UI before draining the transport, including canceled entry.
+        final api = activeServices.current;
+        if (identical(accountCoordinator, coordinator) &&
+            (activeWebexApi.value == null ||
+                identical(activeWebexApi.value, api))) {
+          await pauseServicesForDatabaseRestore(services: activeServices);
+        } else {
+          await activeServices.update(null);
+        }
+        if (identical(_legacyAccountServices, activeServices)) {
+          _legacyAccountServices = null;
+        }
+      });
+}
+
+WebexServiceSession? _legacyAccountServices;
+WebexApis? _pendingLegacyConnection;
+bool Function()? _pendingLegacyAuthority;
+
+/// Called only after the restored authenticated shell has painted its caches.
+void startRestoredLegacySession(WebexApis api) {
+  final coordinator = accountCoordinator;
+  if (!(_pendingLegacyAuthority?.call() ?? false) ||
+      !identical(_pendingLegacyConnection, api) ||
+      !identical(activeWebexApi.value, api) ||
+      !identical(_legacyAccountServices?.current, api) ||
+      coordinator == null ||
+      !coordinator.legacyMode ||
+      coordinator.busy ||
+      coordinator.accounts.isNotEmpty ||
+      coordinator.activeUid != null ||
+      databaseRestoreInProgress.value ||
+      databaseRestoreNeedsRecovery) {
+    return;
+  }
+  _pendingLegacyConnection = null;
+  _pendingLegacyAuthority = null;
+  _legacyAccountServices?.connect();
 }
 
 /// Wires the account authority once. Optional factories keep native vault and
@@ -498,7 +602,7 @@ WebexServiceSession _accountSession(AccountRepository repository, AccountRecord 
   WebexApis? api;
   return WebexServiceSession(
     createApi: (credential) {
-      final created = WebexApis(token: credential,
+      final created = createWebexRestApi(token: credential,
         clientId: dotenv.env['CLIENT_ID'], clientSecret: dotenv.env['CLIENT_SECRET'],
         onTokenRefreshed: (refreshed) async {
           try {
@@ -523,10 +627,16 @@ WebexServiceSession _accountSession(AccountRepository repository, AccountRecord 
         unawaited(messageNotifications.handleEvent(frame));
       }
     },
-    onConnectionError: (_) {
+    onConnectionError: (error) {
       final current = api;
       if (current != null) messageNotifications.startRestFallback(current);
-      logger?.warn('Real-time connection unavailable; REST remains available.',
+      // MercuryException messages are sanitized by the transport (e.g. HTTP
+      // status only); never stringify arbitrary exceptions.
+      final reason = error is MercuryException
+          ? error.message
+          : error.runtimeType.toString();
+      logger?.warn(
+          'Real-time connection unavailable: $reason; REST remains available.',
           source: 'accounts');
     },
   );
@@ -671,7 +781,7 @@ Future<void> signOutServices({WebexServiceSession? services}) async {
         source: 'initServices');
   });
   try {
-    await (services ?? _serviceSession).update(null);
+    await (services ?? _legacyAccountServices ?? _serviceSession).update(null);
   } catch (_) {
     // Transport cleanup cannot prevent local logout and credential revocation.
     logger?.warn('Real-time cleanup failed during sign-out',
@@ -690,7 +800,7 @@ Future<void> signOutServices({WebexServiceSession? services}) async {
 final WebexServiceSession _serviceSession = WebexServiceSession(
   createApi: (initialToken) {
     late final WebexApis api;
-    api = WebexApis(
+    api = createWebexRestApi(
       token: initialToken,
       clientId: dotenv.env['CLIENT_ID'],
       clientSecret: dotenv.env['CLIENT_SECRET'],

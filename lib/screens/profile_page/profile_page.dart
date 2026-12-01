@@ -5,6 +5,7 @@ import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
 
 import '../../init.dart';
+import '../../core/services/person_cache.dart';
 
 class ProfilePage extends StatefulWidget {
   final String? roomId;
@@ -21,10 +22,13 @@ class ProfilePage extends StatefulWidget {
 }
 
 class _ProfilePageState extends State<ProfilePage> {
+  static final _roomRequests =
+      Expando<Map<String, Future<Map<String, dynamic>>>>();
   Map<String, dynamic>? _profileData;
   bool _isLoading = true;
   String? _error;
   String _title = 'Profile';
+  int _request = 0;
 
   @override
   void initState() {
@@ -32,60 +36,113 @@ class _ProfilePageState extends State<ProfilePage> {
     _loadProfile();
   }
 
-  Future<void> _loadProfile() async {
+  Future<void> _loadProfile({bool force = false}) async {
+    final request = ++_request;
     final generation = currentAccountGeneration;
     final userDatabase = currentUserDatabase;
+    final rooms = roomsDatabase;
     final activeApi = activeWebexApi.value;
+    final api = context.read<WebexApis>();
     bool ownsRequest() =>
         mounted &&
+        request == _request &&
         generation == currentAccountGeneration &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery &&
         identical(userDatabase, currentUserDatabase) &&
-        identical(activeApi, activeWebexApi.value);
+        identical(rooms, roomsDatabase) &&
+        identical(activeApi, activeWebexApi.value) &&
+        (activeApi == null || identical(activeApi, api)) &&
+        identical(api, context.read<WebexApis>());
+    if (!ownsRequest()) {
+      if (mounted && request == _request) {
+        setState(() {
+          _profileData = null;
+          _isLoading = false;
+          _error = 'Profile unavailable for the current account.';
+        });
+      }
+      return;
+    }
+    if (force) {
+      setState(() {
+        _error = null;
+        _isLoading = _profileData == null;
+      });
+    }
     try {
       Map<String, dynamic>? data;
 
       if (widget.roomId != null) {
         _title = 'Room Details';
-        // Fetch room details
-        final webexApis = context.read<WebexApis>();
-        final roomResponse = await webexApis.getRoom(widget.roomId!);
-        if (roomResponse['id'] != null) {
-          data = roomResponse;
-        }
-      } else if (widget.personEmail != null) {
-        _title = 'Person Details';
-        // Fetch person details
-        final webexApis = context.read<WebexApis>();
-        final peopleResponse =
-            await webexApis.getPeople(email: widget.personEmail);
-        if (peopleResponse['items'] != null &&
-            (peopleResponse['items'] as List).isNotEmpty) {
-          data = peopleResponse['items'][0];
-        }
-      } else {
-        // Default: show current user profile
-        _title = 'Profile';
-
-        // First try to get from cache
-        final userDataRaw = userDatabase?.get('me');
-        if (userDataRaw != null) {
-          data = Map<String, dynamic>.from(userDataRaw as Map);
-        } else {
-          // Fetch from API if not cached
-          final webexApis = context.read<WebexApis>();
-          final meResponse = await webexApis.getMe();
-          if (!ownsRequest()) {
-            return;
+        final roomId = widget.roomId!;
+        final detailKey = '_roomProfile.v1:$roomId';
+        var fresh = false;
+        try {
+          final stored = rooms?.get(detailKey);
+          if (stored is Map) {
+            data = _roomRow(stored['data'], roomId);
+            final at = stored['fetchedAt'];
+            final age =
+                at is int ? DateTime.now().millisecondsSinceEpoch - at : -1;
+            fresh = data != null &&
+                age >= 0 &&
+                age < PersonCache.ttl.inMilliseconds;
           }
-          if (meResponse['id'] != null) {
-            await userDatabase?.put('me', meResponse);
-            if (!ownsRequest()) {
-              return;
+          // List rows are useful display seeds, never evidence of full details.
+          if (data == null) {
+            final list = rooms?.get('rooms');
+            if (list is List) {
+              for (final item in list) {
+                data = _roomRow(item, roomId);
+                if (data != null) break;
+              }
             }
-            currentUserEmail = _profileEmail(meResponse);
-            data = meResponse;
           }
+        } catch (_) {/* Missing/closed room cache must not block details. */}
+        if (data != null && ownsRequest()) {
+          _profileData = data;
+          _isLoading = false;
+          if (fresh && !force) return;
         }
+        final pending = _roomRequests[api] ??= {};
+        final requestKey = '$generation/${identityHashCode(rooms)}/$roomId';
+        final response = await pending.putIfAbsent(requestKey, () async {
+          try {
+            return await api.getRoom(roomId);
+          } finally {
+            pending.remove(requestKey);
+          }
+        });
+        if (!ownsRequest()) return;
+        data = _roomRow(response, roomId);
+        if (data == null) throw StateError('Room unavailable');
+        try {
+          if (rooms != null && rooms.isOpen && ownsRequest()) {
+            // Never replace the room-list snapshot with a detail response.
+            await rooms.put(detailKey, {
+              'data': data,
+              'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+            });
+          }
+        } catch (_) {/* Fresh details remain usable without persistence. */}
+      } else {
+        final self = widget.personEmail == null;
+        _title = self ? 'Profile' : 'Person Details';
+        final cache = PersonCache(api);
+        final cached = cache.read(email: widget.personEmail, self: self);
+        if (cached != null && ownsRequest()) {
+          _profileData = cached.data;
+          _isLoading = false;
+          if (!force && cached.isFresh) return;
+        }
+        data = await cache.load(
+            email: widget.personEmail,
+            self: self,
+            force: force,
+            isCurrent: ownsRequest);
+        if (!ownsRequest()) return;
+        if (self) currentUserEmail = _profileEmail(data);
       }
 
       if (!ownsRequest()) {
@@ -94,6 +151,7 @@ class _ProfilePageState extends State<ProfilePage> {
       setState(() {
         _profileData = data;
         _isLoading = false;
+        _error = null;
       });
     } catch (_) {
       if (!ownsRequest()) {
@@ -104,6 +162,23 @@ class _ProfilePageState extends State<ProfilePage> {
         _isLoading = false;
       });
     }
+  }
+
+  Map<String, dynamic>? _roomRow(dynamic value, String roomId) {
+    if (value is! Map || value['id'] != roomId) return null;
+    final row = Map<String, dynamic>.from(value);
+    for (final field in [
+      'title',
+      'type',
+      'nickName',
+      'orgId',
+      'created',
+      'lastActivity',
+      'displayName'
+    ]) {
+      if (row[field] != null && row[field] is! String) return null;
+    }
+    return row;
   }
 
   String? _profileEmail(Map<String, dynamic> data) {
@@ -123,7 +198,13 @@ class _ProfilePageState extends State<ProfilePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: PackerAppBar(
-        actions: const [],
+        leading: const BackButton(),
+        actions: [
+          IconButton(
+              tooltip: 'Refresh profile',
+              onPressed: () => _loadProfile(force: true),
+              icon: const Icon(Icons.refresh)),
+        ],
         center: Text(_title),
       ),
       body: _buildBody(),
@@ -135,7 +216,7 @@ class _ProfilePageState extends State<ProfilePage> {
       return const Center(child: CircularProgressIndicator());
     }
 
-    if (_error != null) {
+    if (_error != null && _profileData == null) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -143,6 +224,9 @@ class _ProfilePageState extends State<ProfilePage> {
             const Icon(Icons.error_outline, size: 48, color: Colors.red),
             const SizedBox(height: 16),
             Text('Error: $_error'),
+            TextButton(
+                onPressed: () => _loadProfile(force: true),
+                child: const Text('Retry')),
           ],
         ),
       );
@@ -155,6 +239,13 @@ class _ProfilePageState extends State<ProfilePage> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (_error != null)
+          ListTile(
+            title: const Text('Could not refresh this profile.'),
+            trailing: TextButton(
+                onPressed: () => _loadProfile(force: true),
+                child: const Text('Retry')),
+          ),
         _buildHeader(),
         const SizedBox(height: 16),
         _buildInfoCard(),
@@ -163,8 +254,9 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Widget _buildHeader() {
+    final name = _profileData!['displayName'] ?? _profileData!['title'];
     final displayName =
-        _profileData!['displayName'] ?? _profileData!['title'] ?? 'Unknown';
+        name is String && name.trim().isNotEmpty ? name : 'Unknown';
 
     return Card(
       child: Padding(
@@ -271,7 +363,8 @@ class _ProfilePageState extends State<ProfilePage> {
     if (_profileData!['lastActivity'] != null) {
       items.add(_buildInfoRow(
         'Last Activity',
-        formatDateTime(parseIso8601Utc(_profileData!['lastActivity'] as String)),
+        formatDateTime(
+            parseIso8601Utc(_profileData!['lastActivity'] as String)),
         Icons.access_time,
       ));
     }

@@ -139,6 +139,7 @@ void main() {
   Future<void> conversation(WidgetTester tester,
       {bool active = true,
       GlobalKey<NavigatorState>? navigator,
+      Message? initialMessage,
       ValueNotifier<bool>? activity}) async {
     await tester.pumpWidget(ChangeNotifierProvider<LocalUnread>.value(
         value: unread,
@@ -154,6 +155,7 @@ void main() {
                             roomId: 'r',
                             roomTitle: 'Space',
                             roomType: 'group',
+                            initialMessage: initialMessage,
                             isActive: visible)))))));
     await tester.pump();
   }
@@ -273,12 +275,14 @@ void main() {
       await tester.tap(find.text(tab).last);
       await tester.pump();
       held.complete({
-        'items': [unreadMessage(3).toJson()]
+        'items': [unreadMessage(3).toJson(), unreadMessage(2).toJson()]
       });
       await tester.pumpAndSettle();
       expect(unread.hasUnread('r'), isTrue);
       await tester.tap(find.text('Messages').last);
       await tester.pumpAndSettle();
+      expect(find.text('Message 2'), findsOneWidget);
+      expect(find.text('Message 3'), findsOneWidget);
       expect(unread.hasUnread('r'), isFalse);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -324,6 +328,22 @@ void main() {
     await conversation(tester);
     await tester.pumpAndSettle();
     expect(unread.hasUnread('r'), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('visible verified target acknowledges while history is offline',
+      (tester) async {
+    api.targeted = unreadMessage(3);
+    api.response = () async => throw StateError('offline');
+    await conversation(tester, initialMessage: api.targeted);
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('unread-target-${api.targeted!.id}')),
+        findsOneWidget);
+    expect(unread.unreadMessages('r').map((message) => message.id),
+        isNot(contains(api.targeted!.id)));
+    expect(unread.unreadMessages('r').map((message) => message.id),
+        contains(unreadMessage(2).id));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -381,7 +401,7 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     held.complete({
-      'items': [unreadMessage(3).toJson()]
+      'items': [unreadMessage(3).toJson(), unreadMessage(2).toJson()]
     });
     await tester.pumpAndSettle();
     expect(unread.hasUnread('r'), isTrue);
@@ -394,6 +414,8 @@ void main() {
     expect(unread.hasUnread('r'), isTrue);
     navigator.currentState!.pop();
     await tester.pumpAndSettle();
+    expect(find.text('Message 2'), findsOneWidget);
+    expect(find.text('Message 3'), findsOneWidget);
     expect(unread.hasUnread('r'), isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -454,6 +476,10 @@ void main() {
             Theme.of(context).colorScheme.primary);
         expect(tester.takeException(), isNull);
         unread.acknowledgeRendered('r', [unreadMessage(3)]);
+        await tester.pump();
+        expect(dot, findsOneWidget,
+            reason: 'The separate unseen Message 2 remains unread');
+        unread.acknowledgeRendered('r', [unreadMessage(2)]);
         await tester.pump();
         expect(dot, findsNothing);
         expect(find.bySemanticsLabel('Unread messages'), findsNothing);

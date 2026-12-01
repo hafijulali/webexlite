@@ -34,14 +34,23 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   final Box<dynamic>? _meetings = meetingsDatabase;
   final Box<dynamic>? _settings = settingsDatabase;
   final int _accountGeneration = currentAccountGeneration;
+  final WebexApis? _publishedApi = activeWebexApi.value;
   bool get _active =>
-      !isClosed && _accountGeneration == currentAccountGeneration;
+      !isClosed &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery &&
+      _accountGeneration == currentAccountGeneration &&
+      identical(_meetings, meetingsDatabase) &&
+      identical(_publishedApi, activeWebexApi.value) &&
+      (_publishedApi == null || identical(_publishedApi, webexApis));
   Timer? _timer;
   int _generation = 0;
   int? _snapshotFetchedAt;
   String? _snapshotQueryDay;
   Future<void> _cacheWrites = Future.value();
   final _visitedPageLinks = <String>{};
+  bool _loading = false;
+  bool _cacheNeedsRepair = false;
 
   MeetingsBloc({required this.webexApis}) : super(MeetingsInitial()) {
     final cacheExpiryTime = _settings
@@ -54,30 +63,27 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
     });
 
     on<LoadMeetings>((event, emit) async {
-      if (!_active) return;
-      final generation = ++_generation;
+      if (!_active || _loading) return;
       final now = DateTime.now();
       final queryStart = DateTime(now.year, now.month, now.day);
       final queryDay = queryStart.toIso8601String();
-      _snapshotFetchedAt = null;
-      _snapshotQueryDay = queryDay;
-      _visitedPageLinks.clear();
-      if (!event.forceRefresh) {
+      MeetingsLoaded? previous =
+          state is MeetingsLoaded ? state as MeetingsLoaded : null;
+      if (previous == null) {
         try {
           final cachedItems = _meetings?.get('meetings');
           final cachedAt = _meetings?.get('meetings_cached_at') as int?;
           if (cachedItems is List &&
               cachedAt != null &&
               _meetings?.get('meetings_query_version') == 1 &&
-              _meetings?.get('meetings_query_day') == queryDay &&
-              DateTime.now().millisecondsSinceEpoch - cachedAt <
-                  Duration(minutes: cacheExpiryTime).inMilliseconds &&
+              _meetings?.get('meetings_query_day') is String &&
               _meetings!.containsKey('meetings_next_link')) {
             final meetings = cachedItems
                 .map((item) {
                   try {
                     return Meeting.fromJson(Map<String, dynamic>.from(item));
                   } catch (e, st) {
+                    _cacheNeedsRepair = true;
                     logger?.error(
                       'Error parsing cached meeting',
                       source: 'MeetingsBloc',
@@ -91,20 +97,38 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
                 .whereType<Meeting>()
                 .toList();
             _snapshotFetchedAt = cachedAt;
-            emit(MeetingsLoaded(
+            _snapshotQueryDay = _meetings!.get('meetings_query_day') as String;
+            previous = MeetingsLoaded(
               meetings: meetings,
               hasMore: _meetings!.get('meetings_next_link') != null,
               nextLink: _meetings!.get('meetings_next_link') as String?,
-            ));
-            return;
+            );
           }
         } catch (e, st) {
           logger?.error('Failed to load meetings from cache',
               source: 'MeetingsBloc', stackTrace: st);
         }
       }
-
-      emit(MeetingsLoading());
+      final currentQuery = _snapshotQueryDay == queryDay;
+      final stale = !currentQuery ||
+          _cacheNeedsRepair ||
+          _snapshotFetchedAt == null ||
+          now.millisecondsSinceEpoch < _snapshotFetchedAt! ||
+          now.millisecondsSinceEpoch - _snapshotFetchedAt! >=
+              Duration(minutes: cacheExpiryTime).inMilliseconds;
+      if (previous != null && !currentQuery) {
+        previous = previous.copyWith(
+            hasMore: false, clearNextLink: true, isCurrentQuery: false);
+      }
+      if (previous != null && !stale && !event.forceRefresh) {
+        if (!identical(previous, state)) emit(previous);
+        return;
+      }
+      final generation = ++_generation;
+      _loading = true;
+      emit(previous?.copyWith(
+              isRefreshing: true, isLoadingMore: false, isStale: stale) ??
+          MeetingsLoading());
 
       try {
         // The API defaults to one meetingSeries entry per recurring series and
@@ -124,32 +148,31 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
         if (!_active || emit.isDone || generation != _generation) return;
         if (response['items'] != null) {
           final meetings = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Meeting.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing API meeting',
-                    source: 'MeetingsBloc',
-                    stackTrace: st,
-                    extra: _failureDetails(e),
-                    tags: {'parsing_context': 'api_meeting'},
-                  );
-                  return null;
-                }
-              })
-              .whereType<Meeting>()
+              .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
               .toList();
           final nextLink = response['nextLink'] as String?;
           final fetchedAt = DateTime.now().millisecondsSinceEpoch;
           _snapshotFetchedAt = fetchedAt;
-          await _cacheMeetings(meetings, nextLink,
-              generation: generation, fetchedAt: fetchedAt, queryDay: queryDay);
+          _snapshotQueryDay = queryDay;
+          _cacheNeedsRepair = false;
+          _visitedPageLinks.clear();
+          String? persistenceError;
+          try {
+            await _cacheMeetings(meetings, nextLink,
+                generation: generation,
+                fetchedAt: fetchedAt,
+                queryDay: queryDay);
+          } catch (_) {
+            persistenceError =
+                'Meetings loaded, but could not be saved for offline use.';
+          }
           if (!_active || emit.isDone || generation != _generation) return;
           emit(MeetingsLoaded(
             meetings: meetings,
             hasMore: nextLink != null,
             nextLink: nextLink,
+            refreshError: persistenceError,
+            snapshotRevision: generation,
           ));
         } else {
           throw StateError('Missing meeting response items');
@@ -160,10 +183,19 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             source: 'MeetingsBloc', stackTrace: st, extra: details);
         if (_active && !emit.isDone && generation == _generation) {
           final status = details['http_status'];
-          emit(MeetingsError(status == null
+          final message = status == null
               ? 'Could not load meetings. Please try again.'
-              : 'Could not load meetings (HTTP $status). Please try again.'));
+              : 'Could not load meetings (HTTP $status). Please try again.';
+          emit(previous == null
+              ? MeetingsError(message)
+              : previous.copyWith(
+                  isRefreshing: false,
+                  isLoadingMore: false,
+                  isStale: true,
+                  refreshError: message));
         }
+      } finally {
+        _loading = false;
       }
     });
 
@@ -172,8 +204,21 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
       if (state is! MeetingsLoaded) return;
       final currentState = state as MeetingsLoaded;
 
-      if (!currentState.hasMore || currentState.isLoadingMore) return;
+      if (!currentState.hasMore ||
+          currentState.isLoadingMore ||
+          currentState.isRefreshing ||
+          !currentState.isCurrentQuery ||
+          _cacheNeedsRepair ||
+          _loading) {
+        return;
+      }
       if (currentState.nextLink == null) return;
+      final now = DateTime.now();
+      if (_snapshotQueryDay !=
+          DateTime(now.year, now.month, now.day).toIso8601String()) {
+        add(const LoadMeetings());
+        return;
+      }
 
       final generation = _generation;
       final fetchedAt = _snapshotFetchedAt;
@@ -194,21 +239,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
 
         if (response['items'] is List) {
           final newMeetings = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Meeting.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing API meeting (load more)',
-                    source: 'MeetingsBloc',
-                    stackTrace: st,
-                    extra: _failureDetails(e),
-                    tags: {'parsing_context': 'api_meeting'},
-                  );
-                  return null;
-                }
-              })
-              .whereType<Meeting>()
+              .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
               .toList();
 
           // Skip duplicates
@@ -227,8 +258,16 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
           final returnedLink = response['nextLink'] as String?;
           final nextLink =
               _visitedPageLinks.contains(returnedLink) ? null : returnedLink;
-          await _cacheMeetings(allMeetings, nextLink,
-              generation: generation, fetchedAt: fetchedAt, queryDay: queryDay);
+          String? persistenceError;
+          try {
+            await _cacheMeetings(allMeetings, nextLink,
+                generation: generation,
+                fetchedAt: fetchedAt,
+                queryDay: queryDay);
+          } catch (_) {
+            persistenceError =
+                'Meetings loaded, but could not be saved for offline use.';
+          }
           if (!_active ||
               emit.isDone ||
               generation != _generation ||
@@ -240,6 +279,9 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             hasMore: nextLink != null,
             isLoadingMore: false,
             nextLink: nextLink,
+            isStale: currentState.isStale,
+            refreshError: persistenceError,
+            snapshotRevision: currentState.snapshotRevision,
           ));
         } else {
           throw StateError('Missing meeting page items');

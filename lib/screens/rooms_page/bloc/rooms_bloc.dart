@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
-import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'rooms_event.dart';
@@ -12,7 +11,6 @@ import 'rooms_state.dart';
 class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final WebexApis webexApis;
   final Box<dynamic>? _rooms = roomsDatabase;
-  final Box<dynamic>? _settings = settingsDatabase;
   final Box<dynamic>? _blocks = blockDatabase;
   final _visitedPageLinks = <String>{};
   final int _generation = currentAccountGeneration;
@@ -35,28 +33,15 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     on<LoadRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
           _visitedPageLinks.clear();
-          final cacheExpiryTime = _settings?.get(
-                Constants().cacheExpiryTimeSettingsKey,
-                defaultValue: 60,
-              ) as int? ??
-              60;
-
-          if (!event.forceRefresh) {
+          if (state is! RoomsLoaded) {
             logger?.debug('Attempting to load rooms from cache...',
                 source: 'RoomsBloc');
             try {
               final cachedRoomsJson = _rooms?.get('rooms');
-              final cachedAt = _rooms?.get('rooms_cached_at') as int?;
-
-              if (cachedRoomsJson != null && cachedAt != null) {
-                final now = DateTime.now().millisecondsSinceEpoch;
-                final isCacheValid =
-                    (now - cachedAt) < (cacheExpiryTime * 60 * 1000);
-
-                // Older caches lack the cursor: refresh those once rather than
-                // guessing that the cached row count implies another page.
-                if (isCacheValid && _rooms!.containsKey('rooms_next_link')) {
-                  logger?.debug('Returning cached rooms (cache valid)',
+              if (cachedRoomsJson != null) {
+                // A missing legacy cursor is unknown, not proof of more rows.
+                {
+                  logger?.debug('Showing cached rooms while refreshing',
                       source: 'RoomsBloc');
                   final rooms = (cachedRoomsJson as List)
                       .map((item) {
@@ -79,10 +64,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                     rooms: rooms,
                     hasMore: _rooms!.get('rooms_next_link') != null,
                     nextLink: _rooms!.get('rooms_next_link') as String?,
+                    isRefreshing: true,
                   ));
-                  return;
-                } else {
-                  logger?.debug('Rooms cache expired', source: 'RoomsBloc');
                 }
               }
             } catch (e, st) {
@@ -92,7 +75,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
           }
 
           final previous = state is RoomsLoaded ? state as RoomsLoaded : null;
-          final background = event.background && previous != null;
+          final background = previous != null;
           emit(background
               ? previous.copyWith(isRefreshing: true)
               : RoomsLoading());
@@ -136,7 +119,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               ));
             } else {
               emit(background
-                  ? previous.copyWith(isRefreshing: false)
+                  ? previous.copyWith(
+                      isRefreshing: false,
+                      refreshError: 'Could not refresh spaces.')
                   : RoomsError(response['message'] ?? 'Failed to load rooms'));
             }
           } catch (e, st) {
@@ -146,7 +131,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 extra: {'error': e.toString()});
             if (_active && !emit.isDone) {
               emit(background
-                  ? previous.copyWith(isRefreshing: false)
+                  ? previous.copyWith(
+                      isRefreshing: false,
+                      refreshError: 'Could not refresh spaces.')
                   : RoomsError(e.toString()));
             }
           }
@@ -174,8 +161,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 await webexApis.getRoomsFromLink(currentState.nextLink!);
 
             // A refresh may replace this page while its request is in flight.
-            if (!_active || emit.isDone || !identical(state, loadingState))
+            if (!_active || emit.isDone || !identical(state, loadingState)) {
               return;
+            }
 
             if (response['items'] is List) {
               final newRooms = (response['items'] as List)
@@ -219,8 +207,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   : returnedLink;
               final allRooms = [...currentState.rooms, ...filteredNewRooms];
               await _cacheRooms(allRooms, nextLink);
-              if (!_active || emit.isDone || !identical(state, loadingState))
+              if (!_active || emit.isDone || !identical(state, loadingState)) {
                 return;
+              }
               emit(RoomsLoaded(
                 rooms: allRooms,
                 hasMore: nextLink != null,
@@ -254,10 +243,12 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
 
   Future<void> _cacheRooms(List<Room> rooms, String? nextLink) async {
     if (!_active) return;
-    await _rooms?.putAll({
-      'rooms': rooms.map((room) => room.toJson()).toList(),
-      'rooms_next_link': nextLink,
-      'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,
-    });
+    try {
+      await _rooms?.putAll({
+        'rooms': rooms.map((room) => room.toJson()).toList(),
+        'rooms_next_link': nextLink,
+        'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (_) {/* A cache failure must not discard fetched rows. */}
   }
 }

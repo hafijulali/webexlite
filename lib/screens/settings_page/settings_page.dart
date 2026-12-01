@@ -373,6 +373,7 @@ class _SettingsPageState extends State<SettingsPage> {
     logger?.debug("Building", source: 'SettingsPage');
     return Scaffold(
       appBar: PackerAppBar(
+        leading: const BackButton(),
         actions: const [],
         center: Text(Constants().settingsPageRoute.substring(1)),
       ),

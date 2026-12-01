@@ -145,20 +145,19 @@ class _AppSessionRootState extends State<AppSessionRoot> {
               builder: (context, transitioning, _) =>
                   ValueListenableBuilder<WebexApis?>(
                       valueListenable: activeWebexApi,
-                      builder: (context, api, _) =>
-                          ValueListenableBuilder<String>(
-                              valueListenable: appThemeNotifier,
-                              builder: (context, setting, _) => MaterialApp(
-                                  debugShowCheckedModeBanner: kDebugMode,
-                                  scaffoldMessengerKey:
-                                      rootScaffoldMessengerKey,
-                                  theme: AppTheme.lightFor(setting),
-                                  darkTheme: AppTheme.darkFor(setting),
-                                  themeMode: AppTheme.modeFor(setting),
-                                  builder: (context, _) => AccountOAuthScope(
+                      builder: (context, api, _) => ValueListenableBuilder<String>(
+                          valueListenable: appThemeNotifier,
+                          builder: (context, setting, _) => MaterialApp(
+                              debugShowCheckedModeBanner: kDebugMode,
+                              scaffoldMessengerKey: rootScaffoldMessengerKey,
+                              theme: AppTheme.lightFor(setting),
+                              darkTheme: AppTheme.darkFor(setting),
+                              themeMode: AppTheme.modeFor(setting),
+                              builder: (context, _) => Overlay.wrap(
+                                  child: AccountOAuthScope(
                                       controller: widget.oauthController,
                                       child: _accountNavigator(
-                                          accounts, api, transitioning))))))));
+                                          accounts, api, transitioning)))))))));
 
   Widget _accountNavigator(
       AccountCoordinator accounts, WebexApis? legacyApi, bool transitioning) {
@@ -211,6 +210,11 @@ class _AppSessionRootState extends State<AppSessionRoot> {
                                 ]))))));
       }
       if (api != null) {
+        if (accounts.legacyMode) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) startRestoredLegacySession(api);
+          });
+        }
         return widget.authenticatedBuilder?.call(context, api) ??
             const StagedSessionTransfer(signedIn: true, child: AppShell());
       }

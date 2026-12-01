@@ -71,8 +71,7 @@ AppBar appBar(
     leading: Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          icon: const Icon(Icons.arrow_back_outlined),
+        BackButton(
           onPressed: () {
             safePop(context);
           },

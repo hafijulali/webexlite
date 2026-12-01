@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -116,6 +117,106 @@ void main() {
     }
   });
 
+  for (final empty in [false, true]) {
+    test('expired ${empty ? 'empty' : 'populated'} calls stay visible offline',
+        () async {
+      final directory = await Directory.systemTemp.createTemp('calls-stale-');
+      CallsBloc? bloc;
+      final response = Completer<Map<String, dynamic>>();
+      try {
+        Hive.init(directory.path);
+        app.callsDatabase = await Hive.openBox('calls');
+        await app.callsDatabase!.putAll({
+          'calls': empty ? <dynamic>[] : [record(0)],
+          'calls_cached_at': 0,
+          'calls_history_schema': 1,
+        });
+        api.response = () => response.future;
+        bloc = CallsBloc(webexApis: api);
+        bloc.add(const LoadCalls());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(bloc.state, isA<CallsLoaded>());
+        expect((bloc.state as CallsLoaded).calls.length, empty ? 0 : 1);
+        expect((bloc.state as CallsLoaded).isRefreshing, isTrue);
+        expect((bloc.state as CallsLoaded).isStale, isTrue);
+        bloc.add(const LoadCalls(forceRefresh: true));
+        await Future<void>.delayed(Duration.zero);
+        expect(api.loads, 1);
+        response.completeError(StateError('offline'));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(bloc.state, isA<CallsLoaded>());
+        expect((bloc.state as CallsLoaded).calls.length, empty ? 0 : 1);
+        expect((bloc.state as CallsLoaded).refreshError, isNotNull);
+        expect((bloc.state as CallsLoaded).isRefreshing, isFalse);
+      } finally {
+        if (!response.isCompleted) response.complete({'items': <dynamic>[]});
+        await bloc?.close();
+        await Hive.close();
+        app.callsDatabase = null;
+        await directory.delete(recursive: true);
+      }
+    });
+  }
+
+  test('call history survives a cache write failure', () async {
+    final directory = await Directory.systemTemp.createTemp('calls-write-');
+    CallsBloc? bloc;
+    final response = Completer<Map<String, dynamic>>();
+    try {
+      Hive.init(directory.path);
+      app.callsDatabase = await Hive.openBox('calls');
+      api.response = () => response.future;
+      bloc = CallsBloc(webexApis: api);
+      bloc.add(const LoadCalls());
+      await Future<void>.delayed(Duration.zero);
+      await app.callsDatabase!.close();
+      response.complete({
+        'items': [record(0)]
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state, isA<CallsLoaded>());
+      expect((bloc.state as CallsLoaded).calls.single.name, 'Caller 0');
+      expect((bloc.state as CallsLoaded).refreshError, contains('offline use'));
+    } finally {
+      if (!response.isCompleted) response.complete({'items': <dynamic>[]});
+      await bloc?.close();
+      await Hive.close();
+      app.callsDatabase = null;
+      await directory.delete(recursive: true);
+    }
+  });
+
+  for (final invalidation in ['restore', 'api']) {
+    test('held call response is ignored after $invalidation invalidation',
+        () async {
+      final published = app.activeWebexApi.value;
+      final response = Completer<Map<String, dynamic>>();
+      CallsBloc? bloc;
+      try {
+        app.activeWebexApi.value = api;
+        bloc = CallsBloc(webexApis: api);
+        await load(bloc);
+        api.response = () => response.future;
+        bloc.add(const LoadCalls(forceRefresh: true));
+        await Future<void>.delayed(Duration.zero);
+        if (invalidation == 'restore') {
+          app.databaseRestoreInProgress.value = true;
+        }
+        if (invalidation == 'api') app.activeWebexApi.value = null;
+        response.complete({
+          'items': [record(9)]
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect((bloc.state as CallsLoaded).calls.first.name, 'Caller 0');
+      } finally {
+        if (!response.isCompleted) response.complete({'items': <dynamic>[]});
+        await bloc?.close();
+        app.databaseRestoreInProgress.value = false;
+        app.activeWebexApi.value = published;
+      }
+    });
+  }
+
   testWidgets('Calls shows party, type and time while respecting privacy',
       (tester) async {
     tester.view.physicalSize = const Size(320, 700);
@@ -145,6 +246,39 @@ void main() {
     expect(find.textContaining('Incoming call'), findsOneWidget);
     expect(find.textContaining('Missed call'), findsOneWidget);
     expect(find.textContaining('N/A'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'refresh failure keeps calls and entitlement retry usable at large text',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bloc = CallsBloc(webexApis: api);
+    addTearDown(bloc.close);
+    await tester.pumpWidget(BlocProvider.value(
+      value: bloc,
+      child: MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data:
+              MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: Scaffold(body: CallsPage(onGoToFirstPage: () {})),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    api.response = () async => throw CallHistoryAuthorizationException(
+        'Webex did not authorize your account to read call history (HTTP 400, code 9601). '
+        'Ask your Webex administrator to verify your Webex Calling Multi Tenant license '
+        'and Calling service provisioning in Control Hub. The integration also needs spark:calls_read.');
+    bloc.add(const LoadCalls(forceRefresh: true));
+    await tester.pumpAndSettle();
+    expect(find.text('Caller 0'), findsOneWidget);
+    expect(find.textContaining('code 9601'), findsOneWidget);
+    expect(find.text('Check access again'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

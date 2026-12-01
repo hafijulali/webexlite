@@ -1,10 +1,41 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/account_platform_native.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('native ownership creates missing storage parents and preserves data',
+      () async {
+    final root = await Directory.systemTemp.createTemp('native-storage-');
+    final directory = Directory('${root.path}/missing/profile');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => directory.path);
+    addTearDown(() async {
+      await releaseStorageOwnership();
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    });
+    Hive.init(directory.path);
+    expect(await directory.exists(), isFalse);
+    await acquireStorageOwnership();
+    expect(await directory.exists(), isTrue);
+    final settings = await Hive.openBox<dynamic>('settings');
+    await settings.put('retained', 'original');
+    await releaseStorageOwnership();
+    await acquireStorageOwnership();
+    final reopened = await Hive.openBox<dynamic>('settings');
+    expect(reopened.get('retained'), 'original');
+    await reopened.put('new', 'write succeeds');
+    expect(reopened.get('new'), 'write succeeds');
+  });
+
   test('Android vault never resets the sole catalog key on read failure', () {
     expect(accountCredentialVault.aOptions.toMap()['resetOnError'], 'false');
     expect(

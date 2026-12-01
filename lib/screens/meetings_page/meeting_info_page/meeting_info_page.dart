@@ -87,6 +87,7 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: PackerAppBar(
+        leading: const BackButton(),
         actions: const [],
         center: const Text('Meeting Details'),
       ),

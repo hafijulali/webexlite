@@ -11,6 +11,7 @@ import 'database_backup_export.dart';
 import 'database_backup_import.dart';
 import 'database_restore_fence.dart';
 import 'webex_service_session.dart';
+import 'legacy_account_migration.dart';
 
 typedef DatabaseSnapshot = Map<String, Map<dynamic, dynamic>>;
 
@@ -356,6 +357,8 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       }
     }
 
+    AccountState? restoredState;
+    final originalState = repository.state;
     final previousLegacyMode = coordinator.legacyMode;
     final pendingLegacy = !v2 && replacement['settings']!['Token'] != null;
     final control = app.restoreControlDatabase;
@@ -369,7 +372,9 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     try {
       await app.chatNotificationPreferences.drain;
       await coordinator.runRestore(() async {
-        if (previousLegacyMode) await app.pauseServicesForDatabaseRestore();
+        if (previousLegacyMode) {
+          await app.pauseServicesForDatabaseRestore(services: _services);
+        }
         try {
           await repository.runExclusive(() async {
             checkOriginal();
@@ -428,6 +433,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                 catalogRevision: math.max(oldState.catalogRevision,
                         archivedState.catalogRevision) +
                     1);
+            restoredState = state;
             final records = <dynamic, dynamic>{};
             for (final entry in incoming.entries) {
               final record = AccountRecord.fromMap(entry.value as Map);
@@ -453,7 +459,12 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             }
               ..remove('oauth_pending_login')
               ..remove('code_verifier')
-              ..['accountState'] = state.toMap();
+              ..['accountState'] = state.toMap()
+              ..remove(LegacyAccountMigration.importCompatibilityKey);
+            if (pendingLegacy) {
+              restoredSettings[LegacyAccountMigration.importCompatibilityKey] =
+                  true;
+            }
             if (v2) {
               restoredSettings.remove('Token');
               restoredSettings[DatabaseBackupV2.quarantineSettingsKey] =
@@ -483,6 +494,34 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
         }
         await fence.clear();
       }, legacyMode: pendingLegacy);
+      if (pendingLegacy && coordinator.legacyMode) {
+        await app.resumeLegacyAccountServices(
+            coordinator: coordinator,
+            expectedCredential: replacement['settings']!['Token'],
+            expectedState: restoredState!,
+            services: _services);
+      }
+    } on DatabaseRestoreFailure catch (error) {
+      // A fully rolled-back import must reopen its original legacy runtime.
+      // Partial recovery and foreign credentials never acquire this authority.
+      if (error.rolledBack &&
+          previousLegacyMode &&
+          !fence.isPending &&
+          identical(app.accountCoordinator, coordinator) &&
+          equality.equals(rawOwner, _critical(coordinator)) &&
+          equality.equals(repositoryOwner, _repositoryIdentity(coordinator))) {
+        try {
+          await app.resumeLegacyAccountServices(
+              coordinator: coordinator,
+              expectedCredential: rawOwner['settings']!['Token'],
+              expectedState: originalState,
+              services: _services);
+        } catch (_) {
+          // Keep the original restore failure; never replace it with a failed
+          // resume or activate a credential whose ownership changed meanwhile.
+        }
+      }
+      rethrow;
     } finally {
       _refreshSettings();
       app.databaseRestoreInProgress.value = false;

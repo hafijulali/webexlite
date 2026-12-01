@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:packer/widgets/context_menu.dart';
+import 'package:packer/widgets/context_menu.dart' show ContextMenuItem;
+import 'anchored_context_menu.dart';
 
 class RoomContextMenu {
   static void show(
@@ -45,7 +46,7 @@ class RoomContextMenu {
       ),
     ];
 
-    showContextMenu(
+    showAnchoredContextMenu(
       context,
       items: items,
       details: LongPressStartDetails(

@@ -16,7 +16,22 @@ import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_state.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/screens/messages_page/thread_model.dart';
+import 'package:webexlite/screens/messages_page/widgets/message_composer.dart';
 import 'package:webexlite/init.dart' show currentAccountGeneration;
+import 'package:webexlite/core/services/local_unread.dart';
+
+class NavigationUnread extends LocalUnread {
+  NavigationUnread(WebexApis api, this.pending) : super(api: api);
+  final List<Message> pending;
+  final acknowledged = <String>{};
+  @override
+  List<Message> unreadMessages(String roomId) => pending;
+  void emit() => notifyListeners();
+  @override
+  void acknowledgeRendered(String roomId, Iterable<Message> messages) {
+    acknowledged.addAll(messages.map((m) => m.id));
+  }
+}
 
 class ThreadMercury implements MercuryClient {
   @override
@@ -41,6 +56,32 @@ Map<String, dynamic> message(String id, int minute,
       if (parent != null) 'parentId': parent,
     };
 
+void expectMetadataAction(
+    WidgetTester tester, Finder action, String messageId) {
+  final bubble = find.byWidgetPredicate((widget) =>
+      widget.key == ValueKey('own-message-$messageId') ||
+      widget.key == ValueKey('incoming-message-$messageId'));
+  final timestamp = find.descendant(
+      of: bubble,
+      matching: find.byWidgetPredicate((widget) =>
+          widget is Text &&
+          RegExp(r'^\d{1,2}:\d{2}').hasMatch(widget.data ?? '')));
+  expect(timestamp, findsOneWidget);
+  expect(find.descendant(of: bubble, matching: action), findsOneWidget,
+      reason: 'Thread actions belong to their message metadata.');
+  final row = find.ancestor(of: timestamp, matching: find.byType(Row)).first;
+  expect(find.descendant(of: row, matching: action), findsOneWidget);
+  final timestampRect = tester.getRect(timestamp);
+  final actionLabel = find.descendant(of: action, matching: find.byType(Text));
+  final actionRect = tester.getRect(actionLabel);
+  expect(actionRect.center.dy, closeTo(timestampRect.center.dy, 1));
+  expect(actionRect.left, greaterThan(timestampRect.right));
+  final button = tester.widget<TextButton>(action);
+  expect(button.style!.textStyle!.resolve({})!.fontSize,
+      tester.widget<Text>(timestamp).style!.fontSize);
+  expect(tester.getSize(action).height, greaterThanOrEqualTo(48));
+}
+
 class ThreadTransport implements HttpClientAdapter {
   final requests = <RequestOptions>[];
   List<Map<String, dynamic>> room = [
@@ -49,6 +90,8 @@ class ThreadTransport implements HttpClientAdapter {
     message('root', 0)
   ];
   bool failParent = false;
+  final targets = <String, Map<String, dynamic>>{};
+  Completer<void>? targetGate;
   String parentText = 'root';
   bool failReplies = false;
   int replyFailureStatus = 503;
@@ -71,6 +114,9 @@ class ThreadTransport implements HttpClientAdapter {
         'id': 'thread-account',
         'emails': ['reader@example.com']
       };
+    } else if (targets.containsKey(options.path)) {
+      body = targets[options.path]!;
+      await targetGate?.future;
     } else if (options.path == '/messages/root') {
       final snapshot = {...message('root', 0), 'text': parentText};
       if (parentStarted != null && !parentStarted!.isCompleted) {
@@ -146,22 +192,236 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 15)));
       await tester.pump(const Duration(milliseconds: 100));
     }
-    await tester.pumpAndSettle();
+    await tester.pumpAndSettle(const Duration(milliseconds: 100),
+        EnginePhase.sendSemanticsUpdate, const Duration(seconds: 10));
   }
 
   Future<void> showRoom(WidgetTester tester, MessagesBloc bloc,
-      {String room = 'room'}) async {
+      {String room = 'room', LocalUnread? unread}) async {
     await tester.pumpWidget(Provider<WebexApis?>.value(
         value: api,
-        child: BlocProvider.value(
-            value: bloc,
-            child: MaterialApp(
-                home: MessagesPage(
-                    roomId: room,
-                    roomTitle: 'Thread room',
-                    roomType: 'group')))));
+        child: ListenableProvider<LocalUnread?>.value(
+            value: unread,
+            child: BlocProvider.value(
+                value: bloc,
+                child: MaterialApp(
+                    home: MessagesPage(
+                        roomId: room,
+                        roomTitle: 'Thread room',
+                        roomType: 'group'))))));
     await settle(tester);
   }
+
+  testWidgets(
+      'unread picker reveals a verified old reply in its parent context',
+      (tester) async {
+    transport.room = [message('unrelated', 2)];
+    final old = {
+      ...message('reply-old', 1, parent: 'root'),
+      'text': 'Old unread reply'
+    };
+    transport.targets['/messages/reply-old'] = old;
+    final unread = NavigationUnread(api, [Message.fromJson(old)]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    expect(find.byTooltip('Unread messages'), findsOneWidget);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    expect(find.text('Unread messages'), findsWidgets);
+    expect(find.text('Old unread reply'), findsOneWidget);
+    expect(unread.acknowledged, isNot(contains('reply-old')));
+    await tester.tap(find.text('Old unread reply'));
+    await settle(tester);
+    expect(find.text('Back to conversation'), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('unread-target-reply-old')), findsOneWidget);
+    expect(find.text('Old unread reply'), findsOneWidget);
+    expect(find.text('root'), findsOneWidget);
+    expect(unread.acknowledged, contains('reply-old'));
+    await tester.tap(find.text('Back to conversation'));
+    await settle(tester);
+    expect(find.text('unrelated'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() => bloc.close());
+    unread.dispose();
+  });
+
+  testWidgets(
+      'cached offscreen bubbles and unread picker previews are not read',
+      (tester) async {
+    transport.room = List.generate(25, (i) => message('row-$i', i));
+    final unread =
+        NavigationUnread(api, [Message.fromJson(message('old-unread', 0))]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    final viewport = tester.getRect(find.byType(ListView).first);
+    var cached = 0;
+    for (final item in transport.room) {
+      final bubble = find.byKey(ValueKey('incoming-message-${item['id']}'),
+          skipOffstage: false);
+      if (bubble.evaluate().isNotEmpty &&
+          !tester.getRect(bubble).overlaps(viewport)) {
+        cached++;
+        expect(unread.acknowledged, isNot(contains(item['id'])));
+      }
+    }
+    expect(cached, greaterThan(0),
+        reason: 'Exercise real lazy-list cache children.');
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    unread.acknowledged.clear();
+    unread.emit();
+    await tester.pump();
+    expect(unread.acknowledged, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
+
+  testWidgets('switching rooms dismisses the old unread picker',
+      (tester) async {
+    final unread =
+        NavigationUnread(api, [Message.fromJson(message('old-unread', 0))]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    expect(find.text('old-unread'), findsOneWidget);
+    await showRoom(tester, bloc, unread: unread, room: 'other-room');
+    expect(find.text('old-unread'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
+
+  testWidgets('unread reply in history expands its real thread idempotently',
+      (tester) async {
+    transport.targets['/messages/reply-new'] =
+        message('reply-new', 3, parent: 'root');
+    final unread = NavigationUnread(
+        api, [Message.fromJson(transport.targets['/messages/reply-new']!)]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    for (var i = 0; i < 2; i++) {
+      await tester.tap(find.byTooltip('Unread messages'));
+      await settle(tester);
+      await tester.tap(find.text('reply-new').last);
+      await settle(tester);
+      expect(find.text('Back to conversation'), findsNothing);
+      expect(find.byKey(const ValueKey('unread-target-reply-new')),
+          findsOneWidget);
+      expect(find.text('Hide replies'), findsOneWidget);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
+
+  testWidgets('deleted unread target fails honestly and is not acknowledged',
+      (tester) async {
+    final unread =
+        NavigationUnread(api, [Message.fromJson(message('gone', 0))]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    await tester.tap(find.text('gone'));
+    await settle(tester);
+    expect(find.text('Message unavailable. Please try again.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('unread-target-gone')), findsNothing);
+    expect(unread.acknowledged, isNot(contains('gone')));
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
+
+  testWidgets('room switch cancels in-flight unread navigation',
+      (tester) async {
+    transport.targets['/messages/old'] = message('old', 0);
+    transport.targetGate = Completer<void>();
+    final unread = NavigationUnread(api, [Message.fromJson(message('old', 0))]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    await tester.tap(find.text('old'));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+    await tester.pump();
+    await showRoom(tester, bloc, unread: unread, room: 'other-room');
+    transport.targetGate!.complete();
+    await settle(tester);
+    expect(find.byKey(const ValueKey('unread-target-old')), findsNothing);
+    expect(find.text('Back to conversation'), findsNothing);
+    expect(unread.acknowledged, isNot(contains('old')));
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
+
+  for (final width in [390.0, 1200.0]) {
+    testWidgets(
+        'edited unread target is reverified and highlighted at width $width',
+        (tester) async {
+      tester.view.physicalSize = Size(width, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final old = {...message('edited', 0), 'text': 'Before edit'};
+      transport.targets['/messages/edited'] = {
+        ...old,
+        'text': 'After edit',
+        'updated': '2026-12-01T10:00:00Z'
+      };
+      final unread = NavigationUnread(api, [Message.fromJson(old)]);
+      final bloc = MessagesBloc(webexApis: api);
+      await showRoom(tester, bloc, unread: unread);
+      if (width < 600) {
+        expect(find.byTooltip('Unread messages'), findsNothing);
+        await tester.tap(find.byTooltip('Conversation options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Unread messages'));
+      } else {
+        await tester.tap(find.byTooltip('Unread messages'));
+      }
+      await settle(tester);
+      await tester.tap(find.text('Before edit'));
+      await settle(tester);
+      expect(find.text('After edit'), findsOneWidget);
+      expect(
+          find.byKey(const ValueKey('unread-target-edited')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      unread.dispose();
+      await tester.runAsync(() => bloc.close());
+    });
+  }
+
+  testWidgets(
+      'selecting unread exits search and acknowledges the visible target',
+      (tester) async {
+    transport.targets['/messages/old'] = message('old', 0);
+    final unread = NavigationUnread(api, [Message.fromJson(message('old', 0))]);
+    final bloc = MessagesBloc(webexApis: api);
+    await showRoom(tester, bloc, unread: unread);
+    await tester.tap(find.byTooltip('Search conversation'));
+    await tester.pumpAndSettle();
+    final search = find.byWidgetPredicate((w) =>
+        w is TextField && w.decoration?.hintText == 'Search this conversation');
+    await tester.enterText(search, 'anything');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await settle(tester);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    await tester.tap(find.text('old'));
+    await settle(tester);
+    expect(find.byKey(const ValueKey('unread-target-old')), findsOneWidget);
+    expect(unread.acknowledged, contains('old'));
+    expect(search, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    unread.dispose();
+    await tester.runAsync(() => bloc.close());
+  });
 
   test(
       'groups only real parent relationships, leaving unrelated messages separate',
@@ -806,6 +1066,82 @@ void main() {
     await tester.runAsync(() => bloc.close());
   });
 
+  testWidgets('standalone parent offers Reply and selects its own thread',
+      (tester) async {
+    transport.room = [message('root', 0)];
+    final bloc = MessagesBloc(webexApis: api);
+    try {
+      await showRoom(tester, bloc);
+      final reply = find.byKey(const ValueKey('reply-to-root'));
+      expect(reply, findsOneWidget);
+      expect(find.descendant(of: reply, matching: find.text('Reply')),
+          findsOneWidget);
+      expect(find.text('View replies'), findsNothing);
+      expectMetadataAction(tester, reply, 'root');
+      await tester.tap(reply);
+      await tester.pump();
+      expect(
+          tester.widget<MessageComposer>(find.byType(MessageComposer)).parentId,
+          'root');
+      expect(find.text('Replying in thread'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => bloc.close());
+    }
+  });
+
+  testWidgets(
+      'expanded thread has one trailing Reply targeting the original parent',
+      (tester) async {
+    transport.room = [
+      message('reply-new', 3, parent: 'root'),
+      message('reply-old', 1, parent: 'root'),
+      message('root', 0),
+    ];
+    transport.firstReplies = transport.room.take(2).toList();
+    transport.hasOlder = false;
+    final bloc = MessagesBloc(webexApis: api);
+    try {
+      await showRoom(tester, bloc);
+      final group = find.byKey(const ValueKey('message-thread-root'));
+      final replyActions = find.descendant(
+          of: group,
+          matching: find.byWidgetPredicate((widget) =>
+              widget is TextButton &&
+              widget.key is ValueKey<String> &&
+              (widget.key! as ValueKey<String>).value.startsWith('reply-to-')));
+      expect(replyActions, findsNothing,
+          reason: 'A collapsed parent with replies only offers View replies.');
+      await tester.tap(find.text('View replies'));
+      await settle(tester);
+      expect(replyActions, findsOneWidget);
+      expect(find.byKey(const ValueKey('reply-to-reply-new')), findsNothing);
+      expect(find.byKey(const ValueKey('reply-to-reply-old')), findsNothing);
+      final reply = find.byKey(const ValueKey('reply-to-root'));
+      expect(find.descendant(of: reply, matching: find.text('Reply')),
+          findsOneWidget);
+      expectMetadataAction(tester, reply, 'reply-new');
+      expect(
+          tester.getTopLeft(reply).dy,
+          greaterThanOrEqualTo(
+              tester.getBottomLeft(find.text('reply-new')).dy));
+      await tester.tap(reply);
+      await tester.pump();
+      expect(
+          tester.widget<MessageComposer>(find.byType(MessageComposer)).parentId,
+          'root');
+      await tester.tap(find.text('Hide replies'));
+      await settle(tester);
+      expect(replyActions, findsNothing);
+      expect(
+          tester.widget<MessageComposer>(find.byType(MessageComposer)).parentId,
+          isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => bloc.close());
+    }
+  });
+
   testWidgets(
       'inline expansion uses real replies without a fabricated total count',
       (tester) async {
@@ -834,7 +1170,7 @@ void main() {
   for (final width in [320.0, 1200.0]) {
     for (final outgoing in [false, true]) {
       testWidgets(
-          'reply toggle stays below ${outgoing ? 'outgoing right' : 'incoming left'} parent at ${width.toInt()}px',
+          'reply actions share ${outgoing ? 'outgoing' : 'incoming'} timestamps at ${width.toInt()}px',
           (tester) async {
         tester.view.physicalSize = Size(width, 900);
         tester.view.devicePixelRatio = 1;
@@ -870,16 +1206,7 @@ void main() {
                 of: find.text(label),
                 matching:
                     find.byWidgetPredicate((widget) => widget is TextButton));
-            final buttonRect = tester.getRect(toggle);
-            final bubbleRect = tester.getRect(parentBubble);
-            final parentRect = tester.getRect(parentRow);
-            expect(buttonRect.top, closeTo(parentRect.bottom, 1),
-                reason: 'The toggle must sit directly after its parent row.');
-            expect(buttonRect.top, greaterThanOrEqualTo(bubbleRect.bottom));
-            expect(outgoing ? buttonRect.right : buttonRect.left,
-                closeTo(outgoing ? bubbleRect.right : bubbleRect.left, 1),
-                reason:
-                    'The toggle must share the parent bubble sending edge.');
+            expectMetadataAction(tester, toggle, 'root');
           }
 
           expectToggleGeometry('View replies');
@@ -887,6 +1214,15 @@ void main() {
           await settle(tester);
           expectToggleGeometry('Hide replies');
           expect(find.text('reply-new'), findsOneWidget);
+          final footer = find.byKey(const ValueKey('reply-to-root'));
+          expect(footer, findsOneWidget);
+          expect(
+              find.byKey(const ValueKey('reply-to-reply-new')), findsNothing);
+          expectMetadataAction(tester, footer, 'reply-new');
+          expect(
+              tester.getRect(footer).top,
+              greaterThanOrEqualTo(
+                  tester.getBottomLeft(find.text('reply-new')).dy));
           final replyRequests = transport.requests
               .where((request) => request.queryParameters['parentId'] == 'root')
               .length;
@@ -948,6 +1284,14 @@ void main() {
     await tester.tap(find.text('View replies'));
     await settle(tester);
     expect(find.text('reply-new'), findsOneWidget);
+    final reply = find.byKey(const ValueKey('reply-to-root'));
+    expect(reply, findsOneWidget);
+    expect(find.byKey(const ValueKey('reply-to-reply-new')), findsNothing);
+    await tester.tap(reply);
+    await tester.pump();
+    expect(
+        tester.widget<MessageComposer>(find.byType(MessageComposer)).parentId,
+        'root');
     transport.failParent = false;
     await tester.tap(find.text('Retry original'));
     await settle(tester);

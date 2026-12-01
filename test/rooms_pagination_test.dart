@@ -10,7 +10,10 @@ import 'package:hive_ce/hive.dart';
 import 'package:packer/logging/logging.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/core/services/local_unread.dart';
+import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
@@ -64,10 +67,22 @@ class _Api extends WebexApis {
   }
 }
 
+class _Unread extends LocalUnread {
+  _Unread(WebexApis api) : super(api: api);
+  final ids = <String>{};
+  @override
+  bool hasUnread(String roomId) => ids.contains(roomId);
+  void setUnread(String id, bool value) {
+    value ? ids.add(id) : ids.remove(id);
+    notifyListeners();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _Api api;
   late RoomsBloc bloc;
+  late _Unread unread;
 
   setUp(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -75,27 +90,34 @@ void main() {
             const MethodChannel('plugins.flutter.io/path_provider'),
             (_) async => Directory.systemTemp.path);
     api = _Api();
+    unread = _Unread(api);
     app.maxItems = 20;
   });
 
   tearDown(() async {
     await bloc.close();
+    unread.dispose();
     await Hive.close();
     app.roomsDatabase = null;
   });
 
-  Future<void> mount(WidgetTester tester, {bool favorites = false}) async {
+  Future<void> mount(WidgetTester tester,
+      {bool favorites = false, bool unreadOnly = false}) async {
     bloc = RoomsBloc(webexApis: api)..add(const LoadRooms());
     await tester.pumpWidget(Provider<WebexApis?>.value(
       value: api,
-      child: BlocProvider<RoomsBloc>.value(
-        value: bloc,
-        child: MaterialApp(
-          home: Scaffold(
-            body: SizedBox(
-              height: 350,
-              width: 350,
-              child: RoomsPage(favoritesOnly: favorites),
+      child: ChangeNotifierProvider<LocalUnread?>.value(
+        value: unread,
+        child: BlocProvider<RoomsBloc>.value(
+          value: bloc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                height: 350,
+                width: 350,
+                child:
+                    RoomsPage(favoritesOnly: favorites, unreadOnly: unreadOnly),
+              ),
             ),
           ),
         ),
@@ -159,6 +181,97 @@ void main() {
     expect(api.cursors, isEmpty);
   });
 
+  testWidgets('unread scans empty filtered pages until a later unread room',
+      (tester) async {
+    unread.ids.add('room-20');
+    await mount(tester, unreadOnly: true);
+    expect(api.cursors, ['next-page']);
+    expect(find.text('Space 20'), findsOneWidget);
+    expect(find.text('Space 0'), findsNothing);
+    expect(find.byKey(const ValueKey('unread-room-20')), findsOneWidget);
+    unread.setUnread('room-20', false);
+    await tester.pumpAndSettle();
+    expect(find.text('Space 20'), findsNothing);
+    expect(find.text('No unread chats'), findsOneWidget);
+    unread.setUnread('room-1', true);
+    await tester.pumpAndSettle();
+    expect(find.text('Space 1'), findsOneWidget);
+    expect(find.text('No unread chats'), findsNothing);
+  });
+
+  testWidgets('empty unread page retains loading and explicit retry',
+      (tester) async {
+    final pending = Completer<Map<String, dynamic>>();
+    api.nextPage = (_) => pending.future;
+    bloc = RoomsBloc(webexApis: api)..add(const LoadRooms());
+    await tester.pumpWidget(Provider<WebexApis?>.value(
+      value: api,
+      child: ChangeNotifierProvider<LocalUnread?>.value(
+        value: unread,
+        child: BlocProvider.value(
+          value: bloc,
+          child: const MaterialApp(
+              home: Scaffold(body: RoomsPage(unreadOnly: true))),
+        ),
+      ),
+    ));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(api.cursors, ['next-page']);
+    expect(find.bySemanticsLabel('Loading more spaces'), findsOneWidget);
+    expect(find.text('No unread chats'), findsNothing);
+    pending.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(find.text('Retry loading spaces'), findsOneWidget);
+    expect(find.text('No unread chats'), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    expect(api.cursors, hasLength(1));
+    api.nextPage = (_) async => page(20, 0);
+    await tester.tap(find.text('Retry loading spaces'));
+    await tester.pumpAndSettle();
+    expect(api.cursors, hasLength(2));
+    expect(find.text('No unread chats'), findsOneWidget);
+  });
+
+  testWidgets('unread includes cached favorites and custom-only rooms once',
+      (tester) async {
+    final directory = await tester
+        .runAsync(() => Directory.systemTemp.createTemp('unread-favorites-'));
+    try {
+      Hive.init(directory!.path);
+      app.favoritesDatabase =
+          await tester.runAsync(() => Hive.openBox('favorites'));
+      app.accountPreferencesDatabase =
+          await tester.runAsync(() => Hive.openBox('preferences'));
+      await tester.runAsync(() async {
+        await app.favoritesDatabase!.put('room-90', room(90));
+        await app.favoritesDatabase!.put('room-0', room(0));
+        final sections = ChatSections.capture();
+        final section = await sections.create('Saved');
+        await sections.setRoom(section, Room.fromJson(room(91)),
+            included: true);
+        await sections.setRoom(section, Room.fromJson(room(90)),
+            included: true);
+        await sections.setRoom(
+            section, Room.fromJson({...room(0), 'title': 'Stale saved title'}),
+            included: true);
+      });
+      unread.ids.addAll(['room-90', 'room-91', 'room-0']);
+      await mount(tester, unreadOnly: true);
+      expect(find.text('Space 90'), findsOneWidget);
+      expect(find.text('Space 0'), findsOneWidget);
+      expect(find.text('Space 91'), findsOneWidget);
+      expect(find.text('Stale saved title'), findsNothing);
+      expect(api.cursors, ['next-page']);
+    } finally {
+      app.favoritesDatabase = null;
+      app.accountPreferencesDatabase = null;
+      await tester.runAsync(() => Hive.close());
+      await tester.runAsync(() => directory!.delete(recursive: true));
+    }
+  });
+
   testWidgets('page failure retains rows and needs an explicit retry',
       (tester) async {
     api.nextPage = (_) async => throw StateError('offline');
@@ -189,10 +302,11 @@ void main() {
       await loaded;
       await bloc.close();
       bloc = RoomsBloc(webexApis: api);
-      loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+      loaded = bloc.stream
+          .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
       bloc.add(const LoadRooms());
       await loaded;
-      expect(api.loads, 1);
+      expect(api.loads, 2);
       expect((bloc.state as RoomsLoaded).nextLink, 'next-page');
       loaded = bloc.stream.firstWhere((state) =>
           state is RoomsLoaded &&
@@ -203,11 +317,14 @@ void main() {
       await bloc.close();
       bloc = RoomsBloc(webexApis: api);
       loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+      final refreshed = bloc.stream
+          .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
       bloc.add(const LoadRooms());
-      await loaded;
-      expect((bloc.state as RoomsLoaded).rooms, hasLength(40));
-      expect((bloc.state as RoomsLoaded).hasMore, isFalse);
-      expect(api.loads, 1);
+      final cached = await loaded as RoomsLoaded;
+      expect(cached.rooms, hasLength(40));
+      expect(cached.hasMore, isFalse);
+      await refreshed;
+      expect(api.loads, 3);
     } finally {
       await Hive.close();
       app.roomsDatabase = null;

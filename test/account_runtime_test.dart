@@ -4,6 +4,10 @@ library;
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/material.dart';
+import 'package:webexlite/main.dart' as root;
+import 'package:webexlite/screens/login_page/login_controller.dart';
+import 'redesign_login_test.dart' show MemoryLoginGateway;
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
@@ -16,10 +20,14 @@ class _Api extends Fake implements WebexApis {
   @override
   Token? token;
   bool stopped = false;
+  int connections = 0;
   @override
   Stream<Map<String, dynamic>> get mercuryMessages => const Stream.empty();
   @override
-  Future<void> connectMercury() async {}
+  Future<void> connectMercury() async {
+    connections++;
+  }
+
   @override
   Future<void> signOut() async {
     stopped = true;
@@ -28,6 +36,18 @@ class _Api extends Fake implements WebexApis {
   @override
   void setToken(Token value) {
     token = value;
+  }
+}
+
+class _HoldingSession extends WebexServiceSession {
+  _HoldingSession() : super(createApi: (token) => _Api(token));
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  @override
+  Future<WebexApis?> prepare(Token token) async {
+    entered.complete();
+    await release.future;
+    return super.prepare(token);
   }
 }
 
@@ -62,6 +82,7 @@ class _HoldingRetirementSettings extends Fake implements Box<dynamic> {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
   late AccountStorage storage;
   final apis = <_Api>[];
@@ -188,6 +209,187 @@ void main() {
     expect(app.settingsDatabase!.get('Token'), isNotNull);
   });
 
+  testWidgets('restored root opens cached content before connecting',
+      (tester) async {
+    late _Api api;
+    await tester.runAsync(() async {
+      final messages = await Hive.openBox<dynamic>('messages');
+      await messages.put('cached', 'restored conversation');
+      app.legacyDatabaseBoxes['messages'] = messages;
+      await app.settingsDatabase!.put('Token', token('saved').toJson());
+      final services = WebexServiceSession(createApi: (token) => _Api(token));
+      await initialize();
+      api = await app.initServices(services: services) as _Api;
+    });
+    final login = LoginController(gateway: MemoryLoginGateway());
+    var builds = 0;
+    app.databaseRestoreInProgress.value = true;
+    await tester.pumpWidget(root.AppSessionRoot(
+        initialWebexApis: api,
+        oauthController: login,
+        authenticatedBuilder: (_, __) {
+          builds++;
+          expect(api.connections, 0);
+          return Scaffold(body: Text(app.messagesDatabase!.get('cached')));
+        }));
+    expect(builds, 0);
+    expect(api.connections, 0);
+    app.databaseRestoreInProgress.value = false;
+    await tester.pump();
+    expect(find.text('restored conversation'), findsOneWidget);
+    expect(builds, 1);
+    expect(api.connections, 1);
+    await tester.pumpWidget(const SizedBox());
+    login.dispose();
+  });
+
+  for (final cachedPerson in [false, true]) {
+    test(
+        'cold restored legacy session mounts caches before network: $cachedPerson',
+        () async {
+      final messages = await Hive.openBox<dynamic>('messages');
+      final currentuser = await Hive.openBox<dynamic>('currentuser');
+      await messages.put('cached', 'original');
+      if (cachedPerson) await currentuser.put('me', {'id': 'legacy-person'});
+      app.legacyDatabaseBoxes
+          .addAll({'messages': messages, 'currentuser': currentuser});
+      await app.settingsDatabase!.put('legacyImportCompatibility', true);
+      await app.settingsDatabase!.put('Token', token('saved').toJson());
+      final services = WebexServiceSession(createApi: (token) => _Api(token));
+      final api = await app.initServices(services: services) as _Api;
+      expect(app.accountCoordinator!.accounts, isEmpty);
+      expect(app.accountCoordinator!.currentContext, isNull);
+      expect(app.messagesDatabase, same(messages));
+      expect(app.messagesDatabase!.get('cached'), 'original');
+      expect(app.accountPreferencesDatabase, same(app.settingsDatabase));
+      expect(api.connections, 0);
+      app.startRestoredLegacySession(api);
+      expect(api.connections, 1);
+      app.startRestoredLegacySession(api);
+      expect(api.connections, 1);
+      await app.accountCoordinator!.close();
+      expect(api.stopped, isTrue);
+      expect(app.accountPreferencesDatabase, isNull);
+      app.accountCoordinator = null;
+      final restarted = WebexServiceSession(createApi: (token) => _Api(token));
+      final next = await app.initServices(services: restarted) as _Api;
+      expect(next, isNot(same(api)));
+      expect(next.connections, 0);
+      expect(app.messagesDatabase!.get('cached'), 'original');
+      expect(app.accountPreferencesDatabase, same(app.settingsDatabase));
+      expect(app.accountCoordinator!.accounts, isEmpty);
+    });
+  }
+
+  for (final replaceSelection in [false, true]) {
+    test('legacy setup rejects concurrent ownership change: $replaceSelection',
+        () async {
+      final saved = token('saved').toJson();
+      await app.settingsDatabase!.put('Token', saved);
+      await initialize();
+      final coordinator = app.accountCoordinator!;
+      final services = _HoldingSession();
+      final opening = app.resumeLegacyAccountServices(
+          coordinator: coordinator,
+          expectedCredential: saved,
+          expectedState: coordinator.repository.state,
+          services: services);
+      final rejected = expectLater(opening, throwsStateError);
+      await services.entered.future;
+      await expectLater(
+          coordinator.addAccount(token('OAuth')), throwsStateError);
+      if (replaceSelection) {
+        await coordinator.repository.replaceRecords(
+            {},
+            AccountState(
+                selectionRevision:
+                    coordinator.repository.state.selectionRevision + 1));
+      } else {
+        await app.settingsDatabase!.put('Token', token('replacement').toJson());
+      }
+      services.release.complete();
+      await rejected;
+      expect(app.activeWebexApi.value, isNull);
+      expect(services.current, isNull);
+      expect(coordinator.accounts, isEmpty);
+    });
+  }
+
+  test('busy listener cannot replace credential before legacy setup', () async {
+    final saved = token('saved').toJson();
+    await app.settingsDatabase!.put('Token', saved);
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    final replacement = token('replacement').toJson();
+    Future<void>? changed;
+    void replace() {
+      if (coordinator.busy && changed == null) {
+        changed = app.settingsDatabase!.put('Token', replacement);
+      }
+    }
+
+    coordinator.addListener(replace);
+    var created = 0;
+    final services = WebexServiceSession(createApi: (token) {
+      created++;
+      return _Api(token);
+    });
+    try {
+      await expectLater(
+          app.resumeLegacyAccountServices(
+              coordinator: coordinator,
+              expectedCredential: saved,
+              expectedState: coordinator.repository.state,
+              services: services),
+          throwsStateError);
+      await changed;
+      expect(created, 0);
+      expect(app.settingsDatabase!.get('Token'), replacement);
+    } finally {
+      coordinator.removeListener(replace);
+    }
+  });
+
+  test(
+      'credential replacement before first open cannot release stale transport',
+      () async {
+    final saved = token('saved').toJson();
+    await app.settingsDatabase!.put('Token', saved);
+    await initialize();
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    final api = await app.initServices(services: services) as _Api;
+    await app.settingsDatabase!.put('Token', token('replacement').toJson());
+    app.startRestoredLegacySession(api);
+    expect(api.connections, 0);
+  });
+
+  test('superseded coordinator cleanup leaves newer runtime untouched',
+      () async {
+    final saved = token('saved').toJson();
+    await app.settingsDatabase!.put('Token', saved);
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    final services = _HoldingSession();
+    final opening = app.resumeLegacyAccountServices(
+        coordinator: coordinator,
+        expectedCredential: saved,
+        expectedState: coordinator.repository.state,
+        services: services);
+    final rejected = expectLater(opening, throwsStateError);
+    await services.entered.future;
+    final newerApi = _Api(token('new-owner'));
+    app.accountCoordinator = null;
+    app.activeWebexApi.value = newerApi;
+    services.release.complete();
+    try {
+      await rejected;
+      expect(app.activeWebexApi.value, same(newerApi));
+      expect(services.current, isNull);
+    } finally {
+      app.accountCoordinator = coordinator;
+    }
+  });
+
   test('legacy cached person resumes without remote identity initialization',
       () async {
     final currentuser = await Hive.openBox<dynamic>('currentuser');
@@ -218,7 +420,15 @@ void main() {
     await app.settingsDatabase!.put('unbound-draft', 'keep');
     await initialize();
     expect(app.accountCoordinator!.legacyMode, isTrue);
+    final legacyServices =
+        WebexServiceSession(createApi: (token) => _Api(token));
+    final legacyApi = await app.initServices(services: legacyServices) as _Api;
+    expect(legacyApi.connections, 0);
+    app.startRestoredLegacySession(legacyApi);
+    expect(legacyApi.connections, 1);
     await app.accountCoordinator!.addAccount(token('new-OAuth'));
+    expect(legacyApi.stopped, isTrue);
+    expect(app.activeWebexApi.value, same(apis.last));
     expect(app.accountCoordinator!.legacyMode, isFalse);
     expect(app.accountCoordinator!.currentContext!.account.userId, 'new-OAuth');
     expect(app.settingsDatabase!.get('Token'), isNull);

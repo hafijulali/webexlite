@@ -18,6 +18,7 @@ class LegacyAccountMigration {
   final Map<String, Box<dynamic>> legacyBoxes;
   final Future<void> Function()? beforePublish;
   static const _tokenKey = 'Token';
+  static const importCompatibilityKey = 'legacyImportCompatibility';
   static const _handoffKey = 'legacyAccountHandoff';
 
   /// New OAuth may establish an identity even when the old token had no saved
@@ -94,6 +95,13 @@ class LegacyAccountMigration {
       return false;
     }
 
+    // Explicit legacy imports retain their original caches across restarts.
+    // This marker never grants authority over any canonical account namespace.
+    if (settings.get(importCompatibilityKey) == true &&
+        repository.accounts.isEmpty &&
+        repository.state.activeUid == null) {
+      return true;
+    }
     final identityBox = legacyBoxes['currentuser'];
     final savedPerson = _clone(identityBox?.get('me'));
     final userId = savedPerson is Map ? savedPerson['id'] : null;

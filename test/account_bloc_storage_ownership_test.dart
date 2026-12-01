@@ -5,6 +5,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:dio/dio.dart';
+import 'package:packer/network/apiclient.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
@@ -22,6 +24,9 @@ import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 
 class _Api extends Fake implements WebexApis {
+  late final DioApiClient _client = _SearchClient(this);
+  @override
+  DioApiClient get apiClient => _client;
   Completer<Map<String, dynamic>>? response;
   final requested = Completer<void>();
   @override
@@ -39,6 +44,28 @@ class _Api extends Fake implements WebexApis {
           Future.value(<String, dynamic>{'items': <dynamic>[]});
     }
     return super.noSuchMethod(invocation);
+  }
+}
+
+class _SearchClient extends Fake implements DioApiClient {
+  _SearchClient(this.api);
+  final _Api api;
+  @override
+  BaseOptions get options => BaseOptions(baseUrl: 'https://webexapis.com/v1');
+  @override
+  Future<Response<dynamic>> get(
+    String url, {
+    Map<String, String>? headers,
+    Object? data,
+    Map<String, dynamic>? queryParams,
+    Options? options,
+  }) async {
+    if (!api.requested.isCompleted) api.requested.complete();
+    return Response(
+        requestOptions: RequestOptions(),
+        data: api.response == null
+            ? {'items': <dynamic>[]}
+            : await api.response!.future);
   }
 }
 
@@ -74,7 +101,13 @@ class _HeldWrite extends Fake implements Box<dynamic> {
   }
 
   @override
-  Future<void> putAll(Map<dynamic, dynamic> entries) => inner.putAll(entries);
+  Future<void> putAll(Map<dynamic, dynamic> entries) async {
+    await inner.putAll(entries);
+    if (entries.containsKey(key)) {
+      entered.complete();
+      await release.future;
+    }
+  }
 }
 
 void main() {
@@ -149,15 +182,22 @@ void main() {
     ),
   ];
   for (final (name, create, event) in cases) {
-    test('$name keeps the cache handle captured at construction', () async {
-      final bloc = create(_Api());
+    final rejectsReboundStore = name == 'calls' || name == 'meetings';
+    test(
+        rejectsReboundStore
+            ? '$name rejects loads after its captured store is rebound'
+            : '$name keeps the cache handle captured at construction',
+        () async {
+      final api = _Api();
+      final bloc = create(api);
       blocs.add(bloc);
       bind(b);
       final done = observer.done(bloc, event);
       bloc.add(event);
       await done.timeout(const Duration(seconds: 3));
-      expect(a[name]!.isNotEmpty, isTrue);
+      expect(a[name]!.isNotEmpty, !rejectsReboundStore);
       expect(b[name]!.isEmpty, isTrue);
+      if (rejectsReboundStore) expect(api.requested.isCompleted, isFalse);
     });
   }
 
@@ -193,7 +233,13 @@ void main() {
       await api.requested.future.timeout(const Duration(seconds: 3));
       bind(b);
       ++app.currentAccountGeneration;
-      api.response!.complete({'items': <dynamic>[]});
+      api.response!.complete({
+        'items': name == 'search'
+            ? [
+                {'id': 'late-result', 'title': 'query late result'}
+              ]
+            : <dynamic>[]
+      });
       await done.timeout(const Duration(seconds: 3));
       expect(b[name]!.isEmpty, isTrue);
       expect(a[name]!.isEmpty, isTrue);

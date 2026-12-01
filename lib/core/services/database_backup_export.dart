@@ -173,6 +173,170 @@ class DatabaseBackupExporter {
 
   static final _boxName = RegExp(r'^[a-z0-9_]+$', caseSensitive: false);
 
+  /// Repackages an existing logical backup for JSON inspection, without reading
+  /// live databases or changing the single-file backup/import format.
+  Uint8List encodeJsonFilesFromBackup(Uint8List bytes) {
+    if (maxArchiveBytes <= 0 ||
+        maxJsonBytes <= 0 ||
+        maxDepth < 0 ||
+        bytes.length > maxArchiveBytes) {
+      _invalid();
+    }
+    try {
+      final directory = ZipDirectory()..read(InputMemoryStream(bytes));
+      if (directory.fileHeaders.length != 1 ||
+          directory.totalCentralDirectoryEntries != 1) {
+        _invalid();
+      }
+      final header = directory.fileHeaders.single;
+      final file = header.file;
+      final mode = (header.externalFileAttributes >> 16) & 0xf000;
+      if (header.filename != 'database.json' ||
+          file == null ||
+          file.filename != 'database.json' ||
+          (mode != 0 && mode != 0x8000) ||
+          (header.externalFileAttributes & 0x10) != 0 ||
+          (header.generalPurposeBitFlag & 1) != 0 ||
+          (file.flags & 1) != 0 ||
+          header.uncompressedSize < 0 ||
+          header.uncompressedSize > maxJsonBytes ||
+          file.uncompressedSize != header.uncompressedSize ||
+          header.compressedSize > bytes.length ||
+          file.compressedSize != header.compressedSize ||
+          !const [0, 8].contains(header.compressionMethod)) {
+        _invalid();
+      }
+      final archive = ZipDecoder().decodeBytes(bytes, verify: true);
+      if (archive.length != 1 ||
+          !archive.single.isFile ||
+          archive.single.isSymbolicLink) {
+        _invalid();
+      }
+      final output = _BackupJsonOutput(header.uncompressedSize);
+      if (header.compressionMethod == 8) {
+        Inflate(file.getRawContent(), output: output);
+      } else {
+        output.writeBytes(file.getRawContent());
+      }
+      final content = output.getBytes();
+      if (content.length != header.uncompressedSize ||
+          getCrc32(content) != header.crc32) {
+        _invalid();
+      }
+      final envelope = jsonDecode(utf8.decode(content));
+      if (envelope is! Map<String, dynamic> ||
+          envelope['format'] != 'webexlite-database' ||
+          envelope['version'] is! int ||
+          !const [1, 2].contains(envelope['version']) ||
+          envelope['createdAt'] is! String ||
+          !(envelope['createdAt'] as String).endsWith('Z') ||
+          DateTime.tryParse(envelope['createdAt'] as String) == null ||
+          envelope['boxes'] is! Map ||
+          (envelope['version'] == 2 && envelope['manifest'] is! Map)) {
+        _invalid();
+      }
+      final fields = {
+        'format',
+        'version',
+        'createdAt',
+        'boxes',
+        if (envelope['version'] == 2) 'manifest'
+      };
+      if (envelope.length != fields.length ||
+          !envelope.keys.every(fields.contains)) {
+        _invalid();
+      }
+      final boxes = envelope['boxes'] as Map;
+      final names = <String>{};
+      for (final box in boxes.entries) {
+        final name = box.key;
+        if (name is! String ||
+            !_boxName.hasMatch(name) ||
+            _boxName.firstMatch(name)!.end != name.length ||
+            !names.add(name.toLowerCase()) ||
+            box.value is! List) {
+          _invalid();
+        }
+        for (final entry in box.value as List) {
+          if (entry is! List || entry.length != 2) _invalid();
+          _validateTaggedJson(entry[0], 0);
+          _validateTaggedJson(entry[1], 0);
+        }
+      }
+      final metadata = Map<String, dynamic>.from(envelope)..remove('boxes');
+      final result = Archive();
+      var remaining = maxJsonBytes;
+      void add(String path, Map<String, dynamic> data) {
+        final sink = _BoundedBytesSink(remaining);
+        final encoder = JsonUtf8Encoder('  ').startChunkedConversion(sink);
+        encoder.add(data);
+        encoder.close();
+        final json = sink.takeBytes();
+        remaining -= json.length;
+        result.addFile(ArchiveFile(path, json.length, json));
+      }
+
+      add('manifest.json', {
+        ...metadata,
+        'databases': {
+          for (final name in boxes.keys) name: 'databases/$name.json',
+        }
+      });
+      for (final box in boxes.entries) {
+        add('databases/${box.key}.json', {
+          ...metadata,
+          'boxes': {box.key: box.value}
+        });
+      }
+      final zip = ZipEncoder().encode(result);
+      if (zip.length > maxArchiveBytes) _invalid();
+      return Uint8List.fromList(zip);
+    } catch (_) {
+      _invalid();
+    }
+  }
+
+  void _validateTaggedJson(dynamic value, int depth) {
+    if (depth > maxDepth || value is! List || value.isEmpty) _invalid();
+    final tag = value[0];
+    if (tag == 'null') {
+      if (value.length != 1) _invalid();
+      return;
+    }
+    if (tag == 'date') {
+      if (value.length != 3 || value[1] is! String || value[2] is! bool) {
+        _invalid();
+      }
+      return;
+    }
+    if (value.length != 2) _invalid();
+    if (tag == 'bool') {
+      if (value[1] is! bool) _invalid();
+    } else if (const ['int', 'double', 'string', 'bytes'].contains(tag)) {
+      if (value[1] is! String) _invalid();
+    } else if (const [
+      'list',
+      'int32list',
+      'int64list',
+      'float32list',
+      'float64list'
+    ].contains(tag)) {
+      if (value[1] is! List) _invalid();
+      for (final child in value[1] as List) {
+        _validateTaggedJson(child, depth + 1);
+      }
+    } else if (tag == 'map') {
+      if (value[1] is! List) _invalid();
+      for (final entry in value[1] as List) {
+        if (entry is! List || entry.length != 2) _invalid();
+        _validateTaggedJson(entry[0], depth + 1);
+        _validateTaggedJson(entry[1], depth + 1);
+      }
+    } else {
+      _invalid();
+    }
+  }
+
   Uint8List encode(Map<String, Map<dynamic, dynamic>> boxes) {
     if (maxArchiveBytes <= 0 || maxJsonBytes <= 0 || maxDepth < 0) {
       _invalid();
@@ -286,6 +450,32 @@ class _BoundedBytesSink implements Sink<List<int>> {
   void close() {}
 
   Uint8List takeBytes() => _bytes.takeBytes();
+}
+
+class _BackupJsonOutput extends OutputMemoryStream {
+  _BackupJsonOutput(this.limit);
+  final int limit;
+  void _check(int count) {
+    if (count < 0 || count > limit - length) _invalid();
+  }
+
+  @override
+  void writeByte(int value) {
+    _check(1);
+    super.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    _check(length ?? bytes.length);
+    super.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _check(stream.length);
+    super.writeStream(stream);
+  }
 }
 
 Never _invalid() => throw const FormatException(

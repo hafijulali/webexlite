@@ -45,7 +45,16 @@ void main() {
       () async {
     final store = ChatSections.capture();
     await store.create('Tech');
-    for (final name in ['', '  ', ' TECH ', 'All', 'favorites', 'x' * 61]) {
+    for (final name in [
+      '',
+      '  ',
+      ' TECH ',
+      'All',
+      'favorites',
+      'Unread',
+      '+',
+      'x' * 61
+    ]) {
       await expectLater(store.create(name), throwsFormatException,
           reason: name);
     }
@@ -88,6 +97,50 @@ void main() {
     final store = ChatSections.capture();
     await app.accountPreferencesDatabase!.close();
     await expectLater(store.create('Tech'), throwsStateError);
+  });
+
+  test('deleting a section preserves other sections and unrelated preferences',
+      () async {
+    final store = ChatSections.capture();
+    await store.create('Tech');
+    await store.create('Work');
+    await store.setRoom('tech', room, included: true);
+    await app.accountPreferencesDatabase!.put('favorites', ['old']);
+    await store.delete(store.sections.first);
+    expect(store.sections.single.name, 'Work');
+    expect(app.accountPreferencesDatabase!.get('favorites'), ['old']);
+  });
+
+  test('old section deletion cannot remove a same-name replacement', () async {
+    final store = ChatSections.capture();
+    await store.create('Tech');
+    final original = store.sections.single;
+    await store.delete(original);
+    await store.create('Tech');
+    await expectLater(store.delete(original), throwsStateError);
+    expect(store.sections.single.name, 'Tech');
+  });
+
+  test('stale handles cannot delete sections after restore', () async {
+    final store = ChatSections.capture();
+    await store.create('Tech');
+    final section = store.sections.single;
+    app.databaseRestoreInProgress.value = true;
+    app.databaseRestoreInProgress.value = false;
+    await expectLater(store.delete(section), throwsStateError);
+    expect(ChatSections.capture().sections.single.name, 'Tech');
+  });
+
+  test('deletion protects built-in IDs even in imported storage', () async {
+    final store = ChatSections.capture();
+    await app.accountPreferencesDatabase!.put(ChatSections.storageKey, {
+      for (final id in ['all', 'favorites', 'unread', '+'])
+        id: {'name': id, 'rooms': <String, dynamic>{}},
+    });
+    for (final section in store.sections) {
+      await expectLater(store.delete(section), throwsStateError);
+    }
+    expect(store.sections, hasLength(4));
   });
 
   test('separate handles preserve concurrent creation and membership writes',

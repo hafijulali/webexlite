@@ -4,6 +4,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:webexapis/core/apiexception.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/routes/search/model.dart';
+import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
@@ -18,6 +19,7 @@ import '../meetings_page/bloc/meetings_event.dart';
 import '../meetings_page/meetings_page.dart';
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
+import '../messages_page/widgets/message_body.dart';
 import '../rooms_page/bloc/rooms_bloc.dart';
 import '../rooms_page/bloc/rooms_event.dart';
 import '../rooms_page/rooms_page.dart';
@@ -40,8 +42,11 @@ class _HomePageState extends State<HomePage> {
   final _pageStorage = PageStorageBucket();
   final _visited = <int>{0};
   Room? _selectedRoom;
+  Message? _initialMessage;
+  int _messageSelection = 0;
   late int _index;
   bool _favoritesOnly = false;
+  bool _unreadOnly = false;
   String? _sectionId;
   int _sectionGeneration = currentAccountGeneration;
   Object? _sectionStore = accountPreferencesDatabase;
@@ -140,29 +145,39 @@ class _HomePageState extends State<HomePage> {
       {required bool embedded, required bool active}) {
     final api = context.read<WebexApis?>()!;
     return BlocProvider<MessagesBloc>(
-      key: ValueKey(room.id),
+      key: ValueKey(
+          '${room.id}:${_initialMessage?.id ?? ''}:$_messageSelection'),
       create: (_) => MessagesBloc(webexApis: api),
       child: MessagesPage(
         key: ValueKey('messages-${room.id}'),
         roomId: room.id,
         roomTitle: room.title,
         roomType: room.type,
+        initialMessage: _initialMessage,
         embedded: embedded,
         isActive: active,
         notifications: _notifications,
-        onBack: () {
-          ++_selectionGeneration;
-          setState(() => _mobileConversation = false);
-        },
+        onBack: _closeConversation,
       ),
     );
   }
 
-  void _openRoom(Room room) {
+  void _closeConversation() {
+    ++_selectionGeneration;
+    setState(() {
+      _selectedRoom = null;
+      _initialMessage = null;
+      _mobileConversation = false;
+    });
+  }
+
+  void _openRoom(Room room, {Message? initialMessage}) {
     ++_selectionGeneration;
     FocusScope.of(context).unfocus();
     setState(() {
       _selectedRoom = room;
+      _initialMessage = initialMessage;
+      if (initialMessage != null) ++_messageSelection;
       _mobileConversation = true;
     });
   }
@@ -247,13 +262,106 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _sectionId = id;
         _favoritesOnly = false;
+        _unreadOnly = false;
       });
     }
   }
 
+  Future<void> _sectionMenu(ChatSection section, Offset position) async {
+    final store = ChatSections.capture();
+    final api = context.read<WebexApis?>();
+    bool isCurrent() =>
+        mounted &&
+        store.isCurrent &&
+        identical(api, context.read<WebexApis?>());
+    if (!isCurrent() ||
+        const ['all', 'favorites', 'unread', '+']
+            .contains(section.id.toLowerCase())) {
+      return;
+    }
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final action = await showMenu<bool>(
+      context: context,
+      position: RelativeRect.fromRect(
+          Rect.fromLTWH(position.dx, position.dy, 0, 0),
+          Offset.zero & overlay.size),
+      items: const [
+        PopupMenuItem(
+            value: true,
+            child: Row(children: [
+              Icon(Icons.delete_outline, size: 20),
+              SizedBox(width: 12),
+              Text('Delete section'),
+            ]))
+      ],
+    );
+    if (!mounted || action != true || !isCurrent()) return;
+    var saving = false;
+    String? error;
+    await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(builder: (context, update) {
+              Future<void> remove() async {
+                if (saving) return;
+                if (!isCurrent()) {
+                  Navigator.pop(dialogContext);
+                  return;
+                }
+                update(() => saving = true);
+                try {
+                  await store.delete(section);
+                  if (!isCurrent()) return;
+                  setState(() {
+                    if (_sectionId == section.id) {
+                      _sectionId = null;
+                      _favoritesOnly = false;
+                      _unreadOnly = false;
+                    }
+                  });
+                  if (dialogContext.mounted &&
+                      ModalRoute.of(dialogContext)?.isCurrent == true) {
+                    Navigator.pop(dialogContext);
+                  }
+                } catch (_) {
+                  if (isCurrent() &&
+                      dialogContext.mounted &&
+                      ModalRoute.of(dialogContext)?.isCurrent == true) {
+                    update(() {
+                      saving = false;
+                      error = 'Could not delete section.';
+                    });
+                  }
+                }
+              }
+
+              return AlertDialog(
+                title: const Text('Delete section?'),
+                content: Text(error ??
+                    'Delete "${section.name}"? Your chats will be kept. Favorites are unchanged.'),
+                actions: [
+                  TextButton(
+                      onPressed:
+                          saving ? null : () => Navigator.pop(dialogContext),
+                      child: const Text('Cancel')),
+                  FilledButton(
+                      onPressed: saving ? null : remove,
+                      child: const Text('Delete')),
+                ],
+              );
+            }));
+  }
+
   Future<void> _openSearchResult(SearchResult result) async {
     final selection = ++_selectionGeneration;
+    final api = context.read<WebexApis?>();
+    final account = currentAccountGeneration;
+    bool current() =>
+        mounted &&
+        selection == _selectionGeneration &&
+        account == currentAccountGeneration &&
+        identical(api, context.read<WebexApis?>());
     final data = result.data;
+    Message? initialMessage;
     String? id;
     String title = data['title'] as String? ?? 'Conversation';
     String type = data['type'] as String? ?? 'group';
@@ -264,11 +372,11 @@ class _HomePageState extends State<HomePage> {
       final displayName = data['displayName'] as String?;
       if (personId == null || displayName == null) return;
       try {
-        final room = await context.read<WebexApis?>()!.findDirectRoom(
-              personId: personId,
-              displayName: displayName,
-            );
-        if (!mounted || selection != _selectionGeneration) return;
+        final room = await api!.findDirectRoom(
+          personId: personId,
+          displayName: displayName,
+        );
+        if (!mounted || !current()) return;
         if (room == null) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content:
@@ -280,7 +388,7 @@ class _HomePageState extends State<HomePage> {
         title = displayName;
         type = 'direct';
       } catch (error) {
-        if (!mounted || selection != _selectionGeneration) return;
+        if (!mounted || !current()) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
               content: Text(error is ApiException
@@ -289,11 +397,23 @@ class _HomePageState extends State<HomePage> {
         );
         return;
       }
+    } else if (result.type == 'message') {
+      id = data['roomId'] as String?;
+      if (id == null) return;
+      // This is a navigation token, not rendered message content. The page
+      // fetches the authoritative target before displaying or acknowledging it.
+      initialMessage = Message(
+          id: data['id'] as String,
+          roomId: id,
+          roomType: data['roomType'] as String? ?? 'group');
+      title = data['roomTitle'] as String? ?? 'Conversation';
+      type = data['roomType'] as String? ?? 'group';
     }
-    if (id == null || !mounted || selection != _selectionGeneration) return;
+    if (id == null || !current()) return;
     _navigate(0);
     _openRoom(
-        Room(id: id, title: title, type: type, creatorId: '', created: ''));
+        Room(id: id, title: title, type: type, creatorId: '', created: ''),
+        initialMessage: initialMessage);
   }
 
   Widget _inbox() {
@@ -302,6 +422,8 @@ class _HomePageState extends State<HomePage> {
       _sectionGeneration = currentAccountGeneration;
       _sectionStore = accountPreferencesDatabase;
       _sectionId = null;
+      _unreadOnly = false;
+      _favoritesOnly = false;
     }
     final scheme = Theme.of(context).colorScheme;
     return ColoredBox(
@@ -348,10 +470,14 @@ class _HomePageState extends State<HomePage> {
                 SearchError() => state.query,
                 _ => '',
               };
-              if (_searchFocusNode.hasFocus &&
+              // Pagination can move focus into the menu. Keep its current
+              // session open without reopening an already dismissed menu.
+              if ((_searchFocusNode.hasFocus || _searchMenuController.isOpen) &&
                   query.isNotEmpty &&
                   query == _searchController.text.trim()) {
-                _searchMenuController.open();
+                if (!_searchMenuController.isOpen) {
+                  _searchMenuController.open();
+                }
               } else {
                 _searchMenuController.close();
               }
@@ -372,16 +498,21 @@ class _HomePageState extends State<HomePage> {
                     Padding(
                         padding: const EdgeInsets.all(16),
                         child: Text(state.error)),
-                  if (state is SearchLoaded && state.results.isEmpty)
+                  if (state is SearchLoaded &&
+                      state.results.isEmpty &&
+                      !state.isRefreshing &&
+                      !state.incomplete)
                     const Padding(
                         padding: EdgeInsets.all(16),
                         child: Text('No spaces or people found')),
                   if (state is SearchLoaded && state.incomplete)
-                    const Padding(
-                        padding: EdgeInsets.all(16),
-                        child:
-                            Text('Some results are unavailable. Try again.')),
-                  if (state is SearchLoading)
+                    Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(state.results.isEmpty
+                            ? 'Could not search. Please try again.'
+                            : 'Some results are unavailable. Try again.')),
+                  if (state is SearchLoading ||
+                      (state is SearchLoaded && state.isRefreshing))
                     const Padding(
                       padding: EdgeInsets.all(16),
                       child: Center(
@@ -392,25 +523,70 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   if (state is SearchLoaded)
-                    for (final result in state.results)
-                      MenuItemButton(
-                        leadingIcon: Icon(result.type == 'person'
-                            ? Icons.person_outline
-                            : Icons.chat_bubble_outline),
-                        onPressed: () {
-                          _clearSearch();
-                          _openSearchResult(result);
+                    SizedBox(
+                      width: constraints.maxWidth,
+                      height: (state.results.length * 48.0 +
+                              (state.hasMore ? 48 : 0))
+                          .clamp(0, 200),
+                      child: NotificationListener<ScrollUpdateNotification>(
+                        onNotification: (notification) {
+                          if (state.hasMore &&
+                              !state.isRefreshing &&
+                              !state.incomplete &&
+                              notification.metrics.extentAfter < 60) {
+                            context
+                                .read<SearchBloc>()
+                                .add(const LoadMoreSearchResults());
+                          }
+                          return false;
                         },
-                        child: Text(
-                          (result.data['title'] ??
-                                  result.data['displayName'] ??
-                                  result.data['text'] ??
-                                  'Result')
-                              .toString(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        child: ListView.builder(
+                          primary: false,
+                          key: ValueKey('global-search-${state.query}'),
+                          padding: EdgeInsets.zero,
+                          itemCount:
+                              state.results.length + (state.hasMore ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (index == state.results.length) {
+                              return TextButton(
+                                  onPressed: state.isRefreshing
+                                      ? null
+                                      : () => context
+                                          .read<SearchBloc>()
+                                          .add(const LoadMoreSearchResults()),
+                                  child: const Text('Load more results'));
+                            }
+                            final result = state.results[index];
+                            return MenuItemButton(
+                              leadingIcon: Icon(result.type == 'person'
+                                  ? Icons.person_outline
+                                  : result.type == 'message'
+                                      ? Icons.message_outlined
+                                      : Icons.chat_bubble_outline),
+                              onPressed: () {
+                                _clearSearch();
+                                _openSearchResult(result);
+                              },
+                              child: Text(
+                                result.type == 'message'
+                                    ? MessageBody.plainText(
+                                        text: result.data['text'] as String?,
+                                        markdown:
+                                            result.data['markdown'] as String?,
+                                        html: result.data['html'] as String?)
+                                    : (result.data['title'] ??
+                                            result.data['displayName'] ??
+                                            result.data['text'] ??
+                                            'Result')
+                                        .toString(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            );
+                          },
                         ),
                       ),
+                    ),
                 ],
                 child: SizedBox(
                   height: 50,
@@ -423,7 +599,7 @@ class _HomePageState extends State<HomePage> {
                     onChanged: (value) {
                       _searchMenuController.close();
                       context.read<SearchBloc>().add(PerformSearch(value));
-                      setState(() {});
+                      setState(() => _unreadOnly = false);
                     },
                     onEditingComplete: () {
                       final query = _searchController.text.trim();
@@ -466,8 +642,20 @@ class _HomePageState extends State<HomePage> {
                         ChoiceChip(
                             label: const Text('All'),
                             showCheckmark: false,
-                            selected: !_favoritesOnly && _sectionId == null,
+                            selected: !_favoritesOnly &&
+                                !_unreadOnly &&
+                                _sectionId == null,
                             onSelected: (_) => setState(() {
+                                  _favoritesOnly = false;
+                                  _unreadOnly = false;
+                                  _sectionId = null;
+                                })),
+                        ChoiceChip(
+                            label: const Text('Unread'),
+                            showCheckmark: false,
+                            selected: _unreadOnly,
+                            onSelected: (_) => setState(() {
+                                  _unreadOnly = true;
                                   _favoritesOnly = false;
                                   _sectionId = null;
                                 })),
@@ -477,16 +665,28 @@ class _HomePageState extends State<HomePage> {
                             selected: _favoritesOnly,
                             onSelected: (_) => setState(() {
                                   _favoritesOnly = true;
+                                  _unreadOnly = false;
                                   _sectionId = null;
                                 })),
                         for (final section in ChatSections.capture().sections)
-                          ChoiceChip(
-                              label: Text(section.name),
-                              selected: _sectionId == section.id,
-                              onSelected: (_) => setState(() {
-                                    _sectionId = section.id;
-                                    _favoritesOnly = false;
-                                  })),
+                          GestureDetector(
+                              onLongPressStart: (details) =>
+                                  _sectionMenu(section, details.globalPosition),
+                              onSecondaryTapUp: (details) =>
+                                  _sectionMenu(section, details.globalPosition),
+                              child: ChoiceChip(
+                                  showCheckmark: false,
+                                  label: Text(
+                                      section.name.trim().toLowerCase() ==
+                                              'unread'
+                                          ? '${section.name} (custom)'
+                                          : section.name),
+                                  selected: _sectionId == section.id,
+                                  onSelected: (_) => setState(() {
+                                        _sectionId = section.id;
+                                        _favoritesOnly = false;
+                                        _unreadOnly = false;
+                                      }))),
                         Tooltip(
                             message: 'Create section',
                             child: ActionChip(
@@ -499,6 +699,7 @@ class _HomePageState extends State<HomePage> {
           key: const PageStorageKey('workspace-inbox'),
           selectedRoomId: _selectedRoom?.id,
           favoritesOnly: _favoritesOnly,
+          unreadOnly: _unreadOnly,
           sectionId: _sectionId,
           onRoomSelected: _openRoom,
         )),
@@ -588,8 +789,7 @@ class _HomePageState extends State<HomePage> {
             canPop: !mobileChat,
             onPopInvokedWithResult: (didPop, result) {
               if (!didPop && mobileChat) {
-                ++_selectionGeneration;
-                setState(() => _mobileConversation = false);
+                _closeConversation();
               }
             },
             child: Scaffold(

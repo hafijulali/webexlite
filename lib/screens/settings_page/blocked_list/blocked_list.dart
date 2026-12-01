@@ -45,6 +45,7 @@ class _BlockedListPageState extends State<BlockedListPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: PackerAppBar(
+        leading: const BackButton(),
         actions: const [],
         center: const Text('Blocked List'),
       ),

@@ -7,8 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/routes/messages/model.dart';
+import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/services/background_sync.dart';
+import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/core/services/local_unread.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
@@ -123,6 +125,8 @@ void main() {
     await Hive.close();
     app.roomsDatabase = null;
     app.favoritesDatabase = null;
+    app.accountPreferencesDatabase = null;
+    app.databaseRestoreInProgress.value = false;
     if (directory != null) await directory!.delete(recursive: true);
     directory = null;
   });
@@ -155,6 +159,104 @@ void main() {
       'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,
     });
   }
+
+  Future<void> customStorageSync() async {
+    await storage();
+    app.accountPreferencesDatabase = await Hive.openBox<dynamic>('preferences');
+    final sections = ChatSections.capture();
+    final section = await sections.create('Saved');
+    await sections.setRoom(section,
+        Room.fromJson({...unreadRoom(1).toJson(), 'id': 'custom-only'}),
+        included: true);
+    api = _Api()
+      ..roomMessages['custom-only'] = [unreadMessage(1, room: 'custom-only')];
+    unread = LocalUnread(api: api, settings: app.accountPreferencesDatabase);
+    rooms = RoomsBloc(webexApis: api)..add(const LoadRooms(forceRefresh: true));
+    await rooms.stream.firstWhere((state) => state is RoomsLoaded);
+    sync = BackgroundSync(
+        api: api,
+        rooms: rooms,
+        unread: unread,
+        debounce: const Duration(milliseconds: 20));
+    await unread.observeRooms(const []);
+  }
+
+  test('cold custom-only chat is baselined and reconciled on incoming activity',
+      () async {
+    await customStorageSync();
+    expect(api.roomRequests['custom-only'], 1);
+    expect(unread.hasUnread('custom-only'), isFalse);
+    expect((rooms.state as RoomsLoaded).rooms.map((room) => room.id), ['r']);
+    api.roomMessages['custom-only'] = [unreadMessage(2, room: 'custom-only')];
+    api.activity('custom-only');
+    await rooms.stream
+        .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
+    await unread.observeRooms(const []);
+    expect(unread.hasUnread('custom-only'), isTrue);
+    expect(api.roomRequests['custom-only'], 2);
+  });
+
+  test(
+      'custom membership changes reconcile without unrelated preferences loops',
+      () async {
+    await customStorageSync();
+    api.roomMessages['added'] = [unreadMessage(1, room: 'added')];
+    final sections = ChatSections.capture();
+    await sections.setRoom(sections.sections.single.id,
+        Room.fromJson({...unreadRoom(1).toJson(), 'id': 'added'}),
+        included: true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await unread.observeRooms(const []);
+    expect(api.roomRequests['added'], 1);
+    expect(unread.hasUnread('added'), isFalse);
+    await sections.setRoom(sections.sections.single.id, unreadRoom(9),
+        included: true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await unread.observeRooms(const []);
+    expect(api.roomRequests['r'], 1,
+        reason: 'Loaded metadata wins over a stale saved section snapshot.');
+    final scans = api.requests;
+    await app.accountPreferencesDatabase!.put('unrelated-setting', true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(api.requests, scans);
+    sync!.dispose();
+    await sections.setRoom(sections.sections.single.id,
+        Room.fromJson({...unreadRoom(1).toJson(), 'id': 'after-dispose'}),
+        included: true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(api.roomRequests['after-dispose'], isNull);
+  });
+
+  test('custom membership is ignored during restore and after account change',
+      () async {
+    await customStorageSync();
+    app.databaseRestoreInProgress.value = true;
+    final saved = Map<String, dynamic>.from(
+        app.accountPreferencesDatabase!.get(ChatSections.storageKey) as Map);
+    final section = Map<String, dynamic>.from(saved['saved'] as Map);
+    section['rooms'] = {
+      'during-restore': {...unreadRoom(1).toJson(), 'id': 'during-restore'}
+    };
+    saved['saved'] = section;
+    await app.accountPreferencesDatabase!.put(ChatSections.storageKey, saved);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(api.roomRequests['during-restore'], isNull);
+    app.databaseRestoreInProgress.value = false;
+    final current = ChatSections.capture();
+    await current.setRoom('saved',
+        Room.fromJson({...unreadRoom(1).toJson(), 'id': 'after-restore'}),
+        included: true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await unread.observeRooms(const []);
+    expect(api.roomRequests['after-restore'], 1);
+    app.currentAccountGeneration++;
+    final replacement = ChatSections.capture();
+    await replacement.setRoom('saved',
+        Room.fromJson({...unreadRoom(1).toJson(), 'id': 'other-account'}),
+        included: true);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(api.roomRequests['other-account'], isNull);
+  });
 
   testWidgets('syncs without RoomsPage and debounces an activity burst',
       (tester) async {
@@ -295,11 +397,15 @@ void main() {
 
   test('reopen catches up a valid cached first page', () async {
     await storage();
-    api = _Api();
+    api = _Api()..roomsResponse = Completer();
     unread = LocalUnread(api: api);
     rooms = RoomsBloc(webexApis: api)..add(const LoadRooms());
-    await rooms.stream.firstWhere((state) => state is RoomsLoaded);
-    expect(api.loads, 0);
+    final cached = await rooms.stream.firstWhere((state) => state is RoomsLoaded)
+        as RoomsLoaded;
+    expect(cached.rooms.single.id, 'r');
+    expect(cached.isRefreshing, isTrue);
+    expect(api.loads, 1,
+        reason: 'Showing cache must also start the immediate REST refresh');
     sync = BackgroundSync(
         api: api,
         rooms: rooms,
@@ -309,10 +415,29 @@ void main() {
     await unread.observeRooms(const []);
     expect(api.requests, 1);
     api.messages = [unreadMessage(2)];
-    await rooms.stream.firstWhere((state) =>
+    final refreshed = rooms.stream.firstWhere((state) =>
         state is RoomsLoaded && !state.isRefreshing && rooms.hasFreshRooms);
+    api.roomsResponse!.complete({
+      'items': [unreadRoom(2).toJson()],
+      'nextLink': 'next'
+    });
+    await refreshed.timeout(const Duration(seconds: 3));
     await unread.observeRooms(const []);
     expect(api.loads, 1);
+    expect(unread.hasUnread('r'), isTrue);
+
+    // The initial cache refresh must not disable later Mercury reconciliation.
+    final previousRequests = api.requests;
+    api.roomsResponse = null;
+    api.messages = [unreadMessage(3)];
+    final reconciled = rooms.stream.firstWhere(
+        (state) => state is RoomsLoaded && !state.isRefreshing);
+    api.activity();
+    await reconciled.timeout(const Duration(seconds: 3));
+    await unread.observeRooms(const []);
+    expect(api.loads, 2);
+    expect(api.requests, greaterThan(previousRequests));
+    expect(api.peakRequests, 1);
     expect(unread.hasUnread('r'), isTrue);
   });
 

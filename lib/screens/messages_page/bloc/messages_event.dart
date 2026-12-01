@@ -22,6 +22,10 @@ class LoadMoreMessages extends MessagesEvent {
   const LoadMoreMessages();
 }
 
+class LoadMoreSearchMessages extends MessagesEvent {
+  const LoadMoreSearchMessages();
+}
+
 class DeleteMessage extends MessagesEvent {
   final String messageId;
   // Expanded replies may not belong to the currently loaded room-history page.

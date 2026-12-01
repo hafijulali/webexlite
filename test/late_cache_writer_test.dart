@@ -59,6 +59,7 @@ void main() {
   late int generation;
   HttpOverrides? previousHttpOverrides;
   var invalidImage = false;
+  var personRequests = 0;
   const sender = 'sender@example.com';
 
   setUp(() async {
@@ -68,6 +69,7 @@ void main() {
     requested = Completer<void>();
     release = Completer<void>();
     invalidImage = false;
+    personRequests = 0;
     directory = await Directory.systemTemp.createTemp('webex-late-cache-');
     Hive.init(directory.path);
     app.settingsDatabase = await Hive.openBox<dynamic>('late-settings');
@@ -77,6 +79,7 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final path = request.uri.path;
+      if (path == '/people') personRequests++;
       if (path == '/people' || path == '/image') {
         if (!requested.isCompleted) requested.complete();
         await release.future;
@@ -148,6 +151,166 @@ void main() {
     expect(requested.isCompleted, isTrue,
         reason: 'The actual widget must start its held loopback request.');
   }
+
+  testWidgets('cached sender stays visible while stale details refresh',
+      (tester) async {
+    await tester.runAsync(() async {
+      await app.peopleDatabase!.put(sender, {
+        'id': 'old-person',
+        'emails': [sender],
+        'displayName': 'Cached sender',
+      });
+      final bloc = MessagesBloc(webexApis: api);
+      try {
+        await tester.pumpWidget(Provider<WebexApis?>.value(
+          value: api,
+          child: BlocProvider<MessagesBloc>.value(
+            value: bloc,
+            child: const MaterialApp(
+                home: MessagesPage(
+                    roomId: 'room', roomTitle: 'Space', roomType: 'group')),
+          ),
+        ));
+        await waitForRequest(tester);
+        await tester.pump();
+        expect(find.text('Cached sender'), findsOneWidget);
+        release.complete();
+        for (var attempt = 0;
+            attempt < 100 && find.text('Old account sender').evaluate().isEmpty;
+            attempt++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('Old account sender'), findsOneWidget);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await bloc.close();
+      }
+    });
+  });
+
+  testWidgets('sender rechecks an expired cache on an active route',
+      (tester) async {
+    await tester.runAsync(() async {
+      release.complete();
+      final bloc = MessagesBloc(webexApis: api);
+      Widget page(String title) => Provider<WebexApis?>.value(
+          value: api,
+          child: BlocProvider<MessagesBloc>.value(
+              value: bloc,
+              child: MaterialApp(
+                  home: MessagesPage(
+                      roomId: 'room', roomTitle: title, roomType: 'group'))));
+      try {
+        await tester.pumpWidget(page('Space'));
+        await waitForRequest(tester);
+        for (var n = 0;
+            n < 100 && find.text('Old account sender').evaluate().isEmpty;
+            n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('Old account sender'), findsOneWidget);
+        await app.peopleDatabase!.put('_personCacheTimes.v1', {sender: 0});
+        await tester.pumpWidget(page('Renamed space'));
+        for (var n = 0; n < 100 && personRequests < 2; n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(personRequests, 2);
+        expect(find.text('Old account sender'), findsOneWidget);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await bloc.close();
+      }
+    });
+  });
+
+  testWidgets('sender refresh does not refetch when cache storage closes',
+      (tester) async {
+    await tester.runAsync(() async {
+      await app.peopleDatabase!.put(sender, {
+        'id': 'old-person',
+        'emails': [sender],
+        'displayName': 'Saved sender'
+      });
+      final bloc = MessagesBloc(webexApis: api);
+      try {
+        await tester.pumpWidget(Provider<WebexApis?>.value(
+            value: api,
+            child: BlocProvider<MessagesBloc>.value(
+                value: bloc,
+                child: const MaterialApp(
+                    home: MessagesPage(
+                        roomId: 'room',
+                        roomTitle: 'Space',
+                        roomType: 'group')))));
+        await waitForRequest(tester);
+        await app.peopleDatabase!.close();
+        release.complete();
+        for (var n = 0; n < 20; n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('Old account sender'), findsOneWidget);
+        expect(personRequests, 1);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await bloc.close();
+      }
+    });
+  });
+
+  testWidgets('sender memo is isolated when the provided API changes',
+      (tester) async {
+    await tester.runAsync(() async {
+      Future<void> seed(String label) async {
+        await app.peopleDatabase!.put(sender, {
+          'id': 'old-person',
+          'emails': [sender],
+          'displayName': label
+        });
+        await app.peopleDatabase!.put('_personCacheTimes.v1',
+            {sender: DateTime.now().millisecondsSinceEpoch});
+      }
+
+      final bloc = MessagesBloc(webexApis: api);
+      Widget page(WebexApis owner) => Provider<WebexApis?>.value(
+          value: owner,
+          child: BlocProvider<MessagesBloc>.value(
+              value: bloc,
+              child: MaterialApp(
+                  home: MessagesPage(
+                      roomId: 'room',
+                      roomTitle:
+                          identical(owner, api) ? 'Space' : 'Other space',
+                      roomType: 'group'))));
+      try {
+        await seed('First account label');
+        await tester.pumpWidget(page(api));
+        for (var n = 0;
+            n < 100 && find.text('First account label').evaluate().isEmpty;
+            n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('First account label'), findsOneWidget);
+        await seed('Second account label');
+        final second = WebexApis(
+            customApiClient: _LoopbackClient(dio), logger: _QuietLogger());
+        await tester.pumpWidget(page(second));
+        for (var n = 0; n < 30; n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('Second account label'), findsOneWidget);
+        expect(find.text('First account label'), findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await bloc.close();
+      }
+    });
+  });
 
   for (final boundary in ['none', 'disposal', 'account change']) {
     testWidgets('sender lookup respects $boundary before caching',

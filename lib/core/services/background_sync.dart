@@ -6,11 +6,16 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
-import '../../init.dart' show currentAccountGeneration, favoritesDatabase;
+import '../../init.dart'
+    show
+        currentAccountGeneration,
+        favoritesDatabase,
+        accountPreferencesDatabase;
 import '../../screens/rooms_page/bloc/rooms_bloc.dart';
 import '../../screens/rooms_page/bloc/rooms_event.dart';
 import '../../screens/rooms_page/bloc/rooms_state.dart';
 import 'local_unread.dart';
+import 'chat_sections.dart';
 import 'mercury_events.dart';
 
 /// Mounted once below the account-keyed providers, never below a tab.
@@ -69,6 +74,11 @@ class BackgroundSync {
     _favorites = favoritesDatabase?.watch().listen((_) {
       if (_active) _observe();
     });
+    _sections = accountPreferencesDatabase
+        ?.watch(key: ChatSections.storageKey)
+        .listen((_) {
+      if (_active) _observe();
+    });
     _observe();
     _connect();
     // A cached first page must not postpone reopen catch-up for the cache TTL.
@@ -105,6 +115,7 @@ class BackgroundSync {
   StreamSubscription<Map<String, dynamic>>? _events;
   StreamSubscription<RoomsState>? _states;
   StreamSubscription<BoxEvent>? _favorites;
+  StreamSubscription<BoxEvent>? _sections;
 
   bool get _active =>
       !_disposed && _generation == currentAccountGeneration && !_rooms.isClosed;
@@ -115,6 +126,11 @@ class BackgroundSync {
               (_rooms.state as RoomsLoaded).isRefreshing));
 
   void _remember() {
+    for (final section in ChatSections.capture().sections) {
+      for (final room in section.rooms) {
+        _known[room.id] = room;
+      }
+    }
     for (final value in favoritesDatabase?.values ?? const <dynamic>[]) {
       if (value is! Map) continue;
       try {
@@ -223,6 +239,7 @@ class BackgroundSync {
     unawaited(_events?.cancel());
     unawaited(_states?.cancel());
     unawaited(_favorites?.cancel());
+    unawaited(_sections?.cancel());
     _known.clear();
     _affected.clear();
     // Never disconnect the session-owned Mercury connection here.

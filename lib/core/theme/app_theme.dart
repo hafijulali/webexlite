@@ -82,6 +82,19 @@ abstract final class AppTheme {
       dividerColor: border,
     );
     return theme.copyWith(
+      actionIconTheme: ActionIconThemeData(
+        backButtonIconBuilder: (context) => SizedBox.square(
+          dimension: 40,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHigh,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(Icons.chevron_left_rounded,
+                size: 30, color: Theme.of(context).colorScheme.onSurface),
+          ),
+        ),
+      ),
       textTheme: theme.textTheme.apply(bodyColor: text, displayColor: text),
       appBarTheme: AppBarTheme(
         backgroundColor: surface,

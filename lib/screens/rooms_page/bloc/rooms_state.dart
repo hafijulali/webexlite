@@ -19,6 +19,7 @@ class RoomsLoaded extends RoomsState {
   final bool isRefreshing;
   final String? nextLink;
   final String? paginationError;
+  final String? refreshError;
 
   const RoomsLoaded({
     required this.rooms,
@@ -27,6 +28,7 @@ class RoomsLoaded extends RoomsState {
     this.isRefreshing = false,
     this.nextLink,
     this.paginationError,
+    this.refreshError,
   });
 
   RoomsLoaded copyWith({
@@ -36,6 +38,7 @@ class RoomsLoaded extends RoomsState {
     bool? isRefreshing,
     String? nextLink,
     String? paginationError,
+    String? refreshError,
   }) {
     return RoomsLoaded(
       rooms: rooms ?? this.rooms,
@@ -44,12 +47,20 @@ class RoomsLoaded extends RoomsState {
       isRefreshing: isRefreshing ?? this.isRefreshing,
       nextLink: nextLink ?? this.nextLink,
       paginationError: paginationError,
+      refreshError: refreshError,
     );
   }
 
   @override
-  List<Object?> get props =>
-      [rooms, hasMore, isLoadingMore, isRefreshing, nextLink, paginationError];
+  List<Object?> get props => [
+        rooms,
+        hasMore,
+        isLoadingMore,
+        isRefreshing,
+        nextLink,
+        paginationError,
+        refreshError
+      ];
 }
 
 class RoomsError extends RoomsState {

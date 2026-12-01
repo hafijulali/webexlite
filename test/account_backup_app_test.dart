@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
+import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/core/services/database_backup_app.dart';
 import 'package:webexlite/core/services/database_backup_export.dart';
 import 'package:webexlite/core/services/database_backup_import.dart';
@@ -22,10 +24,14 @@ class _Api extends Fake implements WebexApis {
   _Api(this.token);
   @override
   Token? token;
+  int connections = 0;
   @override
   Stream<Map<String, dynamic>> get mercuryMessages => const Stream.empty();
   @override
-  Future<void> connectMercury() async {}
+  Future<void> connectMercury() async {
+    connections++;
+  }
+
   @override
   Future<void> signOut() async => token = null;
   @override
@@ -142,13 +148,16 @@ void main() {
     coordinator = AccountCoordinator(
         repository: repository,
         storage: storage,
-        verifyCandidate: (_) async {
+        verifyCandidate: (candidate) async {
           verifications++;
           throw StateError('offline');
         },
         migrateLegacy: LegacyAccountMigration(
                 repository: repository, storage: storage, legacyBoxes: legacy)
             .run,
+        captureLegacyHandoff: LegacyAccountMigration(
+                repository: repository, storage: storage, legacyBoxes: legacy)
+            .captureHandoff,
         sessionFactory: (_) =>
             WebexServiceSession(createApi: (token) => _Api(token)),
         cancelPendingOAuth: () async => cancellations++);
@@ -430,7 +439,8 @@ void main() {
     expect(verifications, 0);
   });
 
-  test('v1 replacement adopts saved identity and resumes without preflight',
+  test(
+      'v1 replacement retains saved identity and original caches without preflight',
       () async {
     final incoming = {
       for (final name in fixture.legacyNames) name: <dynamic, dynamic>{}
@@ -442,41 +452,111 @@ void main() {
         .toJson();
     incoming['currentuser']!['me'] = {'id': 'saved-person'};
     incoming['webexlite']!['unowned-draft'] = 'retained';
-    await AppDatabaseBackup().restoreBackup(incoming);
-    expect(repository.accounts.single.userId, 'saved-person');
-    expect(repository.state.activeUid, repository.accounts.single.uid);
-    expect(coordinator.currentContext!.account.userId, 'saved-person');
-    expect(
-        coordinator.currentContext!.api.token!.accessToken, 'legacy-fixture');
+    incoming['messages']!['cached'] = 'original-cache';
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    addTearDown(() => services.update(null));
+    await AppDatabaseBackup(services: services).restoreBackup(incoming);
+    expect(repository.accounts, isEmpty);
+    expect(repository.state.activeUid, isNull);
+    expect(coordinator.currentContext, isNull);
+    expect(app.activeWebexApi.value?.token?.accessToken, 'legacy-fixture');
     expect(verifications, 0);
-    expect(settings.get('Token'), isNull);
+    expect(settings.get('Token'), incoming['settings']!['Token']);
+    expect(app.currentUserDatabase!.get('me'), {'id': 'saved-person'});
+    expect(app.messagesDatabase!.get('cached'), 'original-cache');
     expect(legacy['webexlite']!.get('unowned-draft'), 'retained');
     expect(
         (await storage.open(fixture.uidB)).boxes['messages']!.isEmpty, isTrue);
-    expect(
-        coordinator.currentContext!.storage.boxes['messages']!.isEmpty, isTrue);
   });
 
-  test(
-      'v1 token without saved person stays preserved and does not fabricate identity',
+  DatabaseSnapshot tokenOnlyBackup() => {
+        for (final name in fixture.legacyNames) name: <dynamic, dynamic>{},
+      }
+        ..['settings']!['Token'] = Token(
+                accessToken: 'legacy-no-person',
+                refreshToken: 'refresh',
+                expiresIn: DateTime.utc(2035))
+            .toJson()
+        ..['messages']!['unbound'] = 'retained';
+
+  test('rolled-back replacement reopens the exact previous legacy caches',
       () async {
-    final incoming = {
-      for (final name in fixture.legacyNames) name: <dynamic, dynamic>{}
-    };
-    final saved = Token(
-            accessToken: 'legacy-no-person',
-            refreshToken: 'refresh',
-            expiresIn: DateTime.utc(2035))
-        .toJson();
-    incoming['settings']!['Token'] = saved;
-    incoming['messages']!['unbound'] = 'retained';
-    await AppDatabaseBackup().restoreBackup(incoming);
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    final original = tokenOnlyBackup();
+    await AppDatabaseBackup(services: services).restoreBackup(original);
+    final oldApi = services.current;
+    await expectLater(
+        AppDatabaseBackup(
+                services: services, importer: _FailingImporter(always: false))
+            .restoreBackup(fixture.accountSnapshot()),
+        throwsA(isA<DatabaseRestoreFailure>()
+            .having((error) => error.rolledBack, 'complete rollback', isTrue)));
+    expect(control.get('pending'), isNull);
+    expect(settings.get('Token'), original['settings']!['Token']);
+    expect(app.messagesDatabase!.get('unbound'), 'retained');
+    expect(services.current, isNotNull);
+    expect(services.current, isNot(same(oldApi)));
+    expect(app.activeWebexApi.value, same(services.current));
+    expect((services.current as _Api).connections, 0);
+  });
+
+  test('v1 token-only import opens restored caches without online identity',
+      () async {
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    addTearDown(() => services.update(null));
+    await AppDatabaseBackup(services: services)
+        .restoreBackup(tokenOnlyBackup());
+    expect(verifications, 0);
     expect(coordinator.accounts, isEmpty);
     expect(coordinator.currentContext, isNull);
     expect(coordinator.legacyMode, isTrue);
-    expect(settings.get('Token'), saved);
-    expect(legacy['messages']!.get('unbound'), 'retained');
+    expect(app.activeWebexApi.value, same(services.current));
+    expect(app.activeWebexApi.value, isNotNull);
+    expect(app.messagesDatabase, same(legacy['messages']));
+    expect(app.messagesDatabase!.get('unbound'), 'retained');
+    expect((services.current as _Api).connections, 0);
+    app.startRestoredLegacySession(services.current!);
+    expect((services.current as _Api).connections, 1);
+    expect(app.accountPreferencesDatabase, same(settings));
     expect(control.get('pending'), isNull);
-    expect(verifications, 0);
+  });
+
+  test('restored legacy sections survive closing and reopening their storage',
+      () async {
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    addTearDown(() => services.update(null));
+    await AppDatabaseBackup(services: services)
+        .restoreBackup(tokenOnlyBackup());
+    final store = ChatSections.capture();
+    final id = await store.create(' Tech ');
+    final room = Room(
+        id: 'restored-room',
+        title: 'Restored room',
+        type: 'group',
+        creatorId: 'person',
+        created: '2026-12-01T00:00:00Z');
+    await store.setRoom(id, room, included: true);
+    await app.pauseServicesForDatabaseRestore(services: services);
+    expect(app.accountPreferencesDatabase, isNull);
+    await expectLater(store.create('Stale'), throwsStateError);
+    await settings.close();
+    settings = await Hive.openBox<dynamic>('settings');
+    legacy['settings'] = settings;
+    app.settingsDatabase = settings;
+    app.legacyDatabaseBoxes['settings'] = settings;
+    await app.resumeLegacyAccountServices(
+        coordinator: coordinator,
+        expectedCredential: settings.get('Token'),
+        expectedState: repository.state,
+        services: services);
+    final reopened = ChatSections.capture();
+    expect(reopened.sections.single.name, 'Tech');
+    expect(reopened.sections.single.rooms.single.id, room.id);
+    await reopened.create('Personal');
+    await reopened.setRoom(id, room, included: false);
+    expect(reopened.sections.first.rooms, isEmpty);
+    await expectLater(store.create('Still stale'), throwsStateError);
+    await coordinator.close();
+    expect(app.accountPreferencesDatabase, isNull);
   });
 }

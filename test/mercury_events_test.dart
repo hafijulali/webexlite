@@ -48,4 +48,28 @@ void main() {
     expect(mercuryEventAffectsRoom(activity('room-123'), '%%%'), isFalse);
     expect(mercuryEventAffectsRoom(activity(roomId), roomId), isTrue);
   });
+  test('message invalidation uses activity ID and the verified room cluster',
+      () {
+    const uuid = '12345678-1234-1234-1234-123456789abc';
+    final frame = activity('room-123');
+    final data = frame['data'] as Map;
+    final event = data['activity'] as Map;
+    event['id'] = uuid;
+    final expected = base64Encode(utf8.encode('ciscospark://us/MESSAGE/$uuid'));
+    expect(mercuryMessageIdForRoom(frame, roomId), expected);
+    event['id'] = expected;
+    event['verb'] = 'update';
+    expect(mercuryMessageIdForRoom(frame, roomId), expected);
+    event['id'] = base64Encode(utf8.encode('ciscospark://eu/MESSAGE/$uuid'));
+    expect(mercuryMessageIdForRoom(frame, roomId), isNull);
+    event['id'] = uuid;
+    event['verb'] = 'delete';
+    expect(mercuryMessageIdForRoom(frame, roomId), isNull);
+    event['verb'] = 'post';
+    event['id'] = 'not-a-resource';
+    expect(mercuryMessageIdForRoom(frame, roomId), isNull);
+    event.remove('id');
+    expect(mercuryMessageIdForRoom(frame, roomId), isNull,
+        reason: 'Encrypted object content is not a message ID');
+  });
 }

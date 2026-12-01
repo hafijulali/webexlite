@@ -13,8 +13,7 @@ import 'login_gateway.dart';
 import 'account_oauth_scope.dart';
 import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
 
-// Never expose the developer shortcut in profile or release builds.
-const _developerBackupEnabled = kDebugMode &&
+const _backupShortcutEnabled =
     bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true);
 
 class LoginPage extends StatefulWidget {
@@ -94,7 +93,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   void _tapLogo() {
-    if (!_developerBackupEnabled ||
+    if (!_backupShortcutEnabled ||
         _backupOpen ||
         _accountBusy ||
         !_controller.canBegin) {
@@ -110,7 +109,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _openBackup() async {
-    if (!_developerBackupEnabled || _accountBusy) return;
+    if (!_backupShortcutEnabled || _accountBusy) return;
     setState(() => _backupOpen = true);
     try {
       await showDatabaseBackupDialog(context);
@@ -210,7 +209,7 @@ class _LoginPageState extends State<LoginPage> {
   Widget _brand(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return GestureDetector(
-        onTap: _developerBackupEnabled ? _tapLogo : null,
+        onTap: _backupShortcutEnabled ? _tapLogo : null,
         behavior: HitTestBehavior.opaque,
         child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),

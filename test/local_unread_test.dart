@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,8 +7,22 @@ import 'package:hive_ce/hive.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/core/accounts/account_coordinator.dart';
+import 'package:webexlite/core/accounts/account_model.dart';
+import 'package:webexlite/core/accounts/account_storage.dart';
 import 'package:webexlite/core/services/local_unread.dart';
 import 'package:webexlite/init.dart' as app;
+
+class _SavedAccount extends Fake implements AccountCoordinator {
+  _SavedAccount(this.currentContext);
+  @override
+  final AccountContext currentContext;
+  @override
+  String get activeUid => currentContext.uid;
+  @override
+  bool get legacyMode => false;
+}
 
 class UnreadApi implements WebexApis {
   @override
@@ -19,6 +34,18 @@ class UnreadApi implements WebexApis {
   Future<Map<String, dynamic>> Function()? response;
   Future<Map<String, dynamic>> Function(String? before)? pagedResponse;
   List<Message> messages = [unreadMessage(1)];
+  final unreadEvents =
+      StreamController<Map<String, dynamic>>.broadcast(sync: true);
+  @override
+  Stream<Map<String, dynamic>> get mercuryMessages => unreadEvents.stream;
+  Message? targeted;
+  @override
+  Future<Map<String, dynamic>> getMessage(String id,
+      {String roomId = ''}) async {
+    if (targeted == null) throw StateError('offline');
+    return targeted!.toJson();
+  }
+
   int requests = 0;
   @override
   Future<Map<String, dynamic>> getMe() async {
@@ -69,9 +96,69 @@ void main() {
     unread = LocalUnread(api: api, settings: box);
   });
   tearDown(() async {
+    app.accountCoordinator = null;
     unread.dispose();
+    await api.unreadEvents.close();
     await Hive.close();
     await directory.delete(recursive: true);
+  });
+
+  test('saved account hydrates unread immediately without online identity',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    api.messages.insert(0, unreadMessage(2));
+    await unread.observeRooms([unreadRoom(2)]);
+    expect(unread.hasUnread('r'), isTrue);
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    final record = AccountRecord(
+      uid: uid,
+      userId: 'me',
+      authState: AccountAuthState.signedIn,
+      token: Token(
+          accessToken: 'fixture',
+          refreshToken: 'fixture',
+          expiresIn: DateTime.utc(2030)),
+    );
+    app.accountCoordinator = _SavedAccount(AccountContext(
+      uid: uid,
+      epoch: app.currentAccountGeneration,
+      api: api,
+      storage: AccountBoxes({'preferences': box}),
+      account: record,
+    ));
+    api.identity = Completer();
+    unread = LocalUnread(api: api, settings: box);
+    expect(unread.unreadMessages('r').map((m) => m.id), ['m2-other']);
+    api.identity!.complete({'id': 'me'});
+  });
+
+  test('saved unread cannot hydrate through another API client', () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    api.messages.insert(0, unreadMessage(2));
+    await unread.observeRooms([unreadRoom(2)]);
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    final other = UnreadApi();
+    final record = AccountRecord(
+        uid: uid,
+        userId: 'me',
+        authState: AccountAuthState.signedIn,
+        token: Token(
+            accessToken: 'fixture',
+            refreshToken: 'fixture',
+            expiresIn: DateTime.utc(2030)));
+    app.accountCoordinator = _SavedAccount(AccountContext(
+        uid: uid,
+        epoch: app.currentAccountGeneration,
+        api: other,
+        storage: AccountBoxes({'preferences': box}),
+        account: record));
+    api.identity = Completer();
+    unread = LocalUnread(api: api, settings: box);
+    expect(unread.unreadMessages('r'), isEmpty);
+    api.identity!.complete({'id': 'me'});
+    await other.unreadEvents.close();
   });
 
   test(
@@ -85,6 +172,162 @@ void main() {
     api.messages.insert(0, unreadMessage(3));
     await unread.observeRooms([unreadRoom(3)]);
     expect(unread.hasUnread('r'), isTrue);
+  });
+
+  test('exact acknowledgements retain hidden replies and persist targets',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    final reply = Message.fromJson(
+        {...unreadMessage(2).toJson(), 'parentId': 'old-parent'});
+    api.messages = [unreadMessage(3), reply];
+    await unread.observeRooms([unreadRoom(3)]);
+    unread.acknowledgeRendered('r', [unreadMessage(3)]);
+    expect(unread.hasUnread('r'), isTrue);
+    // Dynamic access makes the initial RED demonstrate the acknowledgement bug,
+    // before introducing the new public accessor.
+    expect(
+        (unread as dynamic)
+            .unreadMessages('r')
+            .map((Message m) => m.id)
+            .toList(),
+        [reply.id]);
+    await Future<void>.delayed(Duration.zero);
+    unread.dispose();
+    unread = LocalUnread(api: api, settings: box);
+    await unread.observeRooms([unreadRoom(3)]);
+    expect(
+        (unread as dynamic).unreadMessages('r').single.parentId, 'old-parent');
+  });
+
+  test(
+      'observed edits are unread and stale rendered versions cannot clear them',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    final edited = Message.fromJson({
+      ...unreadMessage(1).toJson(),
+      'updated': unreadMessage(4).created!.toIso8601String(),
+      'text': 'Edited'
+    });
+    api.messages = [edited];
+    await unread.observeRooms([unreadRoom(4)]);
+    expect(unread.hasUnread('r'), isTrue);
+    unread.acknowledgeRendered('r', [unreadMessage(1)]);
+    expect(unread.hasUnread('r'), isTrue);
+    unread.acknowledgeRendered('r', [edited]);
+    expect(unread.hasUnread('r'), isFalse);
+    await unread.observeRooms([unreadRoom(4)], force: true);
+    expect(unread.hasUnread('r'), isFalse);
+  });
+
+  test(
+      'Mercury verifies historical edit IDs via REST and rejects failed or own results',
+      () async {
+    final roomId = base64Encode(utf8.encode('ciscospark://us/ROOM/room-123'));
+    final messageId =
+        base64Encode(utf8.encode('ciscospark://us/MESSAGE/message-123'));
+    final room = Room.fromJson({...unreadRoom(1).toJson(), 'id': roomId});
+    final original = Message.fromJson(
+        {...unreadMessage(1).toJson(), 'id': messageId, 'roomId': roomId});
+    api.messages = [original];
+    await unread.observeRooms([room]);
+    final signal = <String, dynamic>{
+      'data': {
+        'eventType': 'conversation.activity',
+        'activity': {
+          'verb': 'update',
+          'id': messageId,
+          'target': {'id': roomId},
+          'object': {'content': 'never trust this'}
+        }
+      }
+    };
+    api.unreadEvents.add(signal);
+    await Future<void>.delayed(Duration.zero);
+    expect(unread.hasUnread(roomId), isFalse);
+    api.targeted = Message.fromJson({
+      ...original.toJson(),
+      'personId': 'me',
+      'updated': unreadMessage(4).created!.toIso8601String()
+    });
+    api.unreadEvents.add(signal);
+    await Future<void>.delayed(Duration.zero);
+    expect(unread.hasUnread(roomId), isFalse);
+    api.targeted = Message.fromJson({
+      ...original.toJson(),
+      'text': 'Verified edit',
+      'updated': unreadMessage(4).created!.toIso8601String()
+    });
+    api.unreadEvents.add(signal);
+    await Future<void>.delayed(Duration.zero);
+    expect(unread.hasUnread(roomId), isTrue);
+    expect((unread as dynamic).unreadMessages(roomId).single.text,
+        'Verified edit');
+  });
+
+  test('acknowledged messages do not return after version-cache eviction',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    api.messages = [unreadMessage(2)];
+    await unread.observeRooms([unreadRoom(2)]);
+    unread.acknowledgeRendered('r', api.messages);
+    for (var batch = 0; batch < 22; batch++) {
+      final time = 200 + batch * 100;
+      api.messages =
+          List.generate(99, (i) => unreadMessage(time - i, person: 'me'));
+      await unread.observeRooms([unreadRoom(time)]);
+    }
+    api.messages = [unreadMessage(2)];
+    await unread.observeRooms([unreadRoom(2300)], force: true);
+    expect(unread.hasUnread('r'), isFalse);
+  });
+
+  test('newer visible authoritative version supersedes pending older target',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    final original = unreadMessage(2);
+    api.messages = [original];
+    await unread.observeRooms([unreadRoom(2)]);
+    final edited = Message.fromJson({
+      ...original.toJson(),
+      'updated': unreadMessage(4).created!.toIso8601String(),
+      'text': 'Newer authoritative version displayed by navigation',
+    });
+    unread.acknowledgeRendered('r', [edited]);
+    expect(unread.hasUnread('r'), isFalse,
+        reason:
+            'Reading a newer revision also reads its older pending version');
+    api.messages = [edited];
+    await unread.observeRooms([unreadRoom(4)], force: true);
+    expect(unread.hasUnread('r'), isFalse,
+        reason: 'The displayed revision must not reappear during REST replay');
+    final newest = Message.fromJson({
+      ...edited.toJson(),
+      'updated': unreadMessage(5).created!.toIso8601String(),
+    });
+    api.messages = [newest];
+    await unread.observeRooms([unreadRoom(5)]);
+    expect(unread.hasUnread('r'), isTrue);
+    unread.acknowledgeRendered('r', [edited]);
+    expect(unread.hasUnread('r'), isTrue,
+        reason: 'An older rendered revision must never clear a newer target');
+  });
+
+  test('legacy v1 unread watermark reconstructs verified message targets',
+      () async {
+    final one = unreadMessage(1).created!.microsecondsSinceEpoch;
+    final three = unreadMessage(3).created!.microsecondsSinceEpoch;
+    await box.put('local-unread-v1:me', {
+      'r': {
+        'activity': unreadRoom(3).lastActivity,
+        'checked': three,
+        'incoming': three,
+        'read': one,
+      }
+    });
+    api.messages = [unreadMessage(3), unreadMessage(2), unreadMessage(1)];
+    await unread.observeRooms([unreadRoom(3)]);
+    expect(unread.unreadMessages('r').map((m) => m.id).toList(),
+        ['m2-other', 'm3-other']);
   });
 
   test('metadata changes do not request messages or manufacture unread',

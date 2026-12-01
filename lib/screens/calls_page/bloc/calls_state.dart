@@ -16,27 +16,51 @@ class CallsLoaded extends CallsState {
   final List<Call> calls;
   final bool hasMore;
   final bool isLoadingMore;
+  final bool isRefreshing;
+  final bool isStale;
+  final String? refreshError;
+  final String refreshRetryLabel;
 
   const CallsLoaded({
     required this.calls,
     this.hasMore = false,
     this.isLoadingMore = false,
+    this.isRefreshing = false,
+    this.isStale = false,
+    this.refreshError,
+    this.refreshRetryLabel = 'Retry',
   });
 
   CallsLoaded copyWith({
     List<Call>? calls,
     bool? hasMore,
     bool? isLoadingMore,
+    bool? isRefreshing,
+    bool? isStale,
+    String? refreshError,
+    String refreshRetryLabel = 'Retry',
   }) {
     return CallsLoaded(
       calls: calls ?? this.calls,
       hasMore: hasMore ?? this.hasMore,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      isRefreshing: isRefreshing ?? this.isRefreshing,
+      isStale: isStale ?? this.isStale,
+      refreshError: refreshError,
+      refreshRetryLabel: refreshRetryLabel,
     );
   }
 
   @override
-  List<Object?> get props => [calls, hasMore, isLoadingMore];
+  List<Object?> get props => [
+        calls,
+        hasMore,
+        isLoadingMore,
+        isRefreshing,
+        isStale,
+        refreshError,
+        refreshRetryLabel
+      ];
 }
 
 class CallsError extends CallsState {

@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
@@ -7,7 +6,7 @@ import 'package:webexlite/screens/login_page/login_page.dart';
 
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 
-const _enabled = kDebugMode &&
+const _enabled =
     bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true);
 
 void main() {

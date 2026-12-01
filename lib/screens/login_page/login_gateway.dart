@@ -143,6 +143,7 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
       'state': value.state,
       'code_challenge': value.challenge,
       'code_challenge_method': 'S256',
+      if (value.purpose == 'addAccount') 'prompt': 'select_account',
     });
     // Same-window web navigation avoids popup blockers after async persistence.
     // No provider URL or credential is logged by this adapter.

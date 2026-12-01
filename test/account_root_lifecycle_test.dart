@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -251,6 +252,42 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(_Probe), findsOneWidget);
     expect(find.textContaining('An import was interrupted'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'signed-in OAuth error banner owns an Overlay for dismissal tooltip',
+      (tester) async {
+    accounts.select(accounts.records.first, _Api(), 1);
+    await tester.pumpWidget(mount());
+    await tester.tap(find.text('Counter 0'));
+    await tester.pump();
+    await login.begin(purpose: 'addAccount', previousUid: accounts.activeUid);
+    await login.handleCallback(Uri(
+        scheme: 'webexlite',
+        host: 'callback',
+        queryParameters: {
+          'error': 'access_denied',
+          'state': gateway.launchedState!
+        }));
+    await tester.pump();
+    expect(login.phase, LoginPhase.error);
+    expect(tester.takeException(), isNull);
+    expect(find.text('Counter 1'), findsOneWidget);
+    final dismiss = find.byTooltip('Dismiss sign-in error');
+    expect(dismiss, findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(() => mouse.removePointer());
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getCenter(dismiss));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Dismiss sign-in error'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss sign-in error'), findsNothing);
+    expect(find.text('Counter 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
 

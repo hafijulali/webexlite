@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/database_backup_app.dart';
+import 'package:webexlite/core/services/database_backup_export.dart';
 import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/settings_page/import_database/import_database.dart';
@@ -17,6 +20,12 @@ class _Operations implements DatabaseBackupOperations {
   int imports = 0;
   int inspections = 0;
   bool invalid = false;
+  bool failRestoreFormat = false;
+  Object? exportError;
+  Uint8List? exportBytes;
+  bool disableAfterInspection = false;
+  Uint8List? inspectedBytes;
+  Completer<void>? pendingRestore;
   Completer<Uint8List>? pendingExport;
   final snapshot = <String, Map<dynamic, dynamic>>{
     'settings': {'theme': 'dark'},
@@ -25,13 +34,16 @@ class _Operations implements DatabaseBackupOperations {
   @override
   Future<Uint8List> exportBackup() async {
     exports++;
+    if (exportError != null) throw exportError!;
     if (pendingExport != null) return pendingExport!.future;
-    return Uint8List.fromList([1, 2, 3]);
+    return exportBytes ?? Uint8List.fromList([1, 2, 3]);
   }
 
   @override
   Map<String, Map<dynamic, dynamic>> inspectBackup(Uint8List bytes) {
     inspections++;
+    inspectedBytes = Uint8List.fromList(bytes);
+    if (disableAfterInspection) canImport = false;
     if (invalid) throw const FormatException('private content must not show');
     return snapshot;
   }
@@ -39,15 +51,23 @@ class _Operations implements DatabaseBackupOperations {
   @override
   Future<void> restoreBackup(Map<String, Map<dynamic, dynamic>> data) async {
     imports++;
+    await pendingRestore?.future;
+    if (failRestoreFormat) {
+      throw const FormatException('private restore detail must not show');
+    }
   }
 }
 
 class _Picker extends FilePicker {
   bool cancel = false;
+  bool streamOnly = false;
+  bool failReadStream = false;
+  bool requestedReadStream = false;
   int saves = 0;
   int picks = 0;
   int size = 3;
   Uint8List? saved;
+  String? savedName;
   @override
   Future<String?> saveFile({
     String? dialogTitle,
@@ -59,6 +79,7 @@ class _Picker extends FilePicker {
     bool lockParentWindow = false,
   }) async {
     saves++;
+    savedName = fileName;
     saved = bytes;
     return cancel ? null : '/selected/backup.zip';
   }
@@ -79,13 +100,22 @@ class _Picker extends FilePicker {
     bool readSequential = false,
   }) async {
     picks++;
+    requestedReadStream = withReadStream;
     return cancel
         ? null
         : FilePickerResult([
             PlatformFile(
                 name: 'backup.zip',
                 size: size,
-                bytes: Uint8List.fromList([1, 2, 3])),
+                bytes: streamOnly ? null : Uint8List.fromList([1, 2, 3]),
+                readStream: failReadStream
+                    ? Stream<List<int>>.error(StateError('private read detail'))
+                    : streamOnly
+                        ? Stream<List<int>>.fromIterable([
+                            [1],
+                            [2, 3]
+                          ])
+                        : null),
           ]);
   }
 }
@@ -122,6 +152,67 @@ void main() {
     expect(find.textContaining('not encrypted'), findsNothing);
     expect(find.textContaining('Keep it private'), findsNothing);
   }
+
+  testWidgets('JSON export saves every database as JSON in one ZIP',
+      (tester) async {
+    operations.exportBytes = const DatabaseBackupExporter().encode({
+      'settings': {'theme': 'dark'},
+      'messages': {1: 'hello'},
+      'empty': {},
+    });
+    await open(tester, initialAction: DatabaseBackupAction.exportJson);
+    await tester.pumpAndSettle();
+    expect(operations.exports, 1);
+    expect(operations.imports, 0);
+    expect(picker.saves, 1);
+    expect(picker.savedName, startsWith('webexlite-json-'));
+    final files = ZipDecoder().decodeBytes(picker.saved!, verify: true).files;
+    expect(files.map((file) => file.name).toSet(), {
+      'manifest.json',
+      'databases/settings.json',
+      'databases/messages.json',
+      'databases/empty.json',
+    });
+    for (final file in files) {
+      expect(jsonDecode(utf8.decode(file.content)), isA<Map>());
+    }
+    expect(find.text('Import ZIP'), findsNothing);
+    expect(find.text('ZIP saved.'), findsOneWidget);
+  });
+
+  testWidgets('canceling JSON export does not report a saved archive',
+      (tester) async {
+    operations.exportBytes =
+        const DatabaseBackupExporter().encode({'empty': {}});
+    picker.cancel = true;
+    await open(tester, initialAction: DatabaseBackupAction.exportJson);
+    await tester.pumpAndSettle();
+    expect(find.text('Export canceled.'), findsOneWidget);
+    expect(find.text('ZIP saved.'), findsNothing);
+    expect(operations.imports, 0);
+  });
+
+  testWidgets('JSON export failure is sanitized and never invokes import',
+      (tester) async {
+    operations.exportError = const FormatException('private account content');
+    await open(tester, initialAction: DatabaseBackupAction.exportJson);
+    await tester.pumpAndSettle();
+    expect(picker.saves, 0);
+    expect(operations.imports, 0);
+    expect(
+        find.text('Could not export the database. Try again.'), findsOneWidget);
+    expect(find.textContaining('private account content'), findsNothing);
+  });
+
+  testWidgets('JSON export is blocked during interrupted restore recovery',
+      (tester) async {
+    app.restoreControlDatabase = _RecoveryControl();
+    await open(tester, initialAction: DatabaseBackupAction.exportJson);
+    await tester.pumpAndSettle();
+    expect(operations.exports, 0);
+    expect(picker.saves, 0);
+    expect(find.text('Export JSON ZIP'), findsNothing);
+  });
 
   for (final action in [
     DatabaseBackupAction.import,
@@ -184,16 +275,10 @@ void main() {
     await open(tester, initialAction: DatabaseBackupAction.import);
     await tester.pumpAndSettle();
     expect(picker.picks, 1);
-    expect(find.text('Replace local database?'), findsOneWidget);
-    expect(
-        find.text(
-            '2 databases · 2 records.\n\nReplace current local data with this backup?'),
-        findsOneWidget);
+    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace data'), findsNothing);
     expect(find.textContaining('sign-in screen'), findsNothing);
     expect(find.textContaining('trust'), findsNothing);
-    expect(operations.imports, 0);
-    await tester.tap(find.text('Replace data'));
-    await tester.pumpAndSettle();
     expect(operations.imports, 1);
     expect(app.accessToken, 'synthetic-ui-test-account');
     expect(find.text('Database restored.'), findsOneWidget);
@@ -212,23 +297,29 @@ void main() {
     expect(find.textContaining('sign-in screen'), findsNothing);
   });
 
-  testWidgets('import previews records and requires replacement confirmation',
+  testWidgets('valid ZIP imports immediately without replacement confirmation',
       (tester) async {
     await open(tester);
     await tester.tap(find.text('Import ZIP'));
     await tester.pumpAndSettle();
-    expect(find.text('Replace local database?'), findsOneWidget);
-    expect(find.textContaining('2 databases'), findsOneWidget);
-    expect(find.textContaining('2 records'), findsOneWidget);
-    expect(operations.imports, 0);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    expect(operations.imports, 0);
-    await tester.tap(find.text('Import ZIP'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Replace data'));
-    await tester.pumpAndSettle();
+    expect(picker.picks, 1);
+    expect(operations.inspections, 1);
     expect(operations.imports, 1);
+    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace data'), findsNothing);
+    expect(find.text('Database restored.'), findsOneWidget);
+  });
+
+  testWidgets('native stream-only picker imports validated bytes immediately',
+      (tester) async {
+    picker.streamOnly = true;
+    await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pumpAndSettle();
+    expect(picker.requestedReadStream, isTrue);
+    expect(operations.inspectedBytes, [1, 2, 3]);
+    expect(operations.inspections, 1);
+    expect(operations.imports, 1);
+    expect(find.text('Replace data'), findsNothing);
     expect(find.text('Database restored.'), findsOneWidget);
   });
 
@@ -310,14 +401,52 @@ void main() {
     expect(picker.saves, 1);
   });
 
-  testWidgets('availability is rechecked after replacement confirmation',
+  testWidgets('availability is rechecked after backup inspection',
       (tester) async {
+    operations.disableAfterInspection = true;
     await open(tester, initialAction: DatabaseBackupAction.import);
     await tester.pumpAndSettle();
-    operations.canImport = false;
-    await tester.tap(find.text('Replace data'));
-    await tester.pumpAndSettle();
+    expect(operations.inspections, 1);
     expect(operations.imports, 0);
+    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Database restored.'), findsNothing);
+  });
+
+  testWidgets('busy restore disables controls and prevents duplicate imports',
+      (tester) async {
+    final pending = operations.pendingRestore = Completer<void>();
+    await open(tester);
+    final start = tester
+        .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Import ZIP'))
+        .onPressed!;
+    start();
+    start();
+    await tester.pump();
+    expect(picker.picks, 1);
+    expect(operations.imports, 1);
+    expect(
+        tester
+            .widget<OutlinedButton>(
+                find.widgetWithText(OutlinedButton, 'Import ZIP'))
+            .onPressed,
+        isNull);
+    expect(
+        tester
+            .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Export ZIP'))
+            .onPressed,
+        isNull);
+    expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, 'Close'))
+            .onPressed,
+        isNull);
+    expect(find.text('Replace data'), findsNothing);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(operations.imports, 1);
+    expect(find.text('Database restored.'), findsOneWidget);
   });
 
   testWidgets('oversized ZIP is rejected before inspection or replacement',
@@ -342,6 +471,55 @@ void main() {
     expect(find.textContaining('Choose a valid WebexLite ZIP'), findsOneWidget);
   });
 
+  testWidgets('export format failure retains export-specific error copy',
+      (tester) async {
+    operations.exportError = const FormatException('private export detail');
+    await open(tester, initialAction: DatabaseBackupAction.export);
+    await tester.pumpAndSettle();
+    expect(operations.exports, 1);
+    expect(picker.saves, 0);
+    expect(
+        find.text('Could not export the database. Try again.'), findsOneWidget);
+    expect(find.textContaining('Choose a valid WebexLite ZIP'), findsNothing);
+    expect(find.textContaining('private export detail'), findsNothing);
+    expect(find.text('ZIP saved.'), findsNothing);
+  });
+
+  testWidgets('stream read failure is reported before backup inspection',
+      (tester) async {
+    picker.streamOnly = true;
+    picker.failReadStream = true;
+    await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pumpAndSettle();
+    expect(operations.inspections, 0);
+    expect(operations.imports, 0);
+    expect(
+        find.text('Could not read the selected file. Try selecting it again.'),
+        findsOneWidget);
+    expect(find.textContaining('Choose a valid WebexLite ZIP'), findsNothing);
+    expect(find.textContaining('private read detail'), findsNothing);
+    expect(find.text('Database restored.'), findsNothing);
+  });
+
+  testWidgets('valid ZIP restore failure is not reported as an invalid file',
+      (tester) async {
+    operations.failRestoreFormat = true;
+    await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pumpAndSettle();
+    expect(operations.inspections, 1);
+    expect(operations.imports, 1);
+    expect(find.textContaining('Restore could not finish'), findsOneWidget);
+    expect(find.textContaining('Choose a valid WebexLite ZIP'), findsNothing);
+    expect(find.textContaining('private restore detail'), findsNothing);
+    expect(find.text('Database restored.'), findsNothing);
+    expect(
+        tester
+            .widget<OutlinedButton>(
+                find.widgetWithText(OutlinedButton, 'Import ZIP'))
+            .onPressed,
+        isNotNull);
+  });
+
   testWidgets('backup controls fit a narrow screen with large text',
       (tester) async {
     tester.view.physicalSize = const Size(320, 568);
@@ -361,8 +539,8 @@ void main() {
     await tester.tap(find.text('Import ZIP'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('Replace local database?'), findsOneWidget);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+    expect(find.text('Replace local database?'), findsNothing);
+    expect(operations.imports, 1);
+    expect(find.text('Database restored.'), findsOneWidget);
   });
 }

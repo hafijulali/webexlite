@@ -2,21 +2,21 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'package:webexapis/webexapis.dart';
-import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'messages_event.dart';
 import 'messages_state.dart';
+import '../widgets/message_body.dart';
 
 class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
   final int maxItems = 50;
   final WebexApis webexApis;
   final Box<dynamic>? _messages = messagesDatabase;
-  final Box<dynamic>? _settings = settingsDatabase;
   final int _accountGeneration = currentAccountGeneration;
   bool get _active =>
       !isClosed && _accountGeneration == currentAccountGeneration;
   int _loadGeneration = 0;
+  _HistoryLoad? _historyLoad;
   final Set<String> _pendingDeletes = {};
   // A successful DELETE is authoritative even when a refresh already in
   // flight returns a pre-deletion snapshot. IDs are scoped to their room.
@@ -24,6 +24,10 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
   final Map<String, String> _failedDeletes = {};
   final Map<String, Message> _deleteTargets = {};
   String? _activeRoomId;
+  _RoomSearch? _searchSession;
+  // Visible history may contain an old cached segment across an uncached gap.
+  // Page from the last raw API boundary, never from that visible tail.
+  final _historyCursors = <String, String?>{};
 
   bool _wasDeleted(Message message) =>
       _confirmedDeletes[message.roomId]?.contains(message.id) ?? false;
@@ -51,28 +55,45 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
   MessagesBloc({required this.webexApis}) : super(MessagesInitial()) {
     on<LoadMessages>((event, emit) async {
       if (!_active) return;
+      if (event is _TrailingMessages &&
+          event.expectedGeneration != _loadGeneration) {
+        return;
+      }
+      final running = _historyLoad;
+      if (event.forceRefresh &&
+          running != null &&
+          running.roomId == event.roomId &&
+          running.generation == _loadGeneration &&
+          _activeRoomId == event.roomId &&
+          _searchSession == null) {
+        // A signal received during REST may describe a newer server version.
+        // Keep one trailing reconciliation instead of dropping it or fanning out.
+        running.dirty = true;
+        return;
+      }
+      final sameRoom = _activeRoomId == event.roomId;
       _activeRoomId = event.roomId;
       final generation = ++_loadGeneration;
-      final cacheExpiryTime = _settings?.get(
-            Constants().cacheExpiryTimeSettingsKey,
-            defaultValue: 60,
-          ) as int? ??
-          60;
+      final load = _HistoryLoad(event.roomId, generation);
+      _historyLoad = load;
+      _searchSession = null;
+      try {
+        MessagesLoaded? previous = sameRoom &&
+                state is MessagesLoaded &&
+                state is! MessagesSearchLoaded &&
+                (state as MessagesLoaded)
+                    .messages
+                    .every((m) => m.roomId == event.roomId)
+            ? state as MessagesLoaded
+            : null;
 
-      if (!event.forceRefresh) {
-        logger?.debug(
-            'Attempting to load messages from cache for room ${event.roomId}...',
-            source: 'MessagesBloc');
-        try {
-          final cachedItems = _messages?.get(event.roomId);
-          final cachedAt = _messages?.get('${event.roomId}_cached_at') as int?;
-
-          if (cachedItems != null && cachedAt != null) {
-            final now = DateTime.now().millisecondsSinceEpoch;
-            final isCacheValid =
-                (now - cachedAt) < (cacheExpiryTime * 60 * 1000);
-
-            if (isCacheValid) {
+        if (previous == null) {
+          logger?.debug(
+              'Attempting to load messages from cache for room ${event.roomId}...',
+              source: 'MessagesBloc');
+          try {
+            final cachedItems = _messages?.get(event.roomId);
+            if (cachedItems != null) {
               logger?.debug(
                   'Returning cached messages for room ${event.roomId}',
                   source: 'MessagesBloc');
@@ -92,99 +113,154 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                     }
                   })
                   .whereType<Message>()
-                  .where((message) => !_wasDeleted(message))
+                  .where((message) =>
+                      message.roomId == event.roomId && !_wasDeleted(message))
                   .toList();
-              emit(_withMutations(
+              previous = _withMutations(
                   MessagesLoaded(
                     messages: messages,
                     hasMore:
                         _messages?.get('${event.roomId}_has_more') as bool? ??
                             messages.length >= maxItems,
                   ),
-                  event.roomId));
-              return;
-            } else {
-              logger?.debug('Messages cache expired for room ${event.roomId}',
-                  source: 'MessagesBloc');
+                  event.roomId);
+              _historyCursors[event.roomId] =
+                  _messages?.get('${event.roomId}_history_before') as String? ??
+                      messages.lastOrNull?.created?.toIso8601String();
             }
+          } catch (e, st) {
+            logger?.error('Failed to load messages from cache',
+                source: 'MessagesBloc',
+                stackTrace: st,
+                extra: {'room_id': event.roomId});
+          }
+        }
+
+        emit(previous?.copyWith(isRefreshing: true) ?? MessagesLoading());
+
+        try {
+          final response =
+              await webexApis.getMessages(max: maxItems, roomId: event.roomId);
+          // Mercury bursts can overlap REST requests. Only the newest request
+          // may publish state or cache data, even if an older response arrives last.
+          if (!_active || generation != _loadGeneration || emit.isDone) return;
+          if (response['items'] != null) {
+            var messages = (response['items'] as List)
+                .map((item) {
+                  try {
+                    return Message.fromJson(item as Map<String, dynamic>);
+                  } catch (e, st) {
+                    logger?.error(
+                      'Error parsing API message',
+                      source: 'MessagesBloc',
+                      stackTrace: st,
+                      extra: {'json_data': item},
+                      tags: {'parsing_context': 'api_message'},
+                    );
+                    return null;
+                  }
+                })
+                .whereType<Message>()
+                .where((message) =>
+                    message.roomId == event.roomId && !_wasDeleted(message))
+                .toList();
+            // A newest-page snapshot says nothing about older cached history.
+            // Only reconcile the covered interval; never infer older deletions.
+            final boundary = messages
+                .map((m) => m.created)
+                .whereType<DateTime>()
+                .fold<DateTime?>(
+                    null,
+                    (oldest, date) => oldest == null || date.isBefore(oldest)
+                        ? date
+                        : oldest);
+            final ids = messages.map((m) => m.id).toSet();
+            final overlaps =
+                previous?.messages.any((m) => ids.contains(m.id)) ?? false;
+            final older = previous?.messages
+                    .where((m) =>
+                        !ids.contains(m.id) &&
+                        boundary != null &&
+                        m.created != null &&
+                        m.created!.isBefore(boundary) &&
+                        !_wasDeleted(m))
+                    .toList() ??
+                <Message>[];
+            messages = [...messages, ...older];
+            final joined = older.isNotEmpty && overlaps;
+            final cursor = joined
+                ? _historyCursors[event.roomId] ??
+                    previous!.messages.lastOrNull?.created?.toIso8601String()
+                : boundary?.toIso8601String();
+            final hasMore = joined
+                ? previous!.hasMore
+                : (response['items'] as List).length >= maxItems;
+            try {
+              await _messages?.putAll({
+                event.roomId: messages.map((m) => m.toJson()).toList(),
+                '${event.roomId}_cached_at':
+                    DateTime.now().millisecondsSinceEpoch,
+                '${event.roomId}_has_more': hasMore,
+                '${event.roomId}_history_before': cursor,
+              });
+            } catch (_) {/* Network rows remain usable without persistence. */}
+            if (!_active || generation != _loadGeneration || emit.isDone)
+              return;
+            _historyCursors[event.roomId] = cursor;
+            emit(_withMutations(
+                MessagesLoaded(
+                  messages: _withoutDeleted(messages),
+                  hasMore: hasMore,
+                ),
+                event.roomId));
+          } else {
+            emit(previous == null
+                ? MessagesError('Failed to load messages.')
+                : _withMutations(
+                    previous.copyWith(
+                        messages: _withoutDeleted(previous.messages),
+                        isRefreshing: false,
+                        refreshError: 'Could not refresh messages.'),
+                    event.roomId));
           }
         } catch (e, st) {
-          logger?.error('Failed to load messages from cache',
+          if (!_active || generation != _loadGeneration || emit.isDone) return;
+          logger?.error('Error during API call',
               source: 'MessagesBloc',
               stackTrace: st,
               extra: {'room_id': event.roomId});
+          emit(previous == null
+              ? MessagesError('Could not load messages.')
+              : _withMutations(
+                  previous.copyWith(
+                      messages: _withoutDeleted(previous.messages),
+                      isRefreshing: false,
+                      refreshError: 'Could not refresh messages.'),
+                  event.roomId));
         }
-      }
-
-      emit(MessagesLoading());
-
-      try {
-        final response =
-            await webexApis.getMessages(max: maxItems, roomId: event.roomId);
-        // Mercury bursts can overlap REST requests. Only the newest request
-        // may publish state or cache data, even if an older response arrives last.
-        if (!_active || generation != _loadGeneration || emit.isDone) return;
-        if (response['items'] != null) {
-          final messages = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Message.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing API message',
-                    source: 'MessagesBloc',
-                    stackTrace: st,
-                    extra: {'json_data': item},
-                    tags: {'parsing_context': 'api_message'},
-                  );
-                  return null;
-                }
-              })
-              .whereType<Message>()
-              .where((message) => !_wasDeleted(message))
-              .toList();
-
-          await _messages?.put(
-              event.roomId,
-              (response['items'] as List)
-                  .where((item) =>
-                      item is! Map ||
-                      !(_confirmedDeletes[event.roomId]?.contains(item['id']) ??
-                          false))
-                  .toList());
-          if (!_active || generation != _loadGeneration || emit.isDone) return;
-          await _messages?.put('${event.roomId}_cached_at',
-              DateTime.now().millisecondsSinceEpoch);
-          if (!_active || generation != _loadGeneration || emit.isDone) return;
-          await _messages?.put('${event.roomId}_has_more',
-              (response['items'] as List).length >= maxItems);
-          if (!_active || generation != _loadGeneration || emit.isDone) return;
-          emit(_withMutations(
-              MessagesLoaded(
-                messages: _withoutDeleted(messages),
-                hasMore: (response['items'] as List).length >= maxItems,
-              ),
-              event.roomId));
-        } else {
-          emit(MessagesError(
-              response['message'] as String? ?? 'Failed to load messages.'));
+      } finally {
+        if (identical(_historyLoad, load)) _historyLoad = null;
+        if (load.dirty &&
+            _active &&
+            generation == _loadGeneration &&
+            _activeRoomId == event.roomId &&
+            _searchSession == null) {
+          add(_TrailingMessages(event.roomId, generation));
         }
-      } catch (e, st) {
-        if (!_active || generation != _loadGeneration || emit.isDone) return;
-        logger?.error('Error during API call',
-            source: 'MessagesBloc',
-            stackTrace: st,
-            extra: {'room_id': event.roomId});
-        emit(MessagesError(e.toString()));
       }
     });
 
     on<LoadMoreMessages>((event, emit) async {
       if (!_active) return;
       if (state is! MessagesLoaded) return;
+      if (state is MessagesSearchLoaded) return;
       final currentState = state as MessagesLoaded;
 
-      if (!currentState.hasMore || currentState.isLoadingMore) return;
+      if (!currentState.hasMore ||
+          currentState.isLoadingMore ||
+          currentState.isRefreshing) {
+        return;
+      }
       final generation = ++_loadGeneration;
 
       emit(currentState.copyWith(
@@ -199,10 +275,12 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           return;
         }
 
+        final before = _historyCursors[lastMessage!.roomId] ??
+            lastMessage.created!.toIso8601String();
         final response = await webexApis.getMessages(
           max: maxItems,
-          roomId: lastMessage?.roomId ?? '',
-          before: lastMessage?.created?.toIso8601String(),
+          roomId: lastMessage.roomId,
+          before: before,
         );
         if (!_active || generation != _loadGeneration || emit.isDone) return;
 
@@ -223,27 +301,44 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 }
               })
               .whereType<Message>()
-              .where((message) => !_wasDeleted(message))
+              .where((message) =>
+                  message.roomId == lastMessage.roomId && !_wasDeleted(message))
               .toList();
 
-          // Skip duplicates
-          final filteredNewMessages = <Message>[];
-          final seen =
-              currentState.messages.map((message) => message.id).toSet();
+          // Page data is authoritative for IDs also present in an old cache.
+          final byId = {
+            for (final message in currentState.messages) message.id: message
+          };
           for (final message in newMessages) {
-            if (seen.add(message.id)) filteredNewMessages.add(message);
+            byId[message.id] = message;
           }
 
-          final allMessages = _withoutDeleted(
-              [...currentState.messages, ...filteredNewMessages]);
+          final allMessages = _withoutDeleted(byId.values);
+          allMessages.sort((a, b) =>
+              (b.created ?? DateTime(0)).compareTo(a.created ?? DateTime(0)));
+          final rawDates = (response['items'] as List)
+              .whereType<Map>()
+              .map((m) => DateTime.tryParse(m['created']?.toString() ?? ''))
+              .whereType<DateTime>();
+          final oldest = rawDates.fold<DateTime?>(
+              null,
+              (oldest, date) =>
+                  oldest == null || date.isBefore(oldest) ? date : oldest);
           final hasMore = (response['items'] as List).length >= maxItems &&
-              filteredNewMessages.isNotEmpty;
-          await _messages?.putAll({
-            lastMessage!.roomId:
-                allMessages.map((message) => message.toJson()).toList(),
-            '${lastMessage.roomId}_has_more': hasMore,
-          });
+              oldest != null &&
+              oldest.isBefore(DateTime.parse(before));
+          try {
+            await _messages?.putAll({
+              lastMessage.roomId:
+                  allMessages.map((message) => message.toJson()).toList(),
+              '${lastMessage.roomId}_has_more': hasMore,
+              '${lastMessage.roomId}_history_before': oldest?.toIso8601String(),
+            });
+          } catch (_) {
+            /* Fetched history remains usable without persistence. */
+          }
           if (!_active || generation != _loadGeneration || emit.isDone) return;
+          _historyCursors[lastMessage.roomId] = oldest?.toIso8601String();
           final latest = state as MessagesLoaded;
           emit(latest.copyWith(
             messages: allMessages,
@@ -346,55 +441,145 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
       if (!_active) return;
       _activeRoomId = event.roomId;
       final generation = ++_loadGeneration;
-
-      emit(MessagesSearching(event.query));
-
+      final search = _RoomSearch(event.roomId, event.query.trim());
+      _searchSession = search;
       try {
-        final response = await webexApis.getMessages(
-          max: 50,
-          roomId: event.roomId,
-        );
-        if (!_active || generation != _loadGeneration || emit.isDone) return;
-
-        if (response['items'] != null) {
-          final allMessages = (response['items'] as List)
-              .map((item) {
-                try {
-                  return Message.fromJson(item as Map<String, dynamic>);
-                } catch (e, st) {
-                  logger?.error(
-                    'Error parsing message during search',
-                    source: 'MessagesBloc',
-                    stackTrace: st,
-                  );
-                  return null;
-                }
-              })
-              .whereType<Message>()
-              .where((message) => !_wasDeleted(message))
-              .toList();
-
-          final filteredMessages = allMessages
-              .where((msg) =>
-                  msg.text != null &&
-                  msg.text!.toLowerCase().contains(event.query.toLowerCase()))
-              .toList();
-
-          emit(_withMutations(
-              MessagesLoaded(
-                messages: filteredMessages,
-                hasMore: false,
-                isLoadingMore: false,
-              ),
-              event.roomId));
+        final cached = _messages?.get(event.roomId);
+        if (cached is List) {
+          for (final item in cached) {
+            try {
+              _addSearchMessage(search,
+                  Message.fromJson(Map<String, dynamic>.from(item as Map)));
+            } catch (_) {}
+          }
         }
-      } catch (e, st) {
-        if (!_active || generation != _loadGeneration || emit.isDone) return;
-        logger?.error('Error searching messages',
-            source: 'MessagesBloc', stackTrace: st);
-        emit(MessagesError(e.toString()));
+      } catch (_) {/* Damaged local data must not prevent remote search. */}
+      emit(_searchState(search, searching: true));
+      await _scanSearch(search, generation, emit);
+    });
+    on<LoadMoreSearchMessages>((event, emit) async {
+      final search = _searchSession;
+      if (!_active ||
+          search == null ||
+          search.busy ||
+          state is! MessagesSearchLoaded) {
+        return;
+      }
+      if (!(state as MessagesSearchLoaded).hasMore) return;
+      search.limit = (state as MessagesSearchLoaded).messages.length + 10;
+      final generation = _loadGeneration;
+      emit(_searchState(search, loadingMore: true));
+      if (_searchMatches(search).length >= search.limit ||
+          !search.remoteHasMore) {
+        emit(_searchState(search));
+      } else {
+        await _scanSearch(search, generation, emit);
       }
     });
+  }
+
+  void _addSearchMessage(_RoomSearch search, Message message) {
+    if (message.roomId != search.roomId) return;
+    // An authoritative edit can make a previously cached match stop matching.
+    search.matches.remove(message.id);
+    if (!_wasDeleted(message) &&
+        MessageBody.plainText(
+                text: message.text,
+                markdown: message.markdown,
+                html: message.html)
+            .toLowerCase()
+            .contains(search.query.toLowerCase())) {
+      search.matches[message.id] = message;
+    }
+  }
+
+  List<Message> _searchMatches(_RoomSearch search) {
+    final messages = _withoutDeleted(search.matches.values);
+    messages.sort((a, b) =>
+        (b.created ?? DateTime(0)).compareTo(a.created ?? DateTime(0)));
+    return messages;
+  }
+
+  MessagesSearchLoaded _searchState(_RoomSearch search,
+      {bool searching = false, bool loadingMore = false, String? error}) {
+    final matches = _searchMatches(search);
+    return _withMutations(
+        MessagesSearchLoaded(
+          query: search.query,
+          messages: matches.take(search.limit).toList(),
+          isSearching: searching,
+          isLoadingMore: loadingMore,
+          hasMore: matches.length > search.limit || search.remoteHasMore,
+          paginationError: error,
+        ),
+        search.roomId) as MessagesSearchLoaded;
+  }
+
+  Future<void> _scanSearch(
+      _RoomSearch search, int generation, Emitter<MessagesState> emit) async {
+    bool current() =>
+        _active &&
+        generation == _loadGeneration &&
+        identical(search, _searchSession) &&
+        !emit.isDone;
+    search.busy = true;
+    try {
+      // A sparse query must not initiate an unbounded crawl. Each scroll may
+      // scan three raw pages even if none contains a matching message.
+      for (var page = 0; page < 3 && search.remoteHasMore; page++) {
+        final response = await webexApis.getMessages(
+            max: maxItems, roomId: search.roomId, before: search.before);
+        if (!current()) return;
+        final items = response['items'];
+        if (items is! List) {
+          throw const FormatException('Missing message items');
+        }
+        DateTime? oldest;
+        final pageMessages = <Message>[];
+        for (final item in items) {
+          final message =
+              Message.fromJson(Map<String, dynamic>.from(item as Map));
+          if (message.roomId != search.roomId || message.created == null) {
+            throw const FormatException('Invalid message page');
+          }
+          final date = message.created!;
+          if (oldest == null || date.isBefore(oldest)) oldest = date;
+          pageMessages.add(message);
+        }
+        if (oldest != null) {
+          final boundary = oldest;
+          final upper =
+              search.before == null ? null : DateTime.parse(search.before!);
+          final pageIds = pageMessages.map((m) => m.id).toSet();
+          search.matches.removeWhere((id, message) {
+            final created = message.created;
+            // Boundary ties may span pages: absence there is not deletion.
+            return !pageIds.contains(id) &&
+                created != null &&
+                created.isAfter(boundary) &&
+                (upper == null || created.isBefore(upper));
+          });
+        }
+        for (final message in pageMessages) {
+          _addSearchMessage(search, message);
+        }
+        final next = oldest?.toIso8601String();
+        search.remoteHasMore = items.length >= maxItems &&
+            next != null &&
+            (search.before == null ||
+                oldest!.isBefore(DateTime.parse(search.before!)));
+        search.before = next;
+        if (_searchMatches(search).length >= search.limit) break;
+      }
+      if (current()) emit(_searchState(search));
+    } catch (_) {
+      if (current()) {
+        emit(_searchState(search,
+            error: 'Could not search older messages. Try again.'));
+      }
+    } finally {
+      search.busy = false;
+    }
   }
 
   @override
@@ -402,4 +587,30 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
     ++_loadGeneration;
     return super.close();
   }
+}
+
+class _RoomSearch {
+  _RoomSearch(this.roomId, this.query);
+  final String roomId;
+  final String query;
+  final matches = <String, Message>{};
+  String? before;
+  int limit = 10;
+  bool remoteHasMore = true;
+  bool busy = false;
+}
+
+class _HistoryLoad {
+  _HistoryLoad(this.roomId, this.generation);
+  final String roomId;
+  final int generation;
+  bool dirty = false;
+}
+
+// Recheck ownership when dequeued: navigation may already be queued when the
+// completed request schedules this follow-up.
+class _TrailingMessages extends LoadMessages {
+  const _TrailingMessages(super.roomId, this.expectedGeneration)
+      : super(forceRefresh: true);
+  final int expectedGeneration;
 }

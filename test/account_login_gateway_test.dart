@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
@@ -56,6 +58,7 @@ PendingLogin _pending(String id, {String? target}) => PendingLogin(
     targetUid: target);
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late _Settings settings;
   setUp(() {
     settings = _Settings();
@@ -64,6 +67,79 @@ void main() {
   tearDown(() {
     app.settingsDatabase = null;
     app.restoreControlDatabase = null;
+  });
+
+  group('authorization launch', () {
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    late List<Uri> launched;
+    late bool launchSucceeds;
+    setUp(() {
+      dotenv.loadFromString(envString: 'CLIENT_ID=synthetic-client-id');
+      launched = [];
+      launchSucceeds = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'launch') return false;
+        launched.add(Uri.parse((call.arguments as Map)['url'] as String));
+        return launchSucceeds;
+      });
+    });
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      dotenv.clean();
+    });
+
+    test('Add account requests provider account selection and retains PKCE',
+        () async {
+      final pending = _pending('synthetic-state');
+      await WebexLoginGateway().launch(pending);
+      expect(launched, hasLength(1));
+      final uri = launched.single;
+      expect(uri.scheme, 'https');
+      expect(uri.host, 'webexapis.com');
+      expect(uri.path, '/v1/authorize');
+      expect(uri.queryParameters, {
+        'client_id': 'synthetic-client-id',
+        'response_type': 'code',
+        'redirect_uri': pending.redirectUri,
+        'scope': WebexLoginGateway.scopes.join(' '),
+        'state': pending.state,
+        'code_challenge': pending.challenge,
+        'code_challenge_method': 'S256',
+        'prompt': 'select_account',
+      });
+    });
+
+    test('reauthentication does not request an account selector', () async {
+      final pending = _pending('reauth-state', target: 'synthetic-account');
+      await WebexLoginGateway().launch(pending);
+      expect(launched.single.queryParameters.containsKey('prompt'), isFalse);
+      expect(launched.single.queryParameters['state'], pending.state);
+      expect(
+          launched.single.queryParameters['code_challenge'], pending.challenge);
+      expect(
+          launched.single.queryParameters['redirect_uri'], pending.redirectUri);
+    });
+
+    test('ordinary sign-in does not request an account selector', () async {
+      final pending = PendingLogin(
+          state: 'sign-in-state',
+          verifier: 'synthetic-verifier',
+          challenge: 'synthetic-challenge',
+          redirectUri: 'webexlite://callback',
+          createdAt: DateTime.utc(2026));
+      await WebexLoginGateway().launch(pending);
+      expect(launched.single.queryParameters.containsKey('prompt'), isFalse);
+    });
+
+    test('failed platform launch remains a recoverable error', () async {
+      launchSucceeds = false;
+      await expectLater(WebexLoginGateway().launch(_pending('failed-launch')),
+          throwsStateError);
+      expect(launched, hasLength(1));
+      expect(settings.entries, isEmpty);
+    });
   });
 
   test(
