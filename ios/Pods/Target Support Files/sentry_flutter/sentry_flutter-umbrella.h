@@ -12,7 +12,6 @@
 
 #import "SentryFlutterReplayBreadcrumbConverter.h"
 #import "SentryFlutterReplayScreenshotProvider.h"
-#import "SentryFlutterPlugin.h"
 
 FOUNDATION_EXPORT double sentry_flutterVersionNumber;
 FOUNDATION_EXPORT const unsigned char sentry_flutterVersionString[];

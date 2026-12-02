@@ -1,14 +1,17 @@
 // This is a generated file; do not edit or check into version control.
-FLUTTER_ROOT=/opt/flutter
-FLUTTER_APPLICATION_PATH=/DATA/DATA1/CODES/apps/webex/lite/webexlite
+FLUTTER_ROOT=/opt/homebrew/share/flutter
+FLUTTER_APPLICATION_PATH=/Applications/DataGen/webexlite/webexlite
+FLUTTER_FRAMEWORK_SWIFT_PACKAGE_PATH=/Applications/DataGen/webexlite/webexlite/ios/Flutter/ephemeral/Packages/.packages/FlutterFramework
 COCOAPODS_PARALLEL_CODE_SIGN=true
 FLUTTER_TARGET=lib/main.dart
 FLUTTER_BUILD_DIR=build
-FLUTTER_BUILD_NAME=0.1.1
-FLUTTER_BUILD_NUMBER=0.1.1
+FLUTTER_BUILD_NAME=0.1.2
+FLUTTER_BUILD_NUMBER=0.1.2
 EXCLUDED_ARCHS[sdk=iphonesimulator*]=i386
 EXCLUDED_ARCHS[sdk=iphoneos*]=armv7
+DART_DEFINES=RkxVVFRFUl9CVUlMRF9OQU1FPTAuMS4y,RkxVVFRFUl9WRVJTSU9OPTMuNTAuMQ==,RkxVVFRFUl9DSEFOTkVMPXN0YWJsZQ==,RkxVVFRFUl9HSVRfVVJMPWh0dHBzOi8vZ2l0aHViLmNvbS9mbHV0dGVyL2ZsdXR0ZXIuZ2l0,RkxVVFRFUl9GUkFNRVdPUktfUkVWSVNJT049YWU5YjU4NmYzNA==,RkxVVFRFUl9FTkdJTkVfUkVWSVNJT049NGQzNTcxNDgwMA==,RkxVVFRFUl9EQVJUX1ZFUlNJT049My4xNC4w
 DART_OBFUSCATION=false
-TRACK_WIDGET_CREATION=true
-TREE_SHAKE_ICONS=false
-PACKAGE_CONFIG=.dart_tool/package_config.json
+SPLIT_DEBUG_INFO=.artifacts/releases/ios/0.1.2-20261129T081720Z-7YzUXU/symbols
+TRACK_WIDGET_CREATION=false
+TREE_SHAKE_ICONS=true
+PACKAGE_CONFIG=/Applications/DataGen/webexlite/webexlite/.dart_tool/package_config.json
