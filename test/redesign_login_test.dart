@@ -15,6 +15,7 @@ class MemoryLoginGateway implements LoginGateway {
   int saves = 0;
   String? launchedState;
   String? exchangedVerifier;
+  String? exchangedRedirectUri;
   Completer<void>? launchBarrier;
   Completer<void>? storeBarrier;
   Completer<Token>? exchangeBarrier;
@@ -45,6 +46,7 @@ class MemoryLoginGateway implements LoginGateway {
   Future<Token> exchange(String code, PendingLogin value) async {
     exchanges++;
     exchangedVerifier = value.verifier;
+    exchangedRedirectUri = value.redirectUri;
     if (exchangeError != null) throw exchangeError!;
     if (exchangeBarrier != null) return await exchangeBarrier!.future;
     return Token(
@@ -53,6 +55,16 @@ class MemoryLoginGateway implements LoginGateway {
 
   @override
   Future<void> saveToken(Token value) async => saves++;
+}
+
+class BrowserLoginGateway extends MemoryLoginGateway {
+  BrowserLoginGateway(this.callbackUri);
+  final String callbackUri;
+
+  @override
+  String get redirectUri => callbackUri;
+  @override
+  bool get isBrowser => true;
 }
 
 Future<void> callback(LoginController controller, MemoryLoginGateway gateway,
@@ -234,6 +246,113 @@ void main() {
     expect(controller.phase, LoginPhase.error);
     expect(controller.message, contains('fresh'));
   });
+
+  test('canonical Pages callback keeps the registered token redirect',
+      () async {
+    const redirect = 'https://hafijulali.gitlab.io/webexlite/';
+    final gateway = BrowserLoginGateway(redirect);
+    final controller = LoginController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await controller.begin();
+    final verifier = gateway.pending!.verifier;
+    await controller.handleCallback(Uri.parse(redirect).replace(
+      queryParameters: {'code': 'single-use', 'state': gateway.launchedState!},
+    ));
+    expect(controller.phase, LoginPhase.success);
+    expect(gateway.exchanges, 1);
+    expect(gateway.exchangedRedirectUri, redirect);
+    expect(gateway.exchangedVerifier, verifier);
+    expect(gateway.pending, isNull);
+  });
+
+  for (final entry in {
+    'missing trailing slash': 'https://hafijulali.gitlab.io/webexlite',
+    'double trailing slash': 'https://hafijulali.gitlab.io/webexlite//',
+    'different path': 'https://hafijulali.gitlab.io/other/',
+    'path suffix': 'https://hafijulali.gitlab.io/webexlite/other/',
+    'different scheme': 'http://hafijulali.gitlab.io/webexlite/',
+    'different host': 'https://other.gitlab.io/webexlite/',
+    'different port': 'https://hafijulali.gitlab.io:8443/webexlite/',
+  }.entries) {
+    test('rejects browser callback with ${entry.key} before token exchange',
+        () async {
+      final gateway =
+          BrowserLoginGateway('https://hafijulali.gitlab.io/webexlite/');
+      final controller = LoginController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.begin();
+      final pending = gateway.pending;
+      await controller.handleCallback(Uri.parse(entry.value).replace(
+        queryParameters: {
+          'code': 'single-use',
+          'state': gateway.launchedState!
+        },
+      ));
+      expect(controller.phase, LoginPhase.error);
+      expect(gateway.exchanges, 0);
+      expect(gateway.saves, 0);
+      expect(gateway.pending, same(pending));
+    });
+  }
+
+  test('canonical browser callback still requires matching state', () async {
+    const redirect = 'https://hafijulali.gitlab.io/webexlite/';
+    final gateway = BrowserLoginGateway(redirect);
+    final controller = LoginController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await controller.begin();
+    await controller.handleCallback(Uri.parse(redirect).replace(
+      queryParameters: {'code': 'single-use', 'state': 'wrong'},
+    ));
+    expect(controller.phase, LoginPhase.error);
+    expect(gateway.exchanges, 0);
+    expect(gateway.saves, 0);
+    expect(gateway.pending, isNotNull);
+  });
+
+  test('canonical browser callback cannot be replayed after consumption',
+      () async {
+    const redirect = 'https://hafijulali.gitlab.io/webexlite/';
+    final gateway = BrowserLoginGateway(redirect);
+    final controller = LoginController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await controller.begin();
+    final returned = Uri.parse(redirect).replace(
+      queryParameters: {'code': 'single-use', 'state': gateway.launchedState!},
+    );
+    await controller.handleCallback(returned);
+    expect(controller.phase, LoginPhase.success);
+    final reloaded = LoginController(gateway: gateway);
+    addTearDown(reloaded.dispose);
+    await reloaded.handleCallback(returned);
+    expect(reloaded.phase, LoginPhase.error);
+    expect(gateway.exchanges, 1);
+    expect(gateway.saves, 1);
+  });
+
+  for (final offset in [
+    const Duration(minutes: -1),
+    const Duration(minutes: 15, microseconds: 1),
+  ]) {
+    test('canonical browser callback rejects attempt age $offset', () async {
+      var now = DateTime.utc(2026, 12, 2);
+      const redirect = 'https://hafijulali.gitlab.io/webexlite/';
+      final gateway = BrowserLoginGateway(redirect);
+      final controller = LoginController(gateway: gateway, now: () => now);
+      addTearDown(controller.dispose);
+      await controller.begin();
+      now = now.add(offset);
+      await controller.handleCallback(Uri.parse(redirect).replace(
+        queryParameters: {
+          'code': 'single-use',
+          'state': gateway.launchedState!
+        },
+      ));
+      expect(controller.phase, LoginPhase.error);
+      expect(gateway.exchanges, 0);
+      expect(gateway.saves, 0);
+    });
+  }
 
   test('consumes callback before exchanging and never retries the same code',
       () async {

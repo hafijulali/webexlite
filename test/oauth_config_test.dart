@@ -11,8 +11,9 @@ void main() {
     expect(config['development']['redirect_uri'], 'http://127.0.0.1:30303/');
   });
 
-  test('local development callback does not replace the production callback', () {
+  test('production callback uses the registered GitLab Pages canonical path',
+      () {
     expect(config['production']['redirect_uri'],
-        'https://hafijulali.gitlab.io/webexlite');
+        'https://hafijulali.gitlab.io/webexlite/');
   });
 }
