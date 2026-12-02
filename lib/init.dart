@@ -594,11 +594,35 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
 
 final _refreshBindings = Expando<AccountRefreshBinding>();
 
+/// Per-account-session dedupe for real-time connection failure logs: each
+/// distinct reason warns once, and repeats are demoted to debug.
+@visibleForTesting
+class RealtimeUnavailableLog {
+  final _warnedReasons = <String>{};
+
+  ({String message, bool warn}) describe(String reason, {int? statusCode}) {
+    final denied = statusCode == 403 || reason.contains('(403)');
+    final hint = denied
+        ? ' Webex denied real-time access (likely org policy restricting the '
+            'spark:all scope); using REST polling.'
+        : '';
+    return (
+      message: 'Real-time connection unavailable: $reason; '
+          'REST remains available.$hint',
+      warn: _warnedReasons.add(reason),
+    );
+  }
+
+  /// Called once the connection is known to work again.
+  void reset() => _warnedReasons.clear();
+}
+
 WebexServiceSession _accountSession(AccountRepository repository, AccountRecord owner) {
   if (databaseRestoreNeedsRecovery) {
     throw StateError('Finish restoring local data before connecting an account.');
   }
   final binding = AccountRefreshBinding(repository, owner);
+  final connectionLog = RealtimeUnavailableLog();
   WebexApis? api;
   return WebexServiceSession(
     createApi: (credential) {
@@ -622,6 +646,9 @@ WebexServiceSession _accountSession(AccountRepository repository, AccountRecord 
       return created;
     },
     onEvent: (frame) {
+      // A delivered frame proves the socket connected, so a later failure is
+      // news again even if its reason matches an earlier one.
+      connectionLog.reset();
       final current = api;
       if (current != null && messageNotifications.isBoundTo(current)) {
         unawaited(messageNotifications.handleEvent(frame));
@@ -635,9 +662,15 @@ WebexServiceSession _accountSession(AccountRepository repository, AccountRecord 
       final reason = error is MercuryException
           ? error.message
           : error.runtimeType.toString();
-      logger?.warn(
-          'Real-time connection unavailable: $reason; REST remains available.',
-          source: 'accounts');
+      final entry = connectionLog.describe(reason,
+          statusCode: error is MercuryException ? error.statusCode : null);
+      // Token refresh reconnects about once a minute; a permanent refusal
+      // (e.g. 403) would otherwise repeat the same warning indefinitely.
+      if (entry.warn) {
+        logger?.warn(entry.message, source: 'accounts');
+      } else {
+        logger?.debug(entry.message, source: 'accounts');
+      }
     },
   );
 }
