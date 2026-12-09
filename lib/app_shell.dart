@@ -20,6 +20,7 @@ import 'init.dart'
         accountPreferencesDatabase,
         accountUnreadSnapshots,
         currentAccountGeneration,
+        roomsInboxCache,
         settingsDatabase,
         startRestoredLegacySession;
 
@@ -54,6 +55,7 @@ class AppShell extends StatelessWidget {
           BlocProvider<RoomsBloc>(
             create: (context) {
               final generation = currentAccountGeneration;
+              final inbox = roomsInboxCache;
               final rooms = RoomsBloc(
                 webexApis: webexApis,
                 beforeInitialRefresh: _afterInboxFrame,
@@ -64,6 +66,7 @@ class AppShell extends StatelessWidget {
                     generation != currentAccountGeneration) {
                   return;
                 }
+                if (inbox != null) unawaited(inbox.afterInboxPaint());
                 startRestoredLegacySession(webexApis);
                 accountCoordinator?.startActiveConnection(webexApis);
               }));

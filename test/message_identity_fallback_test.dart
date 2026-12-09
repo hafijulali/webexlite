@@ -83,6 +83,8 @@ class _UnreadProbe extends Fake implements LocalUnread {
   @override
   bool hasUnread(String roomId) => false;
   @override
+  String? persistenceWarning(String roomId) => null;
+  @override
   List<Message> unreadMessages(String roomId) => [];
   @override
   void acknowledgeRendered(String roomId, Iterable<Message> messages) {

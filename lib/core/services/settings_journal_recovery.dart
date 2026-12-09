@@ -13,47 +13,76 @@ import 'history_storage_guard_native.dart' show validateHistoryFile;
 
 // Migration can temporarily hold both the legacy unread snapshot and its
 // room records. Keep the normal compaction trigger below that recovery cap.
-const _compactAboveBytes = 32 * 1024 * 1024;
+const _compactAtBytes = 32 * 1024 * 1024;
+const _minReclaimableBytes = 8 * 1024 * 1024;
 const _maxCompactBytes = 64 * 1024 * 1024;
 const _maxKeys = 32768;
 const _scanChunkBytes = 64 * 1024;
 
 typedef _FrameLocation = ({int offset, int length});
+typedef _JournalScan = ({
+  int physicalBytes,
+  int liveBytes,
+  List<_FrameLocation> frames,
+});
 
 /// Called after acquiring native storage ownership and before Hive opens settings.
 Future<void> recoverSettingsJournal(String directory,
-    {int compactAboveBytes = _compactAboveBytes}) async {
+    {int compactAboveBytes = _compactAtBytes,
+    int minReclaimableBytes = _minReclaimableBytes,
+    bool allowRoutineCompaction = true}) async {
   final source = File(path.join(directory, 'settings.hive'));
   final original = File('${source.path}.pre-recovery');
   final companion = File('${source.path}c');
   final hasCompanion = await companion.exists();
-  if (!await source.exists() && !hasCompanion) {
-    // Recover an interrupted swap before Hive can create an empty settings box.
-    if (await original.exists()) {
-      await original.rename(source.path);
-    } else {
-      return;
-    }
-  }
   final hasSource = await source.exists();
+  if (!hasSource && !hasCompanion && !await original.exists()) return;
   if (hasCompanion) {
     debugPrint('WebexLite interrupted settings compaction: '
         'main=$hasSource companionBytes=${await companion.length()}');
   }
-  if (!hasCompanion && await source.length() <= compactAboveBytes) {
-    await _validateSettings(directory);
-    return;
-  }
-  final journal = hasSource ? source : companion;
-  final staging = await Directory(directory).createTemp('.settings-recovery-');
-  final candidate = path.join(staging.path, 'settings.hive');
+  final journal = hasSource ? source : (hasCompanion ? companion : original);
+  final journalPath = journal.path;
+  final physicalBytes = await journal.length();
+  var repairRequired =
+      !hasSource || hasCompanion || physicalBytes > _maxCompactBytes;
+  Directory? staging;
   try {
-    final result = await Isolate.run(() => _compact(journal.path, candidate));
+    if (!repairRequired &&
+        (!allowRoutineCompaction || physicalBytes < compactAboveBytes)) {
+      try {
+        await _validateSettings(directory);
+        return;
+      } on FormatException {
+        // A pending restore or low churn may defer maintenance. Neither makes
+        // an inadmissible original safe to open.
+        repairRequired = true;
+      }
+    }
+    final result = await Isolate.run(() => _scanJournal(journalPath));
     debugPrint(
-        'WebexLite settings scan complete: liveKeys=${result.keys} liveBytes=${result.bytes}');
-    await _validateSettings(staging.path);
+        'WebexLite settings scan complete: liveKeys=${result.frames.length} liveBytes=${result.liveBytes}');
+    final reclaimed = result.physicalBytes - result.liveBytes;
+    if (!repairRequired &&
+        (reclaimed < minReclaimableBytes ||
+            reclaimed * 3 < result.physicalBytes)) {
+      try {
+        await _validateSettings(directory);
+        return;
+      } on FormatException {
+        // A small number of large stale frames or excess tombstones can need
+        // repair even when the total byte savings fall short of the routine gate.
+        repairRequired = true;
+      }
+    }
+    final stage =
+        staging = await Directory(directory).createTemp('.settings-recovery-');
+    final candidate = path.join(stage.path, 'settings.hive');
+    final frames = result.frames;
+    await Isolate.run(() => _writeCompacted(journalPath, candidate, frames));
+    await _validateSettings(stage.path);
     final staged = await Hive.openBox<dynamic>('settings',
-        path: staging.path,
+        path: stage.path,
         crashRecovery: false,
         compactionStrategy: (_, __) => false);
     await staged.close();
@@ -61,9 +90,10 @@ Future<void> recoverSettingsJournal(String directory,
       await _preserveCompanion(companion);
     }
     if (!hasSource) {
-      // Leave the sole journal live until its verified replacement exists.
+      // Keep the original backup or sole companion until the verified primary
+      // is published, and retain it as recovery data afterward.
       await File(candidate).rename(source.path);
-      await _preserveCompanion(companion);
+      if (hasCompanion) await _preserveCompanion(companion);
       return;
     }
     if (await original.exists()) {
@@ -79,6 +109,15 @@ Future<void> recoverSettingsJournal(String directory,
       await original.rename(source.path);
       rethrow;
     }
+  } on FileSystemException {
+    if (repairRequired || !await source.exists() || await companion.exists()) {
+      rethrow;
+    }
+    // The optional stage can run out of space. Keep using the original only
+    // after confirming it is present and still admissible.
+    await _validateSettings(directory);
+    debugPrint(
+        'WebexLite deferred optional settings compaction after I/O failure');
   } on FormatException catch (error) {
     final message = error.message;
     const safe = {
@@ -92,7 +131,13 @@ Future<void> recoverSettingsJournal(String directory,
         'WebexLite settings recovery refused: ${safe.contains(message) ? message : "invalid stored encoding"}');
     rethrow;
   } finally {
-    await staging.delete(recursive: true);
+    if (staging != null) {
+      try {
+        await staging.delete(recursive: true);
+      } on FileSystemException {
+        debugPrint('WebexLite could not remove the settings staging directory');
+      }
+    }
   }
 }
 
@@ -105,7 +150,7 @@ Future<void> _preserveCompanion(File companion) async {
   await companion.rename(archive.path);
 }
 
-({int keys, int bytes}) _compact(String source, String candidate) {
+_JournalScan _scanJournal(String source) {
   final input = File(source).openSync();
   try {
     final size = input.lengthSync();
@@ -178,6 +223,16 @@ Future<void> _preserveCompanion(File companion) async {
           'WebexLite settings scan over budget: liveKeys=${latest.length} liveBytes=$outputBytes');
       throw const FormatException('Live settings exceed the read budget.');
     }
+    return (physicalBytes: size, liveBytes: outputBytes, frames: frames);
+  } finally {
+    input.closeSync();
+  }
+}
+
+void _writeCompacted(
+    String source, String candidate, List<_FrameLocation> frames) {
+  final input = File(source).openSync();
+  try {
     final output = File(candidate).openSync(mode: FileMode.write);
     try {
       for (final frame in frames) {
@@ -195,7 +250,6 @@ Future<void> _preserveCompanion(File companion) async {
     } finally {
       output.closeSync();
     }
-    return (keys: latest.length, bytes: outputBytes);
   } finally {
     input.closeSync();
   }

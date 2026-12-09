@@ -96,6 +96,10 @@ class _Coordinator extends ChangeNotifier implements AccountCoordinator {
   bool get legacyMode => legacy;
   @override
   bool get busy => false;
+
+  @override
+  void startActiveConnection(WebexApis api) {}
+
   void select(AccountRecord record, WebexApis api, int epoch) {
     selected = _Context(record, api, epoch);
     app.activeWebexApi.value = api;

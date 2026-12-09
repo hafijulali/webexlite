@@ -228,6 +228,11 @@ void main() {
     });
   }
 
+  Future<void> bindNotifications(WidgetTester tester, WebexApis api) async {
+    // Account rebinding can clear notifications over the native platform channel.
+    await tester.runAsync(() async => app.messageNotifications.bind(api));
+  }
+
   Future<ValueNotifier<WebexApis>> openFavoritesRoute(WidgetTester tester,
       {WebexApis? selectedApi, bool narrow = false}) async {
     if (narrow) {
@@ -240,7 +245,7 @@ void main() {
         .put(_FavoritesApi.room.id, _FavoritesApi.room.toJson()));
     final selected = ValueNotifier<WebexApis>(selectedApi ?? api);
     addTearDown(selected.dispose);
-    app.messageNotifications.bind(selected.value);
+    await bindNotifications(tester, selected.value);
     await tester.pumpWidget(ValueListenableBuilder<WebexApis>(
         valueListenable: selected,
         builder: (_, current, child) => Provider<WebexApis?>.value(
@@ -497,7 +502,7 @@ void main() {
         selectedApi: _FavoritesApi(pendingIdentity: pending));
     final next = _FavoritesApi(personId: notification.otherId);
     app.currentAccountGeneration++;
-    app.messageNotifications.bind(next);
+    await bindNotifications(tester, next);
     selected.value = next;
     await tester.pumpAndSettle();
     pending.complete({'id': notification.meId});
@@ -531,7 +536,7 @@ void main() {
       expect(find.text(action), findsOneWidget);
       final next = _FavoritesApi(personId: notification.otherId);
       app.currentAccountGeneration++;
-      app.messageNotifications.bind(next);
+      await bindNotifications(tester, next);
       selected.value = next;
       await tester.pumpAndSettle();
       await tester.runAsync(() async {

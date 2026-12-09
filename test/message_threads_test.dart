@@ -25,7 +25,15 @@ class NavigationUnread extends LocalUnread {
   final List<Message> pending;
   final acknowledged = <String>{};
   @override
-  List<Message> unreadMessages(String roomId) => pending;
+  bool hasUnread(String roomId) => unreadPreviews(roomId).isNotEmpty;
+
+  @override
+  Future<void> prepareUnreadMessages(String roomId) async {}
+
+  @override
+  Iterable<Message> unreadPreviews(String roomId) =>
+      pending.where((message) => message.roomId == roomId);
+
   void emit() => notifyListeners();
   @override
   void acknowledgeRendered(String roomId, Iterable<Message> messages) {

@@ -516,10 +516,14 @@ Future<void> openStartupDatabases({
             return box;
           }));
   _historyStorage = HistoryStorage(directory, segmentRecords: true);
+  restoreControlDatabase = await startupPhase(StartupPhase.restoreControl,
+      () => Hive.openBox<dynamic>('restore_control', crashRecovery: false));
   if (directory != null) {
     debugPrint('WebexLite startup checking settings journal');
     await startupPhase(
-        StartupPhase.legacyDatabase, () => recoverSettingsJournal(directory));
+        StartupPhase.legacyDatabase,
+        () => recoverSettingsJournal(directory,
+            allowRoutineCompaction: !databaseRestoreNeedsRecovery));
     debugPrint('WebexLite startup settings journal ready');
   }
   settingsDatabase = await _legacyBox(Constants().settingsDatabaseFileName);
@@ -527,8 +531,6 @@ Future<void> openStartupDatabases({
   databaseDirectory = directory == null ? null : Directory(directory);
   accountsDatabase = await startupPhase(
       StartupPhase.accountCatalog, catalogOpener ?? openAccountCatalog);
-  restoreControlDatabase = await startupPhase(StartupPhase.restoreControl,
-      () => Hive.openBox<dynamic>('restore_control', crashRecovery: false));
 }
 
 Future<void> initApp() async {

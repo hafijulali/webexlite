@@ -67,6 +67,9 @@ class _Accounts extends ChangeNotifier implements AccountCoordinator {
   @override
   bool get busy => false;
 
+  @override
+  void startActiveConnection(WebexApis api) {}
+
   void replace(WebexApis api) {
     owner = _Owner(api, owner.epoch + 1);
     app.activeWebexApi.value = api;

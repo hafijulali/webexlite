@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive_ce.dart';
@@ -28,7 +29,8 @@ void main() {
     await box.close();
     final source = File('${directory.path}/settings.hive');
     final original = await source.readAsBytes();
-    await recoverSettingsJournal(directory.path, compactAboveBytes: 1024);
+    await recoverSettingsJournal(directory.path,
+        compactAboveBytes: 1024, minReclaimableBytes: 1);
     expect(await source.length(), lessThan(original.length));
     expect(await File('${source.path}.pre-recovery').readAsBytes(), original);
     final recovered =
@@ -52,6 +54,81 @@ void main() {
     expect(recovered.get('Token'), 'synthetic');
   });
 
+  test('leaves a large admissible journal intact when too little is stale',
+      () async {
+    final box = await Hive.openBox<dynamic>('settings',
+        compactionStrategy: (_, __) => false);
+    await box.put('obsolete', Uint8List(9 * 1024 * 1024));
+    await box.delete('obsolete');
+    await box.put('current', Uint8List(25 * 1024 * 1024));
+    await box.close();
+
+    final journal = File('${directory.path}/settings.hive');
+    final before = await journal.length();
+    expect(before, greaterThan(32 * 1024 * 1024));
+    await recoverSettingsJournal(directory.path);
+    expect(await journal.length(), before);
+    expect(await File('${journal.path}.pre-recovery').exists(), isFalse);
+  });
+
+  test('repairs an oversized original even when little is reclaimable',
+      () async {
+    final box = await Hive.openBox<dynamic>('settings',
+        compactionStrategy: (_, __) => false);
+    await box.put('obsolete', Uint8List(15 * 1024 * 1024));
+    await box.delete('obsolete');
+    await box.put('first', Uint8List(26 * 1024 * 1024));
+    await box.put('second', Uint8List(26 * 1024 * 1024));
+    await box.close();
+
+    final source = File('${directory.path}/settings.hive');
+    final before = await source.length();
+    expect(before, greaterThan(64 * 1024 * 1024));
+    // A pending restore defers routine maintenance, but unsafe originals
+    // cannot be passed through to Hive's eager reader.
+    await recoverSettingsJournal(directory.path, allowRoutineCompaction: false);
+    expect(await source.length(), lessThan(64 * 1024 * 1024));
+    expect(await File('${source.path}.pre-recovery').length(), before);
+    final recovered = await Hive.openBox<dynamic>('settings', crashRecovery: false);
+    expect((recovered.get('first') as Uint8List).length, 26 * 1024 * 1024);
+    expect((recovered.get('second') as Uint8List).length, 26 * 1024 * 1024);
+    expect(recovered.containsKey('obsolete'), isFalse);
+  });
+
+  test('a failed optional publication leaves the admitted primary usable',
+      () async {
+    final box = await Hive.openBox<dynamic>('settings',
+        compactionStrategy: (_, __) => false);
+    await box.put('obsolete', 'x' * 8000);
+    await box.delete('obsolete');
+    await box.put('Token', 'synthetic');
+    await box.close();
+    final source = File('${directory.path}/settings.hive');
+    final before = await source.readAsBytes();
+    // Force the first backup rename to fail without altering the primary.
+    final blockedBackup = await Directory('${source.path}.pre-recovery').create();
+    await recoverSettingsJournal(directory.path,
+        compactAboveBytes: 1024, minReclaimableBytes: 1);
+    expect(await source.readAsBytes(), before);
+    expect(await blockedBackup.exists(), isTrue);
+    final reopened = await Hive.openBox<dynamic>('settings', crashRecovery: false);
+    expect(reopened.get('Token'), 'synthetic');
+  });
+
+  test('a missing primary is rebuilt without consuming its only backup',
+      () async {
+    final box = await Hive.openBox<dynamic>('settings');
+    await box.put('Token', 'synthetic');
+    await box.close();
+    final source = File('${directory.path}/settings.hive');
+    final backup = await source.rename('${source.path}.pre-recovery');
+    final saved = await backup.readAsBytes();
+
+    await recoverSettingsJournal(directory.path);
+    expect(await source.readAsBytes(), saved);
+    expect(await backup.readAsBytes(), saved);
+  });
+
   test('repeated compaction retains the first backup and newest values',
       () async {
     final source = File('${directory.path}/settings.hive');
@@ -66,7 +143,8 @@ void main() {
       final firstBackup = await original.exists()
           ? await original.readAsBytes()
           : await source.readAsBytes();
-      await recoverSettingsJournal(directory.path, compactAboveBytes: 1024);
+      await recoverSettingsJournal(directory.path,
+          compactAboveBytes: 1024, minReclaimableBytes: 1);
       expect(await original.readAsBytes(), firstBackup);
       final verified =
           await Hive.openBox<dynamic>('settings', crashRecovery: false);
@@ -120,5 +198,15 @@ void main() {
       throwsFormatException,
     );
     expect(await source.readAsBytes(), [255, 255, 255, 127, 0]);
+  });
+
+  test('a malformed sole backup survives validation failure', () async {
+    final source = File('${directory.path}/settings.hive');
+    final backup = File('${source.path}.pre-recovery');
+    await backup.writeAsBytes([1, 2, 3]);
+    await expectLater(
+        recoverSettingsJournal(directory.path), throwsFormatException);
+    expect(await source.exists(), isFalse);
+    expect(await backup.readAsBytes(), [1, 2, 3]);
   });
 }

@@ -186,6 +186,7 @@ void main() {
     final cache = history.scope('rooms_inbox', isCurrent: () => true);
     final file = File('${temporary.path}/rooms_inbox.hive');
     final payload = 'x' * (64 * 1024);
+    await cache.afterInboxPaint();
     for (var index = 0; index < 65; index++) {
       await cache.putAll({'summary': '$index$payload'});
     }
@@ -195,6 +196,104 @@ void main() {
     final reopened = HistoryStorage(temporary.path)
         .scope('rooms_inbox', isCurrent: () => true);
     expect(await reopened.read('summary'), '64$payload');
+  });
+
+  test('native inbox defers routine compaction before the first paint',
+      () async {
+    final history = HistoryStorage(temporary.path);
+    final cache = history.scope('rooms_inbox', isCurrent: () => true);
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    final payload = 'x' * (64 * 1024);
+    for (var index = 0; index < 65; index++) {
+      await cache.putAll({'summary': '$index$payload'});
+    }
+    await cache.flush();
+    expect(await file.length(), greaterThan(2 * 1024 * 1024));
+    await cache.afterInboxPaint();
+    expect(await file.length(), lessThan(128 * 1024));
+    expect(await cache.read('summary'), '64$payload');
+  });
+
+  test('before first paint the hard write limit can reclaim stale inbox bytes',
+      () async {
+    final history = HistoryStorage(temporary.path);
+    final cache = history.scope('rooms_inbox', isCurrent: () => true);
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    final payload = Uint8List(192 * 1024);
+    for (var index = 0; index < 50; index++) {
+      payload[0] = index;
+      await cache.putAll({'summary': payload});
+    }
+    await cache.flush();
+    expect(await file.length(), lessThan(4 * 1024 * 1024));
+    expect((await cache.read('summary') as Uint8List).first, 49);
+  });
+
+  test('an inbox write that cannot fit avoids emergency compaction', () async {
+    const mib = 1024 * 1024;
+    final history = HistoryStorage(temporary.path);
+    final cache = history.scope('rooms_inbox', isCurrent: () => true);
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    for (var index = 0; index < 5; index++) {
+      await cache.putAll({'room:$index': Uint8List(mib)..[0] = index});
+    }
+    await cache.putAll({'room:0': Uint8List(mib)..[0] = 42});
+    await cache.flush();
+    final before = await file.length();
+    expect(before, greaterThan(6 * mib));
+
+    await expectLater(
+        cache.putAll({'incoming': Uint8List(3 * mib)}),
+        throwsA(isA<FormatException>().having((error) => error.message,
+            'message', 'History store exceeds the write budget.')));
+    expect(await file.length(), before);
+    expect((await cache.read('room:0') as Uint8List).first, 42);
+    expect((await cache.read('room:4') as Uint8List).first, 4);
+    expect(await cache.read('incoming'), isNull);
+  });
+
+  test('inbox compaction measures stale bytes and skips a mostly live file',
+      () async {
+    final history = HistoryStorage(temporary.path);
+    final cache = history.scope('rooms_inbox', isCurrent: () => true);
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    final payload = 'x' * (64 * 1024);
+    for (var index = 0; index < 40; index++) {
+      await cache.putAll({'summary:$index': payload});
+    }
+    await cache.putAll({'summary:0': 'new$payload'});
+    await cache.flush();
+    final before = await file.length();
+    expect(before, greaterThan(2 * 1024 * 1024));
+    await cache.afterInboxPaint();
+    expect(await file.length(), before);
+  });
+
+  test('inbox maintenance opens no hidden box and fences a queued old scope',
+      () async {
+    final history = HistoryStorage(temporary.path);
+    var active = true;
+    final cache = history.scope('rooms_inbox', isCurrent: () => active);
+    await cache.afterInboxPaint();
+    expect(Hive.isBoxOpen('rooms_inbox'), isFalse);
+    // Prepare a stale projection for a separate scope that has not painted.
+    final unpainted = history.scope('rooms_inbox', isCurrent: () => active);
+    final payload = 'x' * (64 * 1024);
+    for (var index = 0; index < 40; index++) {
+      await unpainted.putAll({'summary': '$index$payload'});
+    }
+    await unpainted.flush();
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    final before = await file.length();
+    expect(before, greaterThan(2 * 1024 * 1024));
+    final release = Completer<void>();
+    final previousWrite = history.runExclusive(() => release.future);
+    final maintenance = unpainted.afterInboxPaint();
+    active = false;
+    release.complete();
+    await previousWrite;
+    await maintenance;
+    expect(await file.length(), before);
   });
 
   test('native inbox refuses an oversized projection without opening it',
@@ -308,6 +407,34 @@ void main() {
     final stores = await app.openLegacyBackupBoxes();
     expect(await readBoxValue(stores['rooms']!, RoomInboxCache.legacyRoomsKey),
         restoredRooms);
+  });
+
+  test('startup defers optional settings maintenance while restore is pending',
+      () async {
+    final settings = await Hive.openBox<dynamic>('settings',
+        compactionStrategy: (_, __) => false);
+    await settings.put('obsolete', Uint8List(12 * 1024 * 1024));
+    await settings.delete('obsolete');
+    await settings.put('live', Uint8List(22 * 1024 * 1024));
+    await settings.close();
+    final control = await Hive.openBox<dynamic>('restore_control');
+    await control.put('pending', {'schemaVersion': 1, 'uids': <String>[]});
+    await control.close();
+    final journal = File('${temporary.path}/settings.hive');
+    final before = await journal.length();
+
+    Future<void> startup() => app.openStartupDatabases(
+          directory: temporary.path,
+          catalogOpener: () => Hive.openBox<dynamic>('accounts'),
+        );
+    await startup();
+    expect(await journal.length(), before);
+    expect(app.databaseRestoreNeedsRecovery, isTrue);
+    await app.restoreControlDatabase!.delete('pending');
+    await Hive.close();
+    await startup();
+    expect(await journal.length(), lessThan(before));
+    expect(app.settingsDatabase!.containsKey('live'), isTrue);
   });
 
   test('startup and active account defer legacy and scoped history files',

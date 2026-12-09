@@ -5,5 +5,6 @@ Future<HistoryFileUsage> validateHistoryFile(String directory, String name,
         int recordBytes = historyRecordBytes,
         int maxValues = 65536,
         int maxFrames = historyFrameLimit,
-        bool checkChecksum = false}) async =>
-    (bytes: 0, frames: 0);
+        bool checkChecksum = false,
+        bool measureLiveBytes = false}) async =>
+    (bytes: 0, frames: 0, liveBytes: measureLiveBytes ? 0 : null);

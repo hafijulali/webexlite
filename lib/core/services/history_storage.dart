@@ -1,5 +1,8 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:hive_ce/hive.dart';
 
 import 'history_segments.dart';
@@ -24,12 +27,16 @@ class HistoryStorage {
   final _segmented = <String, SegmentedHistoryBox>{};
   static const _inboxBytes = 8 * 1024 * 1024;
   static const _inboxFrames = 16384;
+  static const _inboxCompactAt = 2 * 1024 * 1024;
+  static const _inboxRescanBytes = 256 * 1024;
 
   static bool _isInboxProjection(String name) =>
       name == 'rooms_inbox' ||
       (name.startsWith('acct_') && name.endsWith('_rooms_inbox'));
   final _opened = <String, Future<BoxBase<dynamic>>>{};
   final _usage = <String, HistoryFileUsage>{};
+  final _nextInboxScanAt = <String, int>{};
+  final _inboxCompactions = <String, Future<void>>{};
   Future<void> _pendingWrites = Future<void>.value();
 
   Future<T> runExclusive<T>(Future<T> Function() action) {
@@ -94,7 +101,10 @@ class HistoryStorage {
       {required bool legacyMetadata}) {
     if (_isInboxProjection(name)) {
       return validateHistoryFile(path, name,
-          fileBytes: _inboxBytes, maxFrames: _inboxFrames, checkChecksum: true);
+          fileBytes: _inboxBytes,
+          maxFrames: _inboxFrames,
+          checkChecksum: true,
+          measureLiveBytes: true);
     }
     // Existing eager metadata boxes may contain larger values.
     return legacyMetadata
@@ -108,52 +118,121 @@ class HistoryStorage {
     required bool Function() isCurrent,
     Box<dynamic>? invalidations,
     bool legacyMetadata = false,
-  }) =>
-      HistoryCache(() => openLogical(name, legacyMetadata: legacyMetadata),
-          isCurrent: isCurrent,
-          invalidations: invalidations,
-          runWrite: runExclusive<void>,
-          onClear: () => _usage.remove(name),
-          reserveWrite: (bytes, frames, deleting) => _reserveWrite(
-              name, bytes, frames, deleting,
-              legacyMetadata: legacyMetadata));
+  }) {
+    final maintainInbox = directory != null && _isInboxProjection(name);
+    var painted = false;
+    return HistoryCache(
+        () => openLogical(name, legacyMetadata: legacyMetadata),
+        isCurrent: isCurrent,
+        invalidations: invalidations,
+        runWrite: runExclusive<void>,
+        onClear: () => _usage.remove(name),
+        onInboxPaint: maintainInbox
+            ? () {
+                painted = true;
+                return _queueInboxCompaction(name, isCurrent);
+              }
+            : null,
+        reserveWrite: (bytes, frames, deleting) async {
+          await _reserveWrite(name, bytes, frames, deleting,
+              isCurrent: isCurrent, legacyMetadata: legacyMetadata);
+          if (painted) unawaited(_queueInboxCompaction(name, isCurrent));
+        });
+  }
 
   /// Recheck disk usage after a successful restore or rollback.
-  void invalidateWriteBudgets() => _usage.clear();
+  void invalidateWriteBudgets() {
+    _usage.clear();
+    _nextInboxScanAt.clear();
+  }
 
   Future<void> _reserveWrite(String name, int bytes, int frames, bool deleting,
-      {required bool legacyMetadata}) async {
+      {required bool Function() isCurrent, required bool legacyMetadata}) async {
     final path = directory;
     if (path == null) return;
     final inbox = _isInboxProjection(name);
     var current = _usage[name] ??
         await _inspect(path, name, legacyMetadata: legacyMetadata);
-    if (inbox &&
-        (current.bytes + bytes > _inboxBytes ~/ 4 ||
-            current.frames + frames > _inboxFrames ~/ 4)) {
-      final box = await open(name);
-      if (current.frames > box.length) {
-        // A derived journal can reclaim superseded frames under the same
-        // write lock. Durable histories retain their existing no-compaction
-        // policy. The cold room index also survives an interrupted compaction.
-        await box.compact();
-        await box.flush();
-        current = await _inspect(path, name, legacyMetadata: false);
-        _usage[name] = current;
-      }
-    }
-    final projected =
-        (bytes: current.bytes + bytes, frames: current.frames + frames);
     // Keep headroom for tombstones even after ordinary cache writes stop.
     final byteLimit =
         (inbox ? _inboxBytes : historyFileBytes) - (deleting ? 0 : 256 * 1024);
     final frameLimit =
         (inbox ? _inboxFrames : historyFrameLimit) - (deleting ? 0 : 1024);
-    if (projected.bytes > byteLimit || projected.frames > frameLimit) {
+    bool wouldExceedBudget() =>
+        current.bytes + bytes > byteLimit ||
+        current.frames + frames > frameLimit;
+    if (!isCurrent()) return;
+    if (inbox && wouldExceedBudget() && Hive.isBoxOpen(name)) {
+      // Before the first paint only the hard cap can force reclamation.
+      current = await _compactInbox(path, name, isCurrent,
+              requiredHeadroom: (bytes: byteLimit - bytes, frames: frameLimit - frames)) ??
+          current;
+    }
+    if (!isCurrent()) return;
+    if (wouldExceedBudget()) {
       throw const FormatException('History store exceeds the write budget.');
     }
     // Reserve conservatively before append so partial I/O cannot undercount.
-    _usage[name] = projected;
+    _usage[name] = (
+      bytes: current.bytes + bytes,
+      frames: current.frames + frames,
+      liveBytes: null,
+    );
+  }
+
+  Future<void> _queueInboxCompaction(String name, bool Function() isCurrent) {
+    final path = directory;
+    if (path == null ||
+        !isCurrent() ||
+        !Hive.isBoxOpen(name) ||
+        (_usage[name]?.bytes ?? 0) < (_nextInboxScanAt[name] ?? _inboxCompactAt)) {
+      return Future<void>.value();
+    }
+    return _inboxCompactions.putIfAbsent(
+        name,
+        () => runExclusive(() async {
+              try {
+                await _compactInbox(path, name, isCurrent);
+              } catch (_) {
+                // Routine maintenance must never make the cache unavailable.
+                _nextInboxScanAt[name] =
+                    (_usage[name]?.bytes ?? _inboxCompactAt) + _inboxRescanBytes;
+                debugPrint('WebexLite deferred inbox journal compaction');
+              } finally {
+                _inboxCompactions.remove(name);
+              }
+            }));
+  }
+
+  Future<HistoryFileUsage?> _compactInbox(
+      String path, String name, bool Function() isCurrent,
+      {({int bytes, int frames})? requiredHeadroom}) async {
+    if (!isCurrent() || !Hive.isBoxOpen(name)) return null;
+    final box = await _opened[name];
+    if (!isCurrent() || box == null || !box.isOpen) return null;
+    await box.flush();
+    if (!isCurrent() || !box.isOpen) return null;
+    var measured = await _inspect(path, name, legacyMetadata: false);
+    if (!isCurrent() || !box.isOpen) return null;
+    final liveBytes = measured.liveBytes ?? measured.bytes;
+    final reclaimed = measured.bytes - liveBytes;
+    final shouldCompact = requiredHeadroom == null
+        ? measured.bytes >= _inboxCompactAt && reclaimed * 3 >= measured.bytes
+        : (measured.bytes > requiredHeadroom.bytes ||
+                measured.frames > requiredHeadroom.frames) &&
+            liveBytes <= requiredHeadroom.bytes &&
+            box.length <= requiredHeadroom.frames;
+    if (reclaimed > 0 && shouldCompact) {
+      await box.compact();
+      await box.flush();
+      measured = await _inspect(path, name, legacyMetadata: false);
+    }
+    if (isCurrent() && box.isOpen) {
+      _usage[name] = measured;
+      _nextInboxScanAt[name] =
+          math.max(_inboxCompactAt, measured.bytes + _inboxRescanBytes);
+    }
+    return measured;
   }
 }
 
@@ -166,10 +245,12 @@ class HistoryCache {
     Future<void> Function(int bytes, int frames, bool deleting)? reserveWrite,
     Box<dynamic>? invalidations,
     void Function()? onClear,
+    Future<void> Function()? onInboxPaint,
   })  : _onClear = onClear,
         _isCurrent = isCurrent,
         _runWrite = runWrite ?? _writeDirectly,
         _reserveWrite = reserveWrite,
+        _onInboxPaint = onInboxPaint,
         _invalidations = invalidations;
 
   static const _itemLimit = 100;
@@ -186,6 +267,7 @@ class HistoryCache {
       _reserveWrite;
   final Box<dynamic>? _invalidations;
   final void Function()? _onClear;
+  final Future<void> Function()? _onInboxPaint;
   final _pendingInvalidations = <String>{};
   bool _invalidateAll = false;
   final _hot = <String, _CachedHistory>{};
@@ -243,6 +325,11 @@ class HistoryCache {
         final box = await _open();
         if (_isCurrent()) await box?.flush();
       });
+
+  /// Enables background maintenance without opening a hidden or unavailable box.
+  Future<void> afterInboxPaint() => _isCurrent()
+      ? _onInboxPaint?.call() ?? Future<void>.value()
+      : Future<void>.value();
 
   void _forget(String key) {
     final removed = _hot.remove(key);

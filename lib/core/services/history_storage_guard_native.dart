@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -19,9 +20,10 @@ Future<HistoryFileUsage> validateHistoryFile(
   int maxValues = 65536,
   int maxFrames = historyFrameLimit,
   bool checkChecksum = false,
+  bool measureLiveBytes = false,
 }) =>
     Isolate.run(() => _validateHistoryFile(directory, name, fileBytes,
-        recordBytes, maxValues, maxFrames, checkChecksum));
+        recordBytes, maxValues, maxFrames, checkChecksum, measureLiveBytes));
 
 HistoryFileUsage _validateHistoryFile(
     String directory,
@@ -30,7 +32,8 @@ HistoryFileUsage _validateHistoryFile(
     int recordBytes,
     int maxValues,
     int maxFrames,
-    bool checkChecksum) {
+    bool checkChecksum,
+    bool measureLiveBytes) {
   final base = path.join(directory, name.toLowerCase());
   final file = File('$base.hive');
   final companion = File('$base.hivec');
@@ -40,7 +43,9 @@ HistoryFileUsage _validateHistoryFile(
     // Opening would let Hive delete the companion before validating either.
     throw const FormatException('History has an unfinished compaction.');
   }
-  if (!hasMain && !hasCompanion) return (bytes: 0, frames: 0);
+  if (!hasMain && !hasCompanion) {
+    return (bytes: 0, frames: 0, liveBytes: measureLiveBytes ? 0 : null);
+  }
   final source = (hasMain ? file : companion).openSync();
   try {
     final size = source.lengthSync();
@@ -49,6 +54,7 @@ HistoryFileUsage _validateHistoryFile(
     }
     var offset = 0;
     var frames = 0;
+    final live = measureLiveBytes ? <Object, int>{} : null;
     while (offset < size) {
       final header = source.readSync(4);
       if (header.length != 4) {
@@ -76,10 +82,23 @@ HistoryFileUsage _validateHistoryFile(
           throw const FormatException('Invalid history frame checksum.');
         }
       }
-      _HistoryFrame(payload, maxValues).check();
+      final frame = _HistoryFrame(payload, maxValues);
+      final key = frame.readKey(retain: measureLiveBytes);
+      if (live != null && key != null) {
+        if (frame.remaining == 0) {
+          live.remove(key);
+        } else {
+          live[key] = length;
+        }
+      }
+      frame.checkValue();
       offset += length;
     }
-    return (bytes: size, frames: frames);
+    return (
+      bytes: size,
+      frames: frames,
+      liveBytes: live?.values.fold<int>(0, (sum, bytes) => sum + bytes),
+    );
   } finally {
     source.closeSync();
   }
@@ -116,15 +135,25 @@ class _HistoryFrame {
     return ByteData.sublistView(bytes, at, at + 4).getUint32(0, Endian.little);
   }
 
-  void check() {
+  Object? readKey({required bool retain}) {
     switch (byte()) {
       case 0:
+        if (retain) return count();
         skip(4);
+        return null;
       case 1:
-        skip(byte());
+        final length = byte();
+        final start = offset;
+        skip(length);
+        return retain
+            ? utf8.decode(Uint8List.sublistView(bytes, start, offset))
+            : null;
       default:
         _invalid();
     }
+  }
+
+  void checkValue() {
     // Tombstones hold only a key. Ignore the final frame checksum here.
     if (remaining != 0) _value(0);
     if (remaining != 0) _invalid();
