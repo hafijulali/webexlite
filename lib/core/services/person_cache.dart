@@ -1,9 +1,11 @@
 import 'dart:convert';
 
 import 'package:hive_ce/hive.dart';
+import 'package:cryptography/dart.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart' as app;
+import 'history_storage.dart';
 
 class PersonCacheEntry {
   const PersonCacheEntry(this.data, this.isFresh);
@@ -18,16 +20,31 @@ class PersonCache {
       : now = now ?? DateTime.now,
         _generation = app.currentAccountGeneration,
         _people = app.peopleDatabase,
+        _deferred = app.peopleDatabase == null ? app.deferredPeopleCache : null,
         _users = app.currentUserDatabase,
         _activeApi = app.activeWebexApi.value;
 
   static const ttl = Duration(hours: 8);
   static const _timesKey = '_personCacheTimes.v1';
+  static const _timePrefix = '_personCachedAt.v2:';
+  static const _displayPrefix = '_personDisplay.v1:';
+
+  static String displayKey(String email) =>
+      _displayPrefix +
+      base64UrlEncode(
+          const DartSha256().hashSync(utf8.encode(_email(email))).bytes);
+
+  static bool isRowKey(String key) =>
+      key != _timesKey &&
+      !key.startsWith(_timePrefix) &&
+      !key.startsWith(_displayPrefix);
   static final _requests = Expando<Map<String, Future<Map<String, dynamic>>>>();
   final WebexApis api;
   final DateTime Function() now;
   final int _generation;
   final Box<dynamic>? _people;
+  final HistoryCache? _deferred;
+  bool get hasDeferredStore => _deferred != null;
   final Box<dynamic>? _users;
   final WebexApis? _activeApi;
 
@@ -104,9 +121,62 @@ class PersonCache {
         final row = _validated(box.get(key),
             email: email, personId: personId, self: self);
         if (row == null) continue;
-        final at = times is Map ? times[key] : null;
-        final age = at is int ? now().millisecondsSinceEpoch - at : -1;
-        return PersonCacheEntry(row, age >= 0 && age < ttl.inMilliseconds);
+        return _entry(row, times is Map ? times[key] : null);
+      }
+    } catch (_) {/* Missing or malformed storage is a cache miss. */}
+    return null;
+  }
+
+  PersonCacheEntry _entry(Map<String, dynamic> row, dynamic fetchedAt) {
+    final age =
+        fetchedAt is int ? now().millisecondsSinceEpoch - fetchedAt : -1;
+    return PersonCacheEntry(row, age >= 0 && age < ttl.inMilliseconds);
+  }
+
+  static String _timeKey(String key) => '$_timePrefix$key';
+
+  Future<PersonCacheEntry?> readDisplayName(String email) async {
+    final store = _deferred;
+    if (!_active || store == null) return null;
+    final address = _email(email);
+    try {
+      final value = await store.read(displayKey(address));
+      if (!_active) return null;
+      if (value is Map &&
+          value['email'] == address &&
+          value['id'] is String &&
+          (value['displayName'] == null || value['displayName'] is String)) {
+        return _entry({
+          'id': value['id'],
+          'displayName': value['displayName'],
+        }, value['fetchedAt']);
+      }
+    } catch (_) {/* Older cached people still provide an offline label. */}
+    return readDeferred(email: address);
+  }
+
+  Future<PersonCacheEntry?> readDeferred(
+      {String? email, String? personId}) async {
+    final store = _deferred;
+    if (!_active || store == null) return null;
+    try {
+      for (final key in [
+        if (personId != null) personId,
+        if (email != null) _email(email)
+      ]) {
+        final raw = await store.read(key);
+        if (!_active) return null;
+        final row =
+            _validated(raw, email: email, personId: personId, self: false);
+        if (row == null) continue;
+        // Old stores used a single freshness map. Keep those rows readable
+        // while writing new timestamps as individual keys.
+        var fetchedAt = await store.read(_timeKey(key));
+        if (fetchedAt == null && _active) {
+          final times = await store.read(_timesKey);
+          if (times is Map) fetchedAt = times[key];
+        }
+        return _active ? _entry(row, fetchedAt) : null;
       }
     } catch (_) {/* Missing or malformed storage is a cache miss. */}
     return null;
@@ -122,13 +192,19 @@ class PersonCache {
     if (!current() || (!self && email == null && personId == null)) {
       throw StateError('Person unavailable');
     }
-    final cached = read(email: email, personId: personId, self: self);
-    if (!force && cached?.isFresh == true) return cached!.data;
+    final deferred = self ? null : _deferred;
+    if (!force) {
+      final cached = deferred == null
+          ? read(email: email, personId: personId, self: self)
+          : await readDeferred(email: email, personId: personId);
+      if (!current()) throw StateError('Person unavailable');
+      if (cached?.isFresh == true) return cached!.data;
+    }
     final box = self ? _users : _people;
     final requests = _requests[api] ??= {};
     final key = jsonEncode([
       _generation,
-      identityHashCode(box),
+      identityHashCode(box ?? deferred),
       self ? 'me' : personId ?? _email(email!),
     ]);
     final response = await requests.putIfAbsent(key, () async {
@@ -153,10 +229,22 @@ class PersonCache {
     }
     if (person == null) throw StateError('Person unavailable');
     try {
-      if (box != null && box.isOpen && current()) {
-        final keys = self
-            ? ['me']
-            : <String>{person['id'] as String, ..._emails(person)};
+      final keys =
+          self ? ['me'] : <String>{person['id'] as String, ..._emails(person)};
+      if (deferred != null && current()) {
+        final fetchedAt = now().millisecondsSinceEpoch;
+        await deferred.putAll({
+          for (final key in keys) key: person,
+          for (final key in keys) _timeKey(key): fetchedAt,
+          for (final address in _emails(person))
+            displayKey(address): {
+              'id': person['id'],
+              'email': address,
+              'displayName': person['displayName'],
+              'fetchedAt': fetchedAt,
+            },
+        }, isCurrent: current);
+      } else if (box != null && box.isOpen && current()) {
         for (final key in keys) {
           if (!current()) throw StateError('Person unavailable');
           await box.put(key, person);

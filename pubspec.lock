@@ -800,6 +800,22 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "9.3.0"
+  one_of:
+    dependency: transitive
+    description:
+      name: one_of
+      sha256: "25fe0fcf181e761c6fcd604caf9d5fdf952321be17584ba81c72c06bdaa511f0"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.5.0"
+  one_of_serializer:
+    dependency: transitive
+    description:
+      name: one_of_serializer
+      sha256: "3f3dfb5c1578ba3afef1cb47fcc49e585e797af3f2b6c2cc7ed90aad0c5e7b83"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.5.0"
   package_config:
     dependency: transitive
     description:
@@ -1298,8 +1314,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: f200671d9cd085dc8befa4eb976bb9a08559ce98
-      resolved-ref: f200671d9cd085dc8befa4eb976bb9a08559ce98
+      ref: "240ecffc879240e3af8ddd861453e6c146a8da96"
+      resolved-ref: "240ecffc879240e3af8ddd861453e6c146a8da96"
       url: "https://gitlab.com/hafijulali/webexapis"
     source: git
     version: "0.0.7"

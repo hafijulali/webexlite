@@ -16,11 +16,35 @@ int get _currentRestoreEpoch {
 }
 
 class ChatSection {
-  const ChatSection(this.id, this.name, this.rooms, [this._incarnation]);
+  const ChatSection(this.id, this.name, List<Room> rooms, [this._incarnation])
+      : _rooms = rooms,
+        _savedRooms = null;
+
+  const ChatSection._saved(
+      this.id, this.name, this._savedRooms, this._incarnation)
+      : _rooms = null;
+
   final String id;
   final String name;
-  final List<Room> rooms;
+  final List<Room>? _rooms;
+  final Map<dynamic, dynamic>? _savedRooms;
   final Object? _incarnation;
+
+  Iterable<dynamic> get roomValues =>
+      _savedRooms?.values ?? _rooms?.map((room) => room.toJson()) ?? const [];
+
+  List<Room> get rooms {
+    final rooms = _rooms;
+    if (rooms != null) return rooms;
+    final result = <Room>[];
+    for (final raw in roomValues) {
+      if (raw is! Map) continue;
+      try {
+        result.add(Room.fromJson(raw.cast<String, dynamic>()));
+      } catch (_) {/* Ignore malformed saved rooms. */}
+    }
+    return result;
+  }
 }
 
 /// A short-lived handle bound to the account that opened a dialog or menu.
@@ -59,17 +83,9 @@ class ChatSections {
     for (final entry in _snapshot().entries) {
       final value = entry.value;
       if (value is! Map || value['name'] is! String) continue;
-      final rooms = <Room>[];
-      if (value['rooms'] is Map) {
-        for (final room in (value['rooms'] as Map).values) {
-          if (room is! Map) continue;
-          try {
-            rooms.add(Room.fromJson(Map<String, dynamic>.from(room)));
-          } catch (_) {/* Ignore malformed saved rooms. */}
-        }
-      }
-      result.add(ChatSection(
-          entry.key, value['name'] as String, rooms, value['incarnation']));
+      final rooms = value['rooms'];
+      result.add(ChatSection._saved(entry.key, value['name'] as String,
+          rooms is Map ? rooms : null, value['incarnation']));
     }
     return result;
   }

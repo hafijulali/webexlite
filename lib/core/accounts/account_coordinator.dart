@@ -59,6 +59,7 @@ class AccountCoordinator extends ChangeNotifier {
   final Future<void> Function()? cancelPendingOAuth;
   final DateTime Function() _now;
   WebexServiceSession? _session;
+  bool _connectionStarted = false;
   Future<void> Function()? _stopLegacySession;
   AccountContext? _context;
   bool _busy = false, _legacyMode = false, _closed = false;
@@ -334,7 +335,8 @@ class AccountCoordinator extends ChangeNotifier {
     _checkAuthority(null);
     final session = sessionFactory(record);
     _session = session;
-    final api = await session.update(record.token);
+    _connectionStarted = false;
+    final api = await session.prepare(record.token!);
     if (_closed) {
       await session.update(null);
       throw StateError('Account coordinator is closed');
@@ -346,6 +348,13 @@ class AccountCoordinator extends ChangeNotifier {
         api: api,
         storage: boxes,
         account: record));
+  }
+
+  void startActiveConnection(WebexApis api) {
+    if (!_closed && !_busy && !_legacyMode && identical(_context?.api, api)) {
+      _connectionStarted = true;
+      _session?.connect();
+    }
   }
 
   /// Reconcile refreshes/selection changes that arrived while activation awaited.
@@ -370,7 +379,9 @@ class AccountCoordinator extends ChangeNotifier {
       }
       if (context.account.credentialRevision == latest.credentialRevision)
         return;
-      final api = await _session!.update(latest.token);
+      final api = await (_connectionStarted
+          ? _session!.update(latest.token)
+          : _session!.prepare(latest.token!));
       if (api == null) throw StateError('Account refresh failed');
       _publish(AccountContext(
           uid: latest.uid,

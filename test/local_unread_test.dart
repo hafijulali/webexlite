@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,7 +13,26 @@ import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/core/accounts/account_storage.dart';
 import 'package:webexlite/core/services/local_unread.dart';
+import 'package:webexlite/core/services/history_storage.dart';
+import 'package:webexlite/core/services/unread_room_snapshots.dart';
 import 'package:webexlite/init.dart' as app;
+
+class _ObservedUnreadSnapshots extends UnreadRoomSnapshots {
+  _ObservedUnreadSnapshots(super.history);
+
+  final reads = <String>[];
+  bool unavailable = false;
+  Completer<Map?>? pendingRead;
+
+  @override
+  Future<Map?> read(String preferencesName, String key, Map header) {
+    reads.add(header['roomId'] as String);
+    return pendingRead?.future ??
+        (unavailable
+            ? Future.value()
+            : super.read(preferencesName, key, header));
+  }
+}
 
 class _SavedAccount extends Fake implements AccountCoordinator {
   _SavedAccount(this.currentContext);
@@ -22,6 +42,65 @@ class _SavedAccount extends Fake implements AccountCoordinator {
   String get activeUid => currentContext.uid;
   @override
   bool get legacyMode => false;
+}
+
+class _TrackingSettings extends Fake implements Box<dynamic> {
+  _TrackingSettings(this.box);
+
+  final Box<dynamic> box;
+  final reads = <dynamic>[];
+  int keyScans = 0;
+  int textReads = 0;
+
+  @override
+  Iterable<dynamic> get keys {
+    keyScans++;
+    return box.keys;
+  }
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) {
+    reads.add(key);
+    final value = box.get(key, defaultValue: defaultValue);
+    if (value is Map && value['unread'] is Map) {
+      return {
+        ...value,
+        'unread': (value['unread'] as Map).map(
+          (id, message) => MapEntry(
+            id,
+            _TrackingMessage(message as Map, () => textReads++),
+          ),
+        ),
+      };
+    }
+    return value;
+  }
+}
+
+class _TrackingMessage extends MapBase<dynamic, dynamic> {
+  _TrackingMessage(this.json, this.onTextRead);
+
+  final Map json;
+  final void Function() onTextRead;
+
+  @override
+  dynamic operator [](Object? key) {
+    if (key == 'text') onTextRead();
+    return json[key];
+  }
+
+  @override
+  Iterable<dynamic> get keys => json.keys;
+
+  @override
+  void operator []=(dynamic key, dynamic value) =>
+      throw UnsupportedError('read-only fixture');
+
+  @override
+  dynamic remove(Object? key) => throw UnsupportedError('read-only fixture');
+
+  @override
+  void clear() => throw UnsupportedError('read-only fixture');
 }
 
 class UnreadApi implements WebexApis {
@@ -73,8 +152,8 @@ Message unreadMessage(int minute,
         personId: person,
         text: 'Message $minute',
         created: DateTime.utc(2026, 11, 29, 0, minute));
-Room unreadRoom(int minute, {String title = 'Space'}) => Room(
-    id: 'r',
+Room unreadRoom(int minute, {String title = 'Space', String id = 'r'}) => Room(
+    id: id,
     title: title,
     type: 'group',
     creatorId: 'me',
@@ -87,6 +166,11 @@ void main() {
   late Box<dynamic> box;
   late UnreadApi api;
   late LocalUnread unread;
+
+  Map storedRoom(String roomId) => box.values
+      .whereType<Map>()
+      .singleWhere((value) => value['roomId'] == roomId);
+
   setUp(() async {
     app.currentAccountGeneration = 0;
     directory = await Directory.systemTemp.createTemp('webex-unread-');
@@ -103,13 +187,21 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  test('saved account hydrates unread immediately without online identity',
+  test('saved account reads only requested unread data without online identity',
       () async {
     await unread.observeRooms([unreadRoom(1)]);
     api.messages.insert(0, unreadMessage(2));
     await unread.observeRooms([unreadRoom(2)]);
     expect(unread.hasUnread('r'), isTrue);
+    final firstRoomKey = box.keys.single;
+    const otherRoom = 'another';
+    api.messages = [unreadMessage(1, room: otherRoom)];
+    await unread.observeRooms([unreadRoom(1, id: otherRoom)]);
+    api.messages.insert(0, unreadMessage(2, room: otherRoom));
+    await unread.observeRooms([unreadRoom(2, id: otherRoom)]);
+    await box.put('local-unread-v1:me', {'r': storedRoom('r')});
     unread.dispose();
+    final settings = _TrackingSettings(box);
     const uid = '11111111-1111-4111-8111-111111111111';
     final record = AccountRecord(
       uid: uid,
@@ -124,13 +216,224 @@ void main() {
       uid: uid,
       epoch: app.currentAccountGeneration,
       api: api,
-      storage: AccountBoxes({'preferences': box}),
+      storage: AccountBoxes({'preferences': settings}),
       account: record,
     ));
     api.identity = Completer();
-    unread = LocalUnread(api: api, settings: box);
-    expect(unread.unreadMessages('r').map((m) => m.id), ['m2-other']);
+    unread = LocalUnread(api: api, settings: settings);
+    await unread.observeRooms([]);
+    expect(settings.keyScans, 0);
+    expect(settings.reads, isEmpty);
+    expect(unread.hasUnread('r'), isTrue);
+    expect(settings.reads, [firstRoomKey]);
+    expect(settings.textReads, 0);
+    final previews = unread.unreadPreviews('r');
+    expect(previews.length, 1);
+    expect(settings.textReads, 0);
+    expect(previews.elementAt(0)?.text, 'Message 2');
+    expect(settings.textReads, 1);
+    expect(settings.reads, hasLength(1));
     api.identity!.complete({'id': 'me'});
+  });
+
+  test('native unread badges and unchanged verification use exact metadata',
+      () async {
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    box = await Hive.openBox<dynamic>(
+        AccountStorage.namespace(uid, 'preferences'));
+    unread = LocalUnread(api: api, settings: box);
+    await unread.observeRooms([unreadRoom(1)]);
+    final oldKey = box.keys.single;
+    final oldValue = box.get(oldKey);
+    unread.dispose();
+
+    final snapshots = _ObservedUnreadSnapshots(HistoryStorage(directory.path));
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    api.messages.insert(0, unreadMessage(2));
+    await unread.observeRooms([unreadRoom(2)]);
+    final key = box.keys.singleWhere((key) =>
+        key is String && key.startsWith(UnreadRoomSnapshots.metadataPrefix));
+    final header = box.get(key) as Map;
+    expect(header['hasUnread'], isTrue);
+    expect((header['exact'] as Map)['unread'], isNull);
+    expect(header.toString(), isNot(contains('Message 2')));
+    expect(box.get(oldKey), oldValue);
+    unread.dispose();
+    await box.close();
+    box = await Hive.openBox<dynamic>(
+        AccountStorage.namespace(uid, 'preferences'));
+
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    await unread.observeRooms([]);
+    expect(unread.hasUnread('r'), isTrue);
+    await unread.observeRooms([unreadRoom(2)], force: true);
+    expect(snapshots.reads, isEmpty);
+    await unread.prepareUnreadMessages('r');
+    expect(unread.unreadMessages('r').single.text, 'Message 2');
+    expect(snapshots.reads, ['r']);
+    unread.markRoomRead('r');
+    expect(unread.hasUnread('r'), isFalse);
+    await unread.observeRooms([unreadRoom(2)], force: true);
+    expect((box.get(key) as Map)['hasUnread'], isFalse);
+    expect(box.get(oldKey), oldValue);
+  });
+
+  test('a hidden room watermark publishes without reading its preview bank',
+      () async {
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    final name = AccountStorage.namespace(uid, 'preferences');
+    box = await Hive.openBox<dynamic>(name);
+    final snapshots = _ObservedUnreadSnapshots(HistoryStorage(directory.path));
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    for (final room in ['selected', 'hidden']) {
+      api.messages = [unreadMessage(1, room: room)];
+      await unread.observeRooms([unreadRoom(1, id: room)]);
+      api.messages.insert(0, unreadMessage(2, room: room));
+      await unread.observeRooms([unreadRoom(2, id: room)]);
+    }
+
+    Map header(String room) => box.values
+        .whereType<Map>()
+        .singleWhere((value) => value['roomId'] == room);
+    final before = header('hidden');
+    unread.dispose();
+    await box.close();
+    box = await Hive.openBox<dynamic>(name);
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    await unread.observeRooms([]);
+    api.messages = [
+      unreadMessage(3, person: 'me', room: 'hidden'),
+      unreadMessage(2, room: 'hidden'),
+    ];
+    await unread.observeRooms([unreadRoom(3, id: 'hidden')], force: true);
+    expect(snapshots.reads, isEmpty);
+    final after = header('hidden');
+    expect(after['bank'], before['bank']);
+    expect(after['revision'], before['revision']);
+    expect((after['exact'] as Map)['activity'], unreadRoom(3).lastActivity);
+    expect((after['exact'] as Map)['checked'],
+        unreadMessage(3).created!.microsecondsSinceEpoch);
+    expect((after['exact'] as Map)['targets'],
+        (before['exact'] as Map)['targets']);
+
+    unread.dispose();
+    await box.close();
+    box = await Hive.openBox<dynamic>(name);
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    await unread.observeRooms([]);
+    expect(header('hidden'), after);
+    expect(snapshots.reads, isEmpty);
+
+    await unread.prepareUnreadMessages('selected');
+    expect(snapshots.reads, ['selected']);
+    expect(unread.unreadPreviews('selected').elementAt(0)?.roomId, 'selected');
+    expect(unread.hasUnread('hidden'), isTrue);
+    expect(snapshots.reads, ['selected']);
+  });
+
+  test('an oversized valid update leaves a durable warning until recovery',
+      () async {
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    final name = AccountStorage.namespace(uid, 'preferences');
+    box = await Hive.openBox<dynamic>(name);
+    final snapshots = _ObservedUnreadSnapshots(HistoryStorage(directory.path));
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    await unread.observeRooms([unreadRoom(1)]);
+    Map snapshot() => box.values
+        .whereType<Map>()
+        .singleWhere((value) => value['version'] == 3);
+    final committed = snapshot();
+    final oversized = Message.fromJson({
+      ...unreadMessage(2).toJson(),
+      'text': 'x' * UnreadRoomSnapshots.maxSegmentBytes,
+    });
+    api.messages.insert(0, oversized);
+    await unread.observeRooms([unreadRoom(2)]);
+    expect(unread.hasUnread('r'), isTrue);
+    expect(unread.persistenceWarning('r'), contains('storage limit'));
+    expect(snapshot(), committed);
+
+    unread.dispose();
+    await box.close();
+    box = await Hive.openBox<dynamic>(name);
+    unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    await unread.observeRooms([]);
+    expect(unread.hasUnread('r'), isFalse);
+    expect(unread.persistenceWarning('r'), contains('last saved state'));
+    // The same server message now fits. An explicit retry can publish it.
+    api.messages[0] = Message.fromJson({
+      ...unreadMessage(2).toJson(),
+      'updated': DateTime.utc(2026, 11, 29, 0, 3).toIso8601String(),
+    });
+    await unread.retryPersistence('r');
+    expect(unread.hasUnread('r'), isTrue);
+    expect(unread.persistenceWarning('r'), isNull);
+    expect(snapshot()['revision'], isNot(committed['revision']));
+  });
+
+  test('unavailable native previews fall back only to the exact old version',
+      () async {
+    unread.dispose();
+    const uid = '11111111-1111-4111-8111-111111111111';
+    box = await Hive.openBox<dynamic>(
+        AccountStorage.namespace(uid, 'preferences'));
+    unread = LocalUnread(api: api, settings: box);
+    await unread.observeRooms([unreadRoom(1)]);
+    final earlier = unreadMessage(2);
+    api.messages.insert(0, earlier);
+    await unread.observeRooms([unreadRoom(2)]);
+    unread.dispose();
+
+    final snapshots = _ObservedUnreadSnapshots(HistoryStorage(directory.path));
+    void reopen() {
+      unread.dispose();
+      unread = LocalUnread(api: api, settings: box, snapshots: snapshots);
+    }
+
+    reopen();
+    api.messages.insert(0, unreadMessage(3, person: 'me'));
+    await unread.observeRooms([unreadRoom(3)]);
+    reopen();
+    await unread.observeRooms([]);
+    snapshots.unavailable = true;
+    expect(unread.hasUnread('r'), isTrue);
+    await unread.prepareUnreadMessages('r');
+    expect(unread.unreadMessages('r').single.text, earlier.text);
+
+    snapshots.unavailable = false;
+    api.messages[1] = Message.fromJson({
+      ...earlier.toJson(),
+      'text': 'edited preview',
+      'updated': DateTime.utc(2026, 11, 29, 0, 4).toIso8601String(),
+    });
+    await unread.observeRooms([unreadRoom(4)], force: true);
+    reopen();
+    await unread.observeRooms([]);
+    snapshots.unavailable = true;
+    await unread.prepareUnreadMessages('r');
+    expect(unread.hasUnread('r'), isTrue);
+    expect(unread.unreadMessages('r'), isEmpty);
+    unread.acknowledgeRendered('r', [earlier]);
+    expect(unread.hasUnread('r'), isTrue);
+
+    final header = box.values
+        .whereType<Map>()
+        .singleWhere((value) => value['version'] == 3);
+    snapshots.unavailable = false;
+    final key = box.keys.singleWhere((key) =>
+            key is String && key.startsWith(UnreadRoomSnapshots.metadataPrefix))
+        as String;
+    final detail = await snapshots.read(box.name, key, header);
+    snapshots.pendingRead = Completer<Map?>();
+    final pending = unread.prepareUnreadMessages('r');
+    app.currentAccountGeneration++;
+    snapshots.pendingRead!.complete(detail);
+    await pending;
+    expect(unread.hasUnread('r'), isFalse);
+    expect(unread.unreadMessages('r'), isEmpty);
   });
 
   test('saved unread cannot hydrate through another API client', () async {
@@ -328,6 +631,123 @@ void main() {
     await unread.observeRooms([unreadRoom(3)]);
     expect(unread.unreadMessages('r').map((m) => m.id).toList(),
         ['m2-other', 'm3-other']);
+    expect(box.containsKey('local-unread-v1:me'), isTrue);
+  });
+
+  test('unchanged forced unread verification does not append another snapshot',
+      () async {
+    await unread.observeRooms([unreadRoom(1)]);
+    final writes = <BoxEvent>[];
+    final subscription = box.watch().listen(writes.add);
+    addTearDown(subscription.cancel);
+    final requests = api.requests;
+    await unread.observeRooms([unreadRoom(1)], force: true);
+    expect(api.requests, greaterThan(requests));
+    expect(writes, isEmpty);
+  });
+
+  test('routine updates persist only the changed room across reopen', () async {
+    const secondRoom = 'second';
+    await unread.observeRooms([unreadRoom(1)]);
+    api.messages = [unreadMessage(1, room: secondRoom)];
+    await unread.observeRooms([unreadRoom(1, id: secondRoom)]);
+    final writes = <BoxEvent>[];
+    final subscription = box.watch().listen(writes.add);
+    addTearDown(subscription.cancel);
+
+    api.messages = [unreadMessage(2)];
+    await unread.observeRooms([unreadRoom(2)]);
+    expect(writes.map((event) => (event.value as Map)['roomId']), ['r']);
+    expect(storedRoom(secondRoom)['unread'], isEmpty);
+    expect(box.containsKey('local-unread-v1:me'), isFalse);
+
+    unread.dispose();
+    await subscription.cancel();
+    await box.close();
+    box = await Hive.openBox<dynamic>('settings');
+    unread = LocalUnread(api: api, settings: box);
+    await unread.observeRooms([]);
+    expect(unread.unreadMessages('r').map((m) => m.id), ['m2-other']);
+    expect(unread.hasUnread(secondRoom), isFalse);
+  });
+
+  test(
+      'legacy lookup leaves the snapshot intact and respects newer room records',
+      () async {
+    const legacyKey = 'local-unread-v1:me';
+    const secondRoom = 'second';
+    const thirdRoom = 'third';
+    final legacyRoom = {
+      'activity': unreadRoom(3).lastActivity,
+      'checked': unreadMessage(3).created!.microsecondsSinceEpoch,
+      'incoming': unreadMessage(3).created!.microsecondsSinceEpoch,
+      'read': unreadMessage(1).created!.microsecondsSinceEpoch,
+      'version': 2,
+      'unread': {
+        unreadMessage(3).id: unreadMessage(3).toJson(),
+      },
+    };
+    Map<String, dynamic> legacyFor(String room) => {
+          ...legacyRoom,
+          'unread': {
+            unreadMessage(3, room: room).id:
+                unreadMessage(3, room: room).toJson(),
+          }
+        };
+    await unread.observeRooms([unreadRoom(1)]);
+    await box.put(legacyKey, {
+      'r': legacyRoom,
+      secondRoom: legacyFor(secondRoom),
+      thirdRoom: legacyFor(thirdRoom),
+    });
+    await box.put('local-unread-v1:another-account', {'r': legacyRoom});
+
+    unread.dispose();
+    unread = LocalUnread(api: api, settings: box);
+    await unread.observeRooms([unreadRoom(1)]);
+    expect(unread.hasUnread('r'), isFalse,
+        reason: 'A room record takes precedence over an interrupted snapshot');
+    expect(box.values.whereType<Map>().map((room) => room['roomId']),
+        isNot(contains(secondRoom)));
+    expect(unread.hasUnread(secondRoom), isTrue);
+    api.messages = [unreadMessage(3, room: secondRoom)];
+    await unread.observeRooms([unreadRoom(3, id: secondRoom)]);
+    expect(storedRoom(secondRoom)['unread'], isNotEmpty);
+    expect(box.containsKey(legacyKey), isTrue,
+        reason: 'Unrequested rooms still depend on the aggregate snapshot');
+    expect(box.values.whereType<Map>().map((room) => room['roomId']),
+        isNot(contains(thirdRoom)));
+
+    unread.dispose();
+    await box.close();
+    box = await Hive.openBox<dynamic>('settings');
+    unread = LocalUnread(api: api, settings: box);
+    api.messages = [unreadMessage(1)];
+    await unread.observeRooms([unreadRoom(1)]);
+    expect(unread.hasUnread('r'), isFalse);
+    expect(unread.hasUnread(secondRoom), isTrue);
+    api.messages = [unreadMessage(3, room: thirdRoom)];
+    await unread.observeRooms([unreadRoom(3, id: thirdRoom)]);
+    expect(unread.hasUnread(thirdRoom), isTrue);
+    expect(storedRoom(thirdRoom)['unread'], isNotEmpty);
+    expect(box.containsKey(legacyKey), isTrue);
+    expect(box.containsKey('local-unread-v1:another-account'), isTrue);
+  });
+
+  test('a legacy unread lookup leaves the saved snapshot unchanged', () async {
+    const legacyKey = 'local-unread-v1:me';
+    final latest = unreadMessage(1).created!.microsecondsSinceEpoch;
+    final legacy = {
+      'r': {'checked': latest, 'incoming': latest, 'read': latest},
+      'unreadable': {'checked': 'invalid'},
+    };
+    await box.put(legacyKey, legacy);
+    await unread.observeRooms([]);
+
+    expect(unread.hasUnread('r'), isFalse);
+    expect(box.values.whereType<Map>().map((room) => room['roomId']),
+        isNot(contains('r')));
+    expect(box.get(legacyKey), legacy);
   });
 
   test('metadata changes do not request messages or manufacture unread',
@@ -406,8 +826,7 @@ void main() {
     expect(api.requests - initial, 10,
         reason: 'One observation has a finite request budget');
     expect(unread.hasUnread('r'), isFalse);
-    final saved = box.get('local-unread-v1:me') as Map;
-    expect((saved['r'] as Map)['checked'],
+    expect(storedRoom('r')['checked'],
         unreadMessage(1).created!.microsecondsSinceEpoch,
         reason:
             'Unscanned history must not be skipped by a newer complete watermark');
@@ -665,7 +1084,7 @@ void main() {
         () async {
       final room = unreadRoom(1);
       await unread.observeRooms([room]);
-      final baseline = box.get('local-unread-v1:me');
+      final baseline = storedRoom('r');
       api.response = () async {
         if (failure == 'request error') throw StateError('offline');
         if (failure == 'invalid items') return {'items': 'unverified'};
@@ -676,7 +1095,7 @@ void main() {
       await unread.observeRooms([room], force: true);
       expect(api.requests, 2, reason: 'Failure must not retry in a tight loop');
       expect(unread.hasUnread('r'), isFalse);
-      expect(box.get('local-unread-v1:me'), baseline,
+      expect(storedRoom('r'), baseline,
           reason: 'A failed forced observation must preserve read watermarks');
       api.response = null;
       api.messages = [unreadMessage(2)];

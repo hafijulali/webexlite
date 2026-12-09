@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -67,6 +68,45 @@ class _Api extends WebexApis {
   }
 }
 
+class _CacheRow extends MapBase<String, dynamic> {
+  _CacheRow(int id, this.onDecode) : data = room(id);
+
+  final Map<String, dynamic> data;
+  final VoidCallback onDecode;
+
+  @override
+  Iterable<String> get keys => data.keys;
+  @override
+  dynamic operator [](Object? key) {
+    if (key == 'title') onDecode();
+    return data[key];
+  }
+
+  @override
+  void operator []=(String key, dynamic value) =>
+      throw UnsupportedError('read only');
+  @override
+  void clear() => throw UnsupportedError('read only');
+  @override
+  dynamic remove(Object? key) => throw UnsupportedError('read only');
+}
+
+class _LegacyRoomsBox implements Box<dynamic> {
+  _LegacyRoomsBox(this.rows);
+  final List<Map<String, dynamic>> rows;
+  int listReads = 0;
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) {
+    if (key != 'rooms') return defaultValue;
+    listReads++;
+    return rows;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _Unread extends LocalUnread {
   _Unread(WebexApis api) : super(api: api);
   final ids = <String>{};
@@ -102,7 +142,9 @@ void main() {
   });
 
   Future<void> mount(WidgetTester tester,
-      {bool favorites = false, bool unreadOnly = false}) async {
+      {bool favorites = false,
+      bool unreadOnly = false,
+      ValueChanged<Room>? onRoomSelected}) async {
     bloc = RoomsBloc(webexApis: api)..add(const LoadRooms());
     await tester.pumpWidget(Provider<WebexApis?>.value(
       value: api,
@@ -115,8 +157,10 @@ void main() {
               body: SizedBox(
                 height: 350,
                 width: 350,
-                child:
-                    RoomsPage(favoritesOnly: favorites, unreadOnly: unreadOnly),
+                child: RoomsPage(
+                    favoritesOnly: favorites,
+                    unreadOnly: unreadOnly,
+                    onRoomSelected: onRoomSelected),
               ),
             ),
           ),
@@ -135,6 +179,70 @@ void main() {
     await tester.pump();
     await tester.pump();
   }
+
+  testWidgets('offline room models materialize on viewport and scroll demand',
+      (tester) async {
+    final decoded = <int>{};
+    final cache = _LegacyRoomsBox(
+        List.generate(80, (i) => _CacheRow(i, () => decoded.add(i))));
+    app.roomsDatabase = cache;
+    api.firstPage = {'message': 'offline'};
+
+    await mount(tester);
+    expect(cache.listReads, 1);
+    expect(find.text('Space 0'), findsOneWidget);
+    expect(decoded, contains(0));
+    expect(decoded.length, lessThan(10));
+    expect(decoded, isNot(contains(50)));
+    expect(api.cursors, isEmpty);
+
+    final initial = decoded.length;
+    await tester.drag(find.byType(ListView), const Offset(0, -650));
+    await tester.pumpAndSettle();
+    expect(decoded.length, greaterThan(initial));
+    expect(decoded, isNot(contains(50)));
+    expect(cache.listReads, 1);
+    expect(api.cursors, isEmpty);
+  });
+
+  testWidgets('offline unread filter can surface any saved room',
+      (tester) async {
+    final decoded = <int>{};
+    app.roomsDatabase = _LegacyRoomsBox(
+        List.generate(80, (i) => _CacheRow(i, () => decoded.add(i))));
+    api.firstPage = {'message': 'offline'};
+    unread.setUnread('room-79', true);
+
+    Room? opened;
+    await mount(tester,
+        unreadOnly: true, onRoomSelected: (room) => opened = room);
+    expect(find.text('Space 79'), findsOneWidget);
+    await tester.tap(find.text('Space 79'));
+    expect(opened?.id, 'room-79');
+    expect(decoded, {79});
+    expect(api.cursors, isEmpty);
+  });
+
+  test('a captured cache row cannot decode after account generation changes',
+      () async {
+    final decoded = <int>{};
+    app.roomsDatabase = _LegacyRoomsBox([_CacheRow(0, () => decoded.add(0))]);
+    api.firstPage = {'message': 'offline'};
+    bloc = RoomsBloc(webexApis: api);
+    final loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    final cached = await loaded as RoomsLoaded;
+    final row = cached.roomRows.single;
+    expect(decoded, isEmpty);
+    final previous = app.currentAccountGeneration;
+    try {
+      app.currentAccountGeneration++;
+      expect(row.room, isNull);
+      expect(decoded, isEmpty);
+    } finally {
+      app.currentAccountGeneration = previous;
+    }
+  });
 
   testWidgets('scroll prefetches once and stops at the last page',
       (tester) async {
@@ -257,6 +365,9 @@ void main() {
             section, Room.fromJson({...room(0), 'title': 'Stale saved title'}),
             included: true);
       });
+      app.roomsDatabase = _LegacyRoomsBox([
+        {...room(90), 'title': null},
+      ]);
       unread.ids.addAll(['room-90', 'room-91', 'room-0']);
       await mount(tester, unreadOnly: true);
       expect(find.text('Space 90'), findsOneWidget);
@@ -325,6 +436,10 @@ void main() {
       expect(cached.hasMore, isFalse);
       await refreshed;
       expect(api.loads, 3);
+      expect((bloc.state as RoomsLoaded).rooms, hasLength(40),
+          reason:
+              'A partial refreshed page cannot discard cached later pages.');
+      expect(app.roomsDatabase!.get('rooms') as List, hasLength(40));
     } finally {
       await Hive.close();
       app.roomsDatabase = null;
@@ -355,6 +470,68 @@ void main() {
     expect((bloc.state as RoomsLoaded).rooms, hasLength(10));
   });
 
+  test('partial refresh merges old pages and pagination updates cached rows',
+      () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream
+        .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isLoadingMore &&
+        state.rooms.length == 40);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = {
+      'items': [
+        room(99),
+        {...room(0), 'title': 'Updated Space 0'}
+      ],
+      'nextLink': 'refreshed-next',
+    };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.rooms.first.id == 'room-99');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    var state = bloc.state as RoomsLoaded;
+    expect(state.rooms, hasLength(41));
+    expect(state.rooms[1].title, 'Updated Space 0');
+    expect(state.rooms.any((room) => room.id == 'room-39'), isTrue);
+    expect(state.nextLink, 'refreshed-next');
+    api.nextPage = (_) async => {
+          'items': [
+            {...room(20), 'title': 'Updated Space 20'},
+            room(100)
+          ],
+          'nextLink': 'refreshed-last',
+        };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isLoadingMore &&
+        state.rooms.any((room) => room.id == 'room-100'));
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    state = bloc.state as RoomsLoaded;
+    expect(state.rooms, hasLength(42));
+    expect(state.rooms.singleWhere((room) => room.id == 'room-20').title,
+        'Updated Space 20');
+    expect(state.hasMore, isTrue);
+    api.nextPage = (_) async => {'items': <Map<String, dynamic>>[]};
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    state = bloc.state as RoomsLoaded;
+    expect(state.rooms.map((room) => room.id).toSet(),
+        {'room-99', 'room-0', 'room-20', 'room-100'},
+        reason:
+            'A completed server traversal can finally retire stale cache rows.');
+    expect(state.hasMore, isFalse);
+  });
+
   test('advancing duplicate pages are followed but cursor cycles stop',
       () async {
     bloc = RoomsBloc(webexApis: api);
@@ -372,5 +549,102 @@ void main() {
     expect(api.cursors, ['next-page', 'another-page']);
     expect((bloc.state as RoomsLoaded).rooms, hasLength(20));
     expect((bloc.state as RoomsLoaded).hasMore, isFalse);
+  });
+
+  test('malformed terminal page cannot retire cached rooms', () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = page(0, 1, next: 'new-page');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.nextLink == 'new-page');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => {
+          'items': [42]
+        };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(40));
+  });
+
+  test('malformed continuation cannot pollute a terminal retry', () async {
+    app.roomsDatabase = _LegacyRoomsBox([room(90), room(91)]);
+    api.firstPage = page(0, 1, next: 'next-page');
+    bloc = RoomsBloc(webexApis: api);
+    var next = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isRefreshing && state.hasMore);
+    bloc.add(const LoadRooms());
+    await next;
+
+    api.nextPage = (_) async => {
+          'items': [room(90)],
+          'nextLink': 12
+        };
+    next = bloc.stream.firstWhere(
+        (state) => state is RoomsLoaded && state.paginationError != null);
+    bloc.add(const LoadMoreRooms());
+    await next;
+
+    api.nextPage = (_) async => page(1, 1);
+    next = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    final finalPage = await next as RoomsLoaded;
+    expect(finalPage.roomRows.map((row) => row.id), ['room-0', 'room-1']);
+  });
+
+  test('failed first page cannot authorize pruning from cached cursor',
+      () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    api.firstPage = {'message': 'temporarily unavailable'};
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.refreshError != null);
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => page(20, 1);
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(21));
+  });
+
+  test('cursor cycle retains cached-only tail after partial refresh', () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = page(0, 1, next: 'cycle');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.nextLink == 'cycle');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => page(0, 1, next: 'cycle');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(40));
   });
 }

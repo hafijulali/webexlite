@@ -19,6 +19,7 @@ mixin SettingConstants on BaseSettingConstants {
   String tokenSettingsKey = 'Token';
   String maxItemsSettingsKey = 'MaxItems';
   String cacheExpiryTimeSettingsKey = 'CacheExpiryTime';
+  String expandMessageThreadsSettingsKey = 'ExpandMessageThreads';
   String peopleDatabaseFileName = 'people';
   String searchDatabaseFileName = 'search';
   String currentUserDatabaseFileName = 'currentUser';

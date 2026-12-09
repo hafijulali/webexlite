@@ -1,3 +1,4 @@
+import '../../../core/services/history_snapshot_pages.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:packer/utils/date_time_utils.dart';
@@ -34,10 +35,19 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
       _isLoading = _meeting == null;
       _error = null;
     });
+    final webexApis = context.read<WebexApis>();
+    final cache = meetingsHistory;
+    final generation = currentAccountGeneration;
+    bool current() =>
+        mounted &&
+        generation == currentAccountGeneration &&
+        identical(webexApis, context.read<WebexApis>()) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery;
     // First try to load from cache
     try {
-      final cachedMeeting =
-          meetingsDatabase?.get('meeting_${widget.meetingId}');
+      final cachedMeeting = await cache?.read('meeting_${widget.meetingId}');
+      if (!current()) return;
       if (cachedMeeting != null) {
         setState(() {
           _meeting = Meeting.fromJson(Map<String, dynamic>.from(cachedMeeting));
@@ -48,16 +58,22 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
       logger?.debug('No cached meeting found: $e', source: 'MeetingInfoPage');
     }
 
-    // Then fetch from API
+    // Paint the selected meeting or its loading state before refreshing it.
+    if (!current()) return;
+    await afterHistoryFrame();
+    if (!current()) return;
     try {
-      final webexApis = context.read<WebexApis>();
       final response = await webexApis.getMeeting(widget.meetingId);
-      if (!mounted) return;
+      if (!current()) return;
       if (response['id'] != null) {
         final meeting = Meeting.fromJson(response);
         // Cache the meeting details
-        await meetingsDatabase?.put('meeting_${widget.meetingId}', response);
-        if (!mounted) return;
+        try {
+          await cache?.putAll({'meeting_${widget.meetingId}': response});
+        } catch (_) {
+          // Local history can be unavailable independently of meeting details.
+        }
+        if (!current()) return;
         setState(() {
           _meeting = meeting;
           _isLoading = false;
@@ -66,7 +82,7 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
         throw const FormatException('Missing meeting details');
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
       // If we had cached data, show it with error indicator
       if (_meeting != null) {
         setState(() {

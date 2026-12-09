@@ -255,6 +255,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           tag="v$APP_VERSION"
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
@@ -279,13 +280,52 @@ jobs:
             # Only tolerate create failure when that release now exists.
             gh release create "$tag" --target "$GITHUB_SHA" \
               --title "$APP_NAME $APP_VERSION" \
-              --notes 'Packages are uploaded independently as each platform succeeds. Desktop archives include runtime libraries and data. The iOS app is unsigned and requires Apple signing/provisioning before installation. The macOS package is unsigned and requires Apple signing/provisioning for credential Keychain access; it is not production-ready for sign-in and is not notarized. The web archive contains public configuration only; production OAuth requires a server-side token exchange, which is not provided by this static bundle. CPU names: arm64, armv7, x64, universal (Apple Silicon and Intel), any (web).' \
+              --notes '' \
               || gh release view "$tag" >/dev/null
           fi
           # Keep existing tags fixed. Refresh only the same revision or a
           # descendant, never an unrelated history or a rollback.
           relation=$(gh api "repos/$GH_REPO/compare/$tag...$GITHUB_SHA" --jq '.status')
           [[ "$relation" == identical || "$relation" == ahead ]] || { echo 'Release tag is not an ancestor of this build'; exit 1; }
+          # The fixed tag alone cannot fence an older same-version rerun after
+          # this platform has published a descendant. Keep a platform-local
+          # monotonic reservation, protected by the existing concurrency group.
+          # Historical workflow definitions do not use this guard and can still
+          # bypass the reservation protocol when rerun with release-write access.
+          source_asset="${APP_NAME}-${APP_VERSION}-${PLATFORM}-source.sha"
+          source_path="$RUNNER_TEMP/$source_asset"
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          has_source=false
+          has_packages=false
+          while IFS= read -r asset; do
+            if [[ "$asset" == "$source_asset" ]]; then
+              has_source=true
+            elif [[ "$asset" == "${APP_NAME}-${APP_VERSION}-${PLATFORM}-"* ]]; then
+              has_packages=true
+            fi
+          done <<< "$assets"
+          if [[ "$has_source" == true ]]; then
+            if ! gh release download "$tag" --pattern "$source_asset" --output "$source_path"; then
+              echo 'Cannot read platform source provenance; no packages were changed.'; exit 1
+            fi
+            previous_source=$(cat "$source_path")
+            [[ "$previous_source" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid platform source provenance; verify and explicitly repair it before publishing.'; exit 1; }
+            if ! source_relation=$(gh api "repos/$GH_REPO/compare/$previous_source...$GITHUB_SHA" --jq '.status'); then
+              echo 'Cannot verify platform source ancestry; no packages were changed.'; exit 1
+            fi
+            [[ "$source_relation" == identical || "$source_relation" == ahead ]] || { echo 'Refusing platform rollback or divergent source; use the reserved source or a descendant.'; exit 1; }
+          elif [[ "$has_packages" == true ]]; then
+            echo 'Existing platform packages have unknown provenance. Verify their source and explicitly seed platform source provenance before publishing.'; exit 1
+          fi
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid build source SHA'; exit 1; }
+          # Reserve BEFORE packages: interruption may leave mixed/older assets,
+          # but fences older sources in jobs using this guarded publisher.
+          # gh --clobber can remove the marker before a failed upload; existing
+          # packages without a marker deliberately require verified repair.
+          printf '%s\n' "$GITHUB_SHA" > "$source_path"
+          if ! gh release upload "$tag" "$source_path" --clobber; then
+            echo 'Platform source reservation failed; no packages were changed. Verify provenance before retrying if the marker is missing.'; exit 1
+          fi
           gh release upload "$tag" dist/* --clobber
 
       - name: Upload build diagnostics

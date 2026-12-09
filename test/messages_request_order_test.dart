@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/message_history_pages.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
@@ -123,7 +124,11 @@ void main() {
                       state.messages.map((message) => message.text).toList(),
                   'messages',
                   ['Newest']));
-          expect((app.messagesDatabase!.get('room') as List).single['text'],
+          expect(
+              (await MessageHistoryPages(app.messagesHistory)
+                      .readPage(MessageHistoryPages.headKey('room')))!
+                  .rows
+                  .single['text'],
               'Newest');
         } finally {
           if (!release.isCompleted) release.complete();

@@ -17,15 +17,6 @@ import 'bloc/rooms_bloc.dart';
 import 'bloc/rooms_event.dart';
 import 'bloc/rooms_state.dart';
 
-Iterable<Room> _savedFavorites() sync* {
-  for (final value in favoritesDatabase?.values ?? const <dynamic>[]) {
-    if (value is! Map) continue;
-    try {
-      yield Room.fromJson(Map<String, dynamic>.from(value));
-    } catch (_) {/* Ignore an unreadable saved entry, not the whole list. */}
-  }
-}
-
 class RoomsPage extends StatefulWidget {
   const RoomsPage(
       {super.key,
@@ -84,7 +75,12 @@ class _RoomsPageState extends State<RoomsPage> {
             ? active.account.userId
             : null);
     if (_notificationAccountId != null || api == null) return;
-    unawaited(messageNotifications.identify(api).then((id) {
+    unawaited(() async {
+      await _bloc.initialNetworkReady;
+      if (!mounted ||
+          generation != _identityGeneration ||
+          !identical(context.read<WebexApis?>(), api)) return;
+      final id = await messageNotifications.identify(api);
       if (!mounted ||
           generation != _identityGeneration ||
           !identical(_identityApi, api) ||
@@ -92,7 +88,7 @@ class _RoomsPageState extends State<RoomsPage> {
         return;
       }
       setState(() => _notificationAccountId = id);
-    }));
+    }());
   }
 
   bool _isCurrentNotificationAccount(String id) =>
@@ -154,16 +150,19 @@ class _RoomsPageState extends State<RoomsPage> {
         _schedulePagination();
         return false;
       },
-      child: _RoomsList(
-        onRoomSelected: widget.onRoomSelected,
-        selectedRoomId: widget.selectedRoomId,
-        favoritesOnly: widget.favoritesOnly,
-        unreadOnly: widget.unreadOnly,
-        sectionId: widget.sectionId,
-        scrollController: _scrollController,
-        notificationPreferences: _notificationPreferences,
-        notificationAccountId: _notificationAccountId,
-        isCurrentNotificationAccount: _isCurrentNotificationAccount,
+      child: RefreshIndicator(
+        onRefresh: _bloc.refresh,
+        child: _RoomsList(
+          onRoomSelected: widget.onRoomSelected,
+          selectedRoomId: widget.selectedRoomId,
+          favoritesOnly: widget.favoritesOnly,
+          unreadOnly: widget.unreadOnly,
+          sectionId: widget.sectionId,
+          scrollController: _scrollController,
+          notificationPreferences: _notificationPreferences,
+          notificationAccountId: _notificationAccountId,
+          isCurrentNotificationAccount: _isCurrentNotificationAccount,
+        ),
       ),
     );
   }
@@ -277,9 +276,18 @@ class _RoomsList extends StatelessWidget {
 
   void _contextMenu(
       BuildContext context, Room room, LongPressStartDetails details) {
-    final favorite = favoritesDatabase?.containsKey(room.id) ?? false;
+    final favorites = favoritesDatabase;
+    final favorite =
+        favorites?.isOpen == true && favorites!.containsKey(room.id);
+    final generation = currentAccountGeneration;
     final sections = ChatSections.capture();
     final api = context.read<WebexApis?>();
+    bool currentFavoriteContext() =>
+        context.mounted &&
+        generation == currentAccountGeneration &&
+        identical(api, context.read<WebexApis?>()) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery;
     bool currentSectionContext() =>
         context.mounted &&
         sections.isCurrent &&
@@ -367,11 +375,27 @@ class _RoomsList extends StatelessWidget {
                         ? 'Remove from Favorites'
                         : 'Add to Favorites')),
               ]),
-              onTap: () {
-                if (favorite) {
-                  favoritesDatabase?.delete(room.id);
-                } else {
-                  favoritesDatabase?.put(room.id, room.toJson());
+              onTap: () async {
+                if (!currentFavoriteContext()) return;
+                try {
+                  if (api == null ||
+                      favorites == null ||
+                      !favorites.isOpen ||
+                      !identical(favorites, favoritesDatabase)) {
+                    throw StateError('Favorite storage is unavailable');
+                  }
+                  if (favorite) {
+                    await favorites.delete(room.id);
+                  } else {
+                    await favorites.put(room.id, room.toJson());
+                  }
+                  await favorites.flush();
+                } catch (_) {
+                  if (currentFavoriteContext()) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text(
+                            'Could not save favorite. Please try again.')));
+                  }
                 }
               }),
           PopupMenuItem<void>(
@@ -383,6 +407,31 @@ class _RoomsList extends StatelessWidget {
               ]),
               onTap: () => bloc.add(BlockRoom(room.id))),
         ]);
+  }
+
+  Iterable<InboxRoomRow> _savedRows(
+      Iterable<dynamic> values, bool Function() isCurrent) sync* {
+    for (final raw in values) {
+      if (raw is! Map) continue;
+      final id = raw['id'];
+      if (id is! String) continue;
+      final activity = raw['lastActivity'];
+      yield InboxRoomRow.cached(
+          id, activity is String ? activity : null, raw, isCurrent);
+    }
+  }
+
+  Iterable<InboxRoomRow> _favoriteRows() {
+    final box = favoritesDatabase;
+    if (box == null) return const [];
+    final generation = currentAccountGeneration;
+    return _savedRows(
+        box.values,
+        () =>
+            generation == currentAccountGeneration &&
+            identical(box, favoritesDatabase) &&
+            !databaseRestoreInProgress.value &&
+            !databaseRestoreNeedsRecovery);
   }
 
   @override
@@ -407,6 +456,7 @@ class _RoomsList extends StatelessWidget {
           }
           if (state is! RoomsLoaded) return const SizedBox.shrink();
           final unread = context.read<LocalUnread?>();
+          final generation = currentAccountGeneration;
           return ListenableBuilder(
             listenable: Listenable.merge([
               if (unread != null) unread,
@@ -417,30 +467,43 @@ class _RoomsList extends StatelessWidget {
                 accountPreferencesDatabase!.listenable(),
             ]),
             builder: (context, _) {
-              final sections = ChatSections.capture().sections;
+              final sectionStore = ChatSections.capture();
+              final sections = sectionId != null || unreadOnly
+                  ? sectionStore.sections
+                  : const <ChatSection>[];
               final selected = sections
                   .where((section) => section.id == sectionId)
                   .firstOrNull;
+              bool currentSection() =>
+                  sectionStore.isCurrent && !databaseRestoreNeedsRecovery;
               final source = sectionId != null
-                  ? selected?.rooms ?? <Room>[]
+                  ? _savedRows(selected?.roomValues ?? const [], currentSection)
                   : favoritesOnly
-                      ? _savedFavorites()
+                      ? _favoriteRows()
                       : [
-                          ...state.rooms,
+                          ...state.roomRows,
                           if (unreadOnly) ...[
-                            ..._savedFavorites(),
-                            ...sections.expand((section) => section.rooms),
+                            ..._favoriteRows(),
+                            ..._savedRows(
+                                sections
+                                    .expand((section) => section.roomValues),
+                                currentSection),
                           ],
                         ];
-              final seen = <String>{};
               final hasMore =
                   sectionId == null && !favoritesOnly && state.hasMore;
-              final rooms = source
-                  .where((room) =>
-                      seen.add(room.id) &&
-                      (!unreadOnly || (unread?.hasUnread(room.id) ?? false)) &&
-                      !(blockDatabase?.containsKey(room.id) ?? false))
-                  .toList();
+              final candidates = <String, List<InboxRoomRow>>{};
+              for (final row in source) {
+                final existing = candidates[row.id];
+                if (existing != null) {
+                  existing.add(row);
+                } else if ((!unreadOnly ||
+                        (unread?.hasUnread(row.id) ?? false)) &&
+                    !(blockDatabase?.containsKey(row.id) ?? false)) {
+                  candidates[row.id] = [row];
+                }
+              }
+              final rooms = candidates.values.toList(growable: false);
               if (rooms.isEmpty && !hasMore) {
                 return _empty(
                     context,
@@ -466,7 +529,9 @@ class _RoomsList extends StatelessWidget {
               }
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),
+                cacheExtent: 0,
                 controller: scrollController,
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
                 itemCount: rooms.length + (hasMore ? 1 : 0),
                 itemBuilder: (context, index) {
@@ -496,108 +561,154 @@ class _RoomsList extends StatelessWidget {
                                     : null,
                               ));
                   }
-                  final room = rooms[index];
-                  final scheme = Theme.of(context).colorScheme;
-                  final selected = room.id == selectedRoomId;
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Material(
-                      color: selected
-                          ? scheme.primaryContainer
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(11),
-                      child: InkWell(
-                        key: ValueKey('room-${room.id}'),
+                  return _buildCandidate(context, rooms[index], 0, (room, row) {
+                    final hasUnread = unread?.hasUnread(room.id) ?? false;
+                    final unreadWarning = unread?.persistenceWarning(room.id);
+                    final scheme = Theme.of(context).colorScheme;
+                    final selected = room.id == selectedRoomId;
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Material(
+                        color: selected
+                            ? scheme.primaryContainer
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(11),
-                        onTap: () => _openRoom(context, room),
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onLongPressStart: (details) =>
-                              _contextMenu(context, room, details),
-                          onSecondaryTapDown: (details) => _contextMenu(
-                              context,
-                              room,
-                              LongPressStartDetails(
-                                  globalPosition: details.globalPosition,
-                                  localPosition: details.localPosition)),
-                          child: Semantics(
-                            selected: selected,
-                            button: true,
-                            child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 12, vertical: 14),
-                                child: Row(children: [
-                                  Container(
-                                      width: 42,
-                                      height: 42,
-                                      decoration: BoxDecoration(
-                                          color: scheme.primaryContainer,
-                                          borderRadius:
-                                              BorderRadius.circular(14)),
-                                      alignment: Alignment.center,
-                                      child: Icon(
-                                          room.type == 'direct'
-                                              ? Icons.person_outline
-                                              : Icons.group_outlined,
-                                          color: scheme.primary,
-                                          size: 22)),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                      child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                        Text(room.title,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodyMedium
-                                                ?.copyWith(
-                                                    fontWeight:
-                                                        FontWeight.w600)),
-                                        const SizedBox(height: 5),
-                                        Text(
-                                            room.description
-                                                        ?.trim()
-                                                        .isNotEmpty ==
-                                                    true
-                                                ? room.description!
-                                                : (room.type == 'direct'
-                                                    ? 'Direct message'
-                                                    : 'Space'),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodySmall
-                                                ?.copyWith(
-                                                    color: scheme
-                                                        .onSurfaceVariant)),
-                                      ])),
-                                  if (unread?.hasUnread(room.id) ?? false)
-                                    Padding(
-                                      padding: const EdgeInsets.only(left: 10),
-                                      child: Semantics(
-                                        container: true,
-                                        label: 'Unread messages',
-                                        child: Container(
-                                          key: ValueKey('unread-${room.id}'),
-                                          width: 8,
-                                          height: 8,
-                                          decoration: BoxDecoration(
-                                            shape: BoxShape.circle,
+                        child: InkWell(
+                          key: ValueKey('room-${room.id}'),
+                          borderRadius: BorderRadius.circular(11),
+                          onTap: () => _withFullRoom(context, row, room,
+                              (full) => _openRoom(context, full)),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onLongPressStart: (details) => _withFullRoom(
+                                context,
+                                row,
+                                room,
+                                (full) => _contextMenu(context, full, details)),
+                            onSecondaryTapDown: (details) => _withFullRoom(
+                                context,
+                                row,
+                                room,
+                                (full) => _contextMenu(
+                                    context,
+                                    full,
+                                    LongPressStartDetails(
+                                        globalPosition: details.globalPosition,
+                                        localPosition: details.localPosition))),
+                            child: Semantics(
+                              selected: selected,
+                              button: true,
+                              child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 14),
+                                  child: Row(children: [
+                                    Container(
+                                        width: 42,
+                                        height: 42,
+                                        decoration: BoxDecoration(
+                                            color: scheme.primaryContainer,
+                                            borderRadius:
+                                                BorderRadius.circular(14)),
+                                        alignment: Alignment.center,
+                                        child: Icon(
+                                            room.type == 'direct'
+                                                ? Icons.person_outline
+                                                : Icons.group_outlined,
                                             color: scheme.primary,
+                                            size: 22)),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                        child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                          Text(room.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodyMedium
+                                                  ?.copyWith(
+                                                      fontWeight:
+                                                          FontWeight.w600)),
+                                          const SizedBox(height: 5),
+                                          Text(
+                                              room.description
+                                                          ?.trim()
+                                                          .isNotEmpty ==
+                                                      true
+                                                  ? room.description!
+                                                  : (room.type == 'direct'
+                                                      ? 'Direct message'
+                                                      : 'Space'),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                      color: scheme
+                                                          .onSurfaceVariant)),
+                                        ])),
+                                    if (unreadWarning != null)
+                                      Padding(
+                                        padding: const EdgeInsets.only(left: 8),
+                                        child: Tooltip(
+                                          message: unreadWarning,
+                                          child: Icon(
+                                              Icons.warning_amber_rounded,
+                                              size: 18,
+                                              color: scheme.error),
+                                        ),
+                                      ),
+                                    if (hasUnread)
+                                      Padding(
+                                        padding:
+                                            const EdgeInsets.only(left: 10),
+                                        child: Semantics(
+                                          container: true,
+                                          label: 'Unread messages',
+                                          child: Container(
+                                            key: ValueKey('unread-${room.id}'),
+                                            width: 8,
+                                            height: 8,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: scheme.primary,
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                ])),
+                                    if (unread != null &&
+                                        unreadOnly &&
+                                        hasUnread)
+                                      Semantics(
+                                        container: true,
+                                        child: IconButton(
+                                          tooltip: 'Mark as read',
+                                          icon: const Icon(
+                                              Icons.mark_chat_read_outlined),
+                                          onPressed: () {
+                                            if (!context.mounted ||
+                                                generation !=
+                                                    currentAccountGeneration ||
+                                                !identical(
+                                                    unread,
+                                                    context.read<
+                                                        LocalUnread?>())) {
+                                              return;
+                                            }
+                                            unread.markRoomRead(room.id);
+                                          },
+                                        ),
+                                      ),
+                                  ])),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  );
+                    );
+                  });
                 },
               );
             },
@@ -605,25 +716,72 @@ class _RoomsList extends StatelessWidget {
         },
       );
 
+  Widget _buildCandidate(BuildContext context, List<InboxRoomRow> candidates,
+      int index, Widget Function(Room room, InboxRoomRow row) build) {
+    if (index >= candidates.length) return const SizedBox.shrink();
+    final row = candidates[index];
+    if (!row.needsSummary) {
+      final room = row.room;
+      return room == null
+          ? _buildCandidate(context, candidates, index + 1, build)
+          : build(room, row);
+    }
+    return FutureBuilder<Room?>(
+      future: context.read<RoomsBloc>().requestVisibleRow(row),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const SizedBox(height: 74);
+        }
+        final room = snapshot.data;
+        return room == null
+            ? _buildCandidate(context, candidates, index + 1, build)
+            : build(room, row);
+      },
+    );
+  }
+
+  Future<void> _withFullRoom(BuildContext context, InboxRoomRow row,
+      Room visible, void Function(Room room) action) async {
+    final generation = currentAccountGeneration;
+    final full = row.needsSummary ? await row.openRoom() : visible;
+    if (full == null ||
+        !context.mounted ||
+        generation != currentAccountGeneration ||
+        databaseRestoreInProgress.value ||
+        databaseRestoreNeedsRecovery) return;
+    action(full);
+  }
+
   Widget _empty(
           BuildContext context, IconData icon, String title, String message,
           {Widget? action}) =>
-      Center(
-          child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Icon(icon,
-              size: 32, color: Theme.of(context).colorScheme.onSurfaceVariant),
-          const SizedBox(height: 14),
-          Text(title,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Text(message,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          if (action != null) ...[const SizedBox(height: 12), action],
-        ]),
-      ));
+      CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(icon,
+                      size: 32,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  const SizedBox(height: 14),
+                  Text(title,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Text(message,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          color:
+                              Theme.of(context).colorScheme.onSurfaceVariant)),
+                  if (action != null) ...[const SizedBox(height: 12), action],
+                ]),
+              ),
+            ),
+          ),
+        ],
+      );
 }

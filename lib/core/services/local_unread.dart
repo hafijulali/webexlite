@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:cryptography/dart.dart' show DartSha256;
+import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/routes/messages/model.dart';
@@ -14,13 +17,18 @@ import '../../init.dart'
         databaseRestoreInProgress,
         databaseRestoreNeedsRecovery;
 import 'mercury_events.dart';
+import 'unread_room_snapshots.dart';
 
 /// Local exact message-version reads. Never writes Webex read receipts.
 /// Room activity invalidates a snapshot; only verified messages establish unread.
 class LocalUnread extends ChangeNotifier {
-  LocalUnread({required WebexApis api, Box<dynamic>? settings})
+  LocalUnread(
+      {required WebexApis api,
+      Box<dynamic>? settings,
+      UnreadRoomSnapshots? snapshots})
       : _api = api,
         _settings = settings,
+        _snapshots = snapshots,
         _generation = currentAccountGeneration {
     final coordinator = accountCoordinator;
     final owner = coordinator?.currentContext;
@@ -33,7 +41,6 @@ class LocalUnread extends ChangeNotifier {
         owner.account.userId.trim().isNotEmpty &&
         _active) {
       _personId = owner.account.userId;
-      _restore();
       _identity = Future.value();
     }
     try {
@@ -45,10 +52,17 @@ class LocalUnread extends ChangeNotifier {
 
   final WebexApis _api;
   final Box<dynamic>? _settings;
+  final UnreadRoomSnapshots? _snapshots;
+  final _detailReads = <String, Future<void>>{};
+  final _unsaved = <String, String>{};
+  final _retrying = <String>{};
   final int _generation;
   final WebexApis? _publishedApi = activeWebexApi.value;
   final _rooms = <String, _RoomRead>{};
-  final _pending = <String, Room>{};
+  final _missingRooms = <String>{};
+  Map? _legacySnapshot;
+  bool _lookedUpLegacy = false;
+  final _pending = <String, ({String id, String? lastActivity})>{};
   final _sessionVerified = <String>{};
   final _forced = <String>{};
   Future<void>? _identity;
@@ -67,22 +81,170 @@ class LocalUnread extends ChangeNotifier {
       (_publishedApi == null || identical(_publishedApi, _api)) &&
       !databaseRestoreInProgress.value &&
       !databaseRestoreNeedsRecovery;
-  String get _key => 'local-unread-v1:$_personId';
+  String get _legacyKey => 'local-unread-v1:$_personId';
+  late final String _roomKeyPrefix =
+      'local-unread-v2:${_encodeId(_personId!)}:';
+
+  // Hive limits string keys to 255 bytes. Webex IDs may already be encoded.
+  static String _encodeId(String id) =>
+      base64UrlEncode(const DartSha256().hashSync(utf8.encode(id)).bytes);
+
+  String _roomKey(String roomId) => '$_roomKeyPrefix${_encodeId(roomId)}';
+
+  String _metadataKey(String roomId) =>
+      '${UnreadRoomSnapshots.metadataPrefix}${_encodeId(_personId!)}:${_encodeId(roomId)}';
+
+  String _warningKey(String roomId) =>
+      'local-unread-unsaved-v1:${_encodeId(_personId!)}:${_encodeId(roomId)}';
+
+  String? persistenceWarning(String roomId) {
+    if (_snapshots == null || !_active || _personId == null) return null;
+    try {
+      final issue = _unsaved[roomId] ?? _settings?.get(_warningKey(roomId));
+      return switch (issue) {
+        'limit' => 'Unread changes exceed the local storage limit. '
+            'Reopening may show the last saved state.',
+        'unavailable' => 'Unread changes could not be saved. '
+            'Reopening may show the last saved state.',
+        _ => null,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> retryPersistence(String roomId) async {
+    if (persistenceWarning(roomId) == null || !_retrying.add(roomId)) return;
+    try {
+      if (_unsaved.containsKey(roomId)) {
+        await _persist(roomId);
+      } else {
+        await observeRoomActivity(
+            [(id: roomId, lastActivity: _room(roomId)?.activity)],
+            force: true);
+      }
+    } finally {
+      _retrying.remove(roomId);
+    }
+  }
+
+  Map? _savedHeader(String roomId) {
+    if (_snapshots == null || !_active || _personId == null) return null;
+    try {
+      final raw = _settings?.get(_metadataKey(roomId));
+      return UnreadRoomSnapshots.isHeader(raw, roomId) ? raw as Map : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   bool hasUnread(String roomId) {
     if (!_active || _personId == null) return false;
-    final room = _rooms[roomId];
-    return room != null && room.unread.isNotEmpty;
+    final cached = _rooms[roomId];
+    if (cached != null) return cached.hasUnread;
+    final header = _savedHeader(roomId);
+    if (header != null) {
+      return _room(roomId, header: header)?.hasUnread ??
+          (header['hasUnread'] == true);
+    }
+    return _room(roomId)?.hasUnread ?? false;
   }
 
   List<Message> unreadMessages(String roomId) {
     if (!_active || _personId == null) return const [];
-    final messages = _rooms[roomId]?.unread.values.toList() ?? <Message>[];
+    final targets = _room(roomId)?.unread;
+    if (targets == null || targets.isEmpty) return const [];
+    final messages = <Message>[];
+    targets.removeWhere((_, target) {
+      if (!target.hasPayload) return false;
+      final message = target.message;
+      if (message == null) return true;
+      messages.add(message);
+      return false;
+    });
     messages.sort((a, b) {
       final comparison = _version(a).compareTo(_version(b));
       return comparison != 0 ? comparison : a.id.compareTo(b.id);
     });
     return List.unmodifiable(messages);
+  }
+
+  /// Ordered version references. A preview model is decoded when a list row
+  /// requests that entry, after the selected room's payload is loaded.
+  Iterable<Message?> unreadPreviews(String roomId) {
+    final targets = _room(roomId)?.unread;
+    if (targets == null) return const [];
+    final order = targets.entries
+        .where((entry) => entry.value.hasPayload)
+        .toList(growable: false)
+      ..sort((a, b) {
+        final version = a.value.version.compareTo(b.value.version);
+        return version != 0 ? version : a.key.compareTo(b.key);
+      });
+    return order.map((entry) => entry.value.message);
+  }
+
+  /// Load previews only when the unread picker requests this room.
+  Future<void> prepareUnreadMessages(String roomId) async {
+    final room = _room(roomId);
+    if (room != null) await _readDetails(roomId, room);
+  }
+
+  Future<void> _readDetails(String roomId, _RoomRead room) async {
+    final snapshots = _snapshots;
+    final settings = _settings;
+    if (snapshots == null ||
+        settings == null ||
+        !_active ||
+        !room.unread.values.any((target) => !target.hasPayload)) return;
+    final running = _detailReads[roomId];
+    if (running != null) {
+      await running;
+      return;
+    }
+    final header = _savedHeader(roomId);
+    if (header == null) return;
+    final task = _mergeDetails(snapshots, settings, roomId, header);
+    _detailReads[roomId] = task;
+    try {
+      await task;
+    } finally {
+      _detailReads.remove(roomId);
+    }
+  }
+
+  Future<void> _mergeDetails(UnreadRoomSnapshots snapshots,
+      Box<dynamic> settings, String roomId, Map header) async {
+    try {
+      final saved =
+          await snapshots.read(settings.name, _metadataKey(roomId), header);
+      if (!_active) return;
+      final current = _rooms[roomId];
+      if (current == null) return;
+
+      void merge(dynamic value) {
+        if (value is! Map || value['roomId'] != roomId) return;
+        final restored = _RoomRead.restore(value, roomId, _personId!);
+        if (restored == null) return;
+        for (final entry in restored.unread.entries) {
+          final pending = current.unread[entry.key];
+          // Older inline payloads may supply a preview only for the same
+          // message version. They never override newer exact read state.
+          if (pending != null &&
+              !pending.hasPayload &&
+              pending.version == entry.value.version) {
+            current.unread[entry.key] = entry.value;
+          }
+        }
+      }
+
+      merge(saved);
+      if (current.unread.values.any((target) => !target.hasPayload)) {
+        merge(settings.get(_roomKey(roomId)));
+      }
+    } catch (_) {
+      // An unavailable preview must not mark any exact version as read.
+    }
   }
 
   static int _version(Message message) =>
@@ -92,17 +254,14 @@ class LocalUnread extends ChangeNotifier {
       {required bool baseline}) {
     for (final message in messages) {
       final version = _version(message);
-      final seen = room.seen[message.id] ??
-          (room.unread[message.id] == null
-              ? null
-              : _version(room.unread[message.id]!));
+      final seen = room.seen[message.id] ?? room.unread[message.id]?.version;
       if (seen != null && seen >= version) continue;
       room.seen.remove(message.id);
       room.seen[message.id] = version;
       if (!baseline &&
           message.personId != _personId &&
           (seen != null || version > room.checked)) {
-        room.unread[message.id] = message;
+        room.unread[message.id] = _UnreadTarget.observed(message);
       }
     }
     // Pending snapshots are never evicted. Only the duplicate-version cache is
@@ -117,32 +276,34 @@ class LocalUnread extends ChangeNotifier {
 
   Future<void> _observeEvent(Map<String, dynamic> frame) async {
     if (!_active || _personId == null) return;
-    for (final entry in _rooms.entries.toList()) {
-      final messageId = mercuryMessageIdForRoom(frame, entry.key);
-      if (messageId == null) continue;
-      final work = '${entry.key}/$messageId';
+    // A room queued for reconciliation can still have a saved exact baseline.
+    // Read only the one room targeted by the event.
+    for (final roomId in _rooms.keys.followedBy(_pending.keys)) {
+      final messageId = mercuryMessageIdForRoom(frame, roomId);
+      if (messageId == null || _room(roomId) == null) continue;
+      final work = '$roomId/$messageId';
       if (!_eventWork.add(work)) {
         _eventAgain.add(work);
         return;
       }
       try {
         final raw = await _api
-            .getMessage(messageId, roomId: entry.key)
+            .getMessage(messageId, roomId: roomId)
             .timeout(const Duration(seconds: 20));
         if (!_active) return;
         final message = Message.fromJson(raw);
         if (message.id != messageId ||
-            message.roomId != entry.key ||
+            message.roomId != roomId ||
             message.created == null ||
             message.personId?.isNotEmpty != true ||
             message.personId == _personId) {
           return;
         }
-        final current = _rooms[entry.key];
+        final current = _rooms[roomId];
         if (current == null) return;
         _observeVerified(current, [message], baseline: false);
         notifyListeners();
-        await _persist();
+        await _persist(roomId);
       } catch (_) {
         /* Failed verification cannot manufacture unread state. */
       } finally {
@@ -162,31 +323,68 @@ class LocalUnread extends ChangeNotifier {
       final id = me['id'];
       if (id is! String || id.trim().isEmpty) return;
       _personId = id;
-      _restore();
       if (_active) notifyListeners();
     } catch (_) {/* An unknown legacy identity cannot read another account. */}
   }
 
-  void _restore() {
-    if (!_active || _personId == null) return;
+  _RoomRead? _room(String roomId, {Map? header}) {
+    if (!_active || _personId == null || roomId.isEmpty) return null;
+    final cached = _rooms[roomId];
+    final settings = _settings;
+    if (cached != null || settings == null || _missingRooms.contains(roomId)) {
+      return cached;
+    }
     try {
-      final saved = _settings?.get(_key);
-      if (saved is Map) {
-        for (final entry in saved.entries) {
-          if (entry.key is String && entry.value is Map) {
-            final value = _RoomRead.restore(entry.value as Map);
-            if (value != null) {
-              value.unread.removeWhere((_, message) =>
-                  message.roomId != entry.key || message.personId == _personId);
-              _rooms[entry.key as String] = value;
-            }
-          }
+      header ??= _savedHeader(roomId);
+      if (header != null) {
+        final exact = header['exact'];
+        if (exact is! Map) return null;
+        final restored =
+            _RoomRead.restore(exact, roomId, _personId!, exact: true);
+        if (restored == null || restored.hasUnread != header['hasUnread']) {
+          return null;
+        }
+        _rooms[roomId] = restored;
+        return restored;
+      }
+      final saved = settings.get(_roomKey(roomId));
+      if (saved is Map && saved['roomId'] == roomId) {
+        final restored = _RoomRead.restore(saved, roomId, _personId!);
+        if (restored != null) {
+          _rooms[roomId] = restored;
+          return restored;
+        }
+      }
+
+      if (!_lookedUpLegacy) {
+        _lookedUpLegacy = true;
+        final legacy = settings.get(_legacyKey);
+        // Preserve the original snapshot. Current room records take precedence
+        // over it, and merely showing a badge cannot rewrite offline data.
+        if (legacy is Map) _legacySnapshot = legacy;
+      }
+      final legacy = _legacySnapshot?[roomId];
+      if (legacy is Map) {
+        final restored = _RoomRead.restore(legacy, roomId, _personId!);
+        if (restored != null) {
+          _rooms[roomId] = restored;
+          return restored;
         }
       }
     } catch (_) {/* Closed/unavailable storage must not break messaging. */}
+    _missingRooms.add(roomId);
+    return null;
   }
 
-  Future<void> observeRooms(Iterable<Room> rooms, {bool force = false}) async {
+  Future<void> observeRooms(Iterable<Room> rooms, {bool force = false}) =>
+      observeRoomActivity(
+        rooms.map((room) => (id: room.id, lastActivity: room.lastActivity)),
+        force: force,
+      );
+
+  Future<void> observeRoomActivity(
+      Iterable<({String id, String? lastActivity})> rooms,
+      {bool force = false}) async {
     if (!_active) return;
     await (_identity ??= _identify());
     if (!_active || _personId == null) {
@@ -228,7 +426,13 @@ class LocalUnread extends ChangeNotifier {
         if (force) {
           _sessionVerified.remove(room.id);
         }
-        final previous = _rooms[room.id];
+        final previous = _room(room.id);
+        if (previous == null && _savedHeader(room.id) != null) {
+          // A committed but unreadable header cannot be replaced by a fresh
+          // baseline that would silently acknowledge pending versions.
+          if (force) _forced.add(room.id);
+          continue;
+        }
         if (previous != null &&
             !force &&
             previous.recovery == null &&
@@ -250,7 +454,8 @@ class LocalUnread extends ChangeNotifier {
     }
   }
 
-  Future<bool> _verify(Room room, {required bool force}) async {
+  Future<bool> _verify(({String id, String? lastActivity}) room,
+      {required bool force}) async {
     final previous = _rooms[room.id];
     final recovery = previous?.recovery;
     final startsAtHead = recovery?.before == null;
@@ -360,7 +565,7 @@ class LocalUnread extends ChangeNotifier {
       _rooms[room.id] = next;
       if (complete && nextRecovery == null) _sessionVerified.add(room.id);
       notifyListeners();
-      await _persist();
+      await _persist(room.id);
       return _active;
     } catch (_) {
       // Keep the old hint and forced head intent for a later observation.
@@ -373,7 +578,7 @@ class LocalUnread extends ChangeNotifier {
   /// visible revision must never clear a more recently verified pending edit.
   void acknowledgeRendered(String roomId, Iterable<Message> messages) {
     if (!_active || _personId == null) return;
-    final previous = _rooms[roomId];
+    final previous = _room(roomId);
     if (previous == null) return;
     var changed = false;
     for (final message in messages) {
@@ -384,28 +589,116 @@ class LocalUnread extends ChangeNotifier {
         changed = true;
       }
       final pending = previous.unread[message.id];
-      if (pending != null && _version(pending) <= version) {
+      if (pending != null && pending.version <= version) {
         previous.unread.remove(message.id);
         changed = true;
       }
     }
     if (!changed) return;
     notifyListeners();
-    unawaited(_persist());
+    unawaited(_persist(roomId));
   }
 
-  Future<void> _persist() {
-    if (!_active || _personId == null) return Future.value();
-    final key = _key;
-    final snapshot = _rooms.map((id, room) => MapEntry(id, room.toJson()));
+  /// A deliberate room-level action needs only the currently verified versions.
+  void markRoomRead(String roomId) {
+    final room = _room(roomId);
+    if (room == null || room.unread.isEmpty) return;
+    for (final entry in room.unread.entries) {
+      if ((room.seen[entry.key] ?? -1) < entry.value.version) {
+        room.seen[entry.key] = entry.value.version;
+      }
+    }
+    room.unread.clear();
+    notifyListeners();
+    unawaited(_persist(roomId));
+  }
+
+  Future<void> _persist(String roomId) {
+    final settings = _settings;
+    if (!_active || _personId == null || settings == null) {
+      return Future.value();
+    }
     return _writes = _writes.then((_) async {
       if (!_active) return;
       try {
-        await _settings?.put(key, snapshot);
-      } catch (_) {
-        /* Local unread works in memory if persistence is unavailable. */
+        final written = await _writeRoom(settings, roomId);
+        if (written &&
+            _active &&
+            (_unsaved.containsKey(roomId) || _retrying.contains(roomId))) {
+          await _recordPersistenceIssue(settings, roomId, null);
+        }
+      } catch (error) {
+        if (_snapshots != null && _active) {
+          await _recordPersistenceIssue(settings, roomId,
+              error is UnreadSnapshotLimit ? 'limit' : 'unavailable');
+        }
       }
     });
+  }
+
+  Future<void> _recordPersistenceIssue(
+      Box<dynamic> settings, String roomId, String? issue) async {
+    final previous = persistenceWarning(roomId);
+    if (issue == null) {
+      _unsaved.remove(roomId);
+    } else {
+      _unsaved[roomId] = issue;
+    }
+    try {
+      final key = _warningKey(roomId);
+      if (settings.get(key) != issue) {
+        if (issue == null) {
+          await settings.delete(key);
+        } else {
+          await settings.put(key, issue);
+        }
+        await settings.flush();
+      }
+    } catch (_) {
+      // Even if the status journal is unavailable, keep the warning in session.
+    }
+    if (_active && previous != persistenceWarning(roomId)) notifyListeners();
+  }
+
+  Future<bool> _writeRoom(Box<dynamic> settings, String roomId) async {
+    final snapshots = _snapshots;
+    if (snapshots != null) {
+      final before = _rooms[roomId];
+      if (before == null) return false;
+      final key = _metadataKey(roomId);
+      final exact = before.toExactJson();
+      if (const DeepCollectionEquality()
+          .equals(_savedHeader(roomId)?['exact'], exact)) return false;
+      if (await snapshots.updateExact(settings, key, exact,
+          isCurrent: () => _active)) return true;
+      if (!_active) return false;
+      await _readDetails(roomId, before);
+      if (!_active) return false;
+      final current = _rooms[roomId];
+      if (current == null) return false;
+      if (current.unread.values.any((target) => !target.hasPayload)) {
+        throw StateError('Exact unread previews are unavailable.');
+      }
+      final latest = current.toExactJson();
+      await snapshots.publish(
+          settings, key, {'roomId': roomId, ...current.toJson()},
+          hasUnread: current.hasUnread,
+          exact: latest,
+          isCurrent: () => _active);
+      if (!_active) return false;
+      if (!const DeepCollectionEquality()
+          .equals(_savedHeader(roomId)?['exact'], latest)) {
+        throw StateError('Unread snapshot was not committed.');
+      }
+      return true;
+    }
+    final key = _roomKey(roomId);
+    final value = {'roomId': roomId, ..._rooms[roomId]!.toJson()};
+    if (const DeepCollectionEquality().equals(settings.get(key), value)) {
+      return false;
+    }
+    await settings.put(key, value);
+    return true;
   }
 
   @override
@@ -425,12 +718,26 @@ class _RoomRead {
       required this.incoming,
       required this.read,
       this.recovery,
-      Map<String, Message>? unread,
-      Map<String, int>? seen})
-      : unread = unread ?? {},
-        seen = seen ?? {};
-  final Map<String, Message> unread;
-  final Map<String, int> seen;
+      Map<String, _UnreadTarget>? unread,
+      Map<String, int>? seen,
+      Map? saved,
+      String? roomId,
+      String? personId})
+      : _saved = saved,
+        _roomId = roomId,
+        _personId = personId,
+        _unread = unread,
+        _seen = seen;
+  final Map? _saved;
+  final String? _roomId;
+  final String? _personId;
+  Map<String, _UnreadTarget>? _unread;
+  final Map<String, int>? _seen;
+  late final bool _hasSavedUnread = _savedUnread.isNotEmpty;
+  bool get hasUnread => _unread?.isNotEmpty ?? _hasSavedUnread;
+  Map<String, _UnreadTarget> get unread =>
+      _unread ??= Map.fromEntries(_savedUnread);
+  late final Map<String, int> seen = _seen ?? _restoreSeen(_saved?['seen']);
   final String? activity;
   final int checked;
   final int incoming;
@@ -446,37 +753,64 @@ class _RoomRead {
         'seen': Map<String, int>.from(seen),
         if (recovery != null) 'recovery': recovery!.toJson(),
       };
-  static _RoomRead? restore(Map value) {
+  Iterable<MapEntry<String, _UnreadTarget>> get _savedUnread sync* {
+    final saved = _saved?['unread'];
+    if (saved is! Map) return;
+    for (final entry in saved.entries) {
+      final id = entry.key;
+      final json = entry.value;
+      if (id is! String ||
+          json is! Map ||
+          json['id'] != id ||
+          json['roomId'] != _roomId ||
+          json['roomType'] is! String) {
+        continue;
+      }
+      final person = json['personId'];
+      if (person is! String || person.isEmpty || person == _personId) continue;
+      final created = _UnreadTarget._time(json['created']);
+      if (created == null) continue;
+      final version = _UnreadTarget._time(json['updated']) ?? created;
+      yield MapEntry(id, _UnreadTarget.saved(json, version));
+    }
+  }
+
+  static Map<String, int> _restoreSeen(dynamic saved) {
+    final seen = <String, int>{};
+    if (saved is Map) {
+      for (final entry in saved.entries) {
+        if (entry.key is String && entry.value is int) {
+          seen[entry.key as String] = entry.value as int;
+        }
+      }
+    }
+    return seen;
+  }
+
+  Map<String, dynamic> toExactJson() => {
+        'activity': activity,
+        'checked': checked,
+        'incoming': incoming,
+        'read': read,
+        'version': 2,
+        'targets': unread.map((id, target) => MapEntry(id, target.version)),
+        'seen': Map<String, int>.from(seen),
+        if (recovery != null) 'recovery': recovery!.toJson(),
+      };
+
+  static _RoomRead? restore(Map value, String roomId, String personId,
+      {bool exact = false}) {
     if (value['checked'] is! int ||
         value['incoming'] is! int ||
         value['read'] is! int ||
         (value['activity'] != null && value['activity'] is! String)) {
       return null;
     }
-    final unread = <String, Message>{};
-    final seen = <String, int>{};
-    final savedUnread = value['unread'];
-    if (savedUnread is Map) {
-      for (final entry in savedUnread.entries) {
-        try {
-          final message =
-              Message.fromJson(Map<String, dynamic>.from(entry.value as Map));
-          if (message.id == entry.key &&
-              message.created != null &&
-              message.personId?.isNotEmpty == true) {
-            unread[message.id] = message;
-          }
-        } catch (_) {/* Ignore invalid individual stored entries. */}
-      }
-    }
-    final savedSeen = value['seen'];
-    if (savedSeen is Map) {
-      for (final entry in savedSeen.entries) {
-        if (entry.key is String && entry.value is int) {
-          seen[entry.key as String] = entry.value as int;
-        }
-      }
-    }
+    final versions = exact ? _restoreSeen(value['targets']) : null;
+    if (versions != null &&
+        (value['targets'] is! Map ||
+            versions.length != (value['targets'] as Map).length ||
+            value['seen'] is! Map)) return null;
     return _RoomRead(
         activity: value['activity'] as String?,
         // Legacy max-read state has no exact targets. Re-scan its unread gap
@@ -488,9 +822,43 @@ class _RoomRead {
         incoming: value['incoming'] as int,
         read: value['read'] as int,
         recovery: _Recovery.restore(value['recovery']),
-        unread: unread,
-        seen: seen);
+        unread: versions?.map(
+            (id, version) => MapEntry(id, _UnreadTarget.reference(version))),
+        saved: value,
+        roomId: roomId,
+        personId: personId);
   }
+}
+
+class _UnreadTarget {
+  _UnreadTarget.reference(this.version)
+      : _json = null,
+        _observed = null;
+
+  _UnreadTarget.saved(this._json, this.version) : _observed = null;
+  _UnreadTarget.observed(Message message)
+      : _observed = message,
+        _json = null,
+        version = LocalUnread._version(message);
+
+  final Map? _json;
+  final Message? _observed;
+  final int version;
+  bool get hasPayload => _observed != null || _json != null;
+  late final Message? message = _observed ?? (hasPayload ? _decode() : null);
+
+  static int? _time(dynamic value) =>
+      value is String ? DateTime.tryParse(value)?.microsecondsSinceEpoch : null;
+
+  Message? _decode() {
+    try {
+      return Message.fromJson(Map<String, dynamic>.from(_json!));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map toJson() => _json ?? _observed!.toJson();
 }
 
 class _Recovery {

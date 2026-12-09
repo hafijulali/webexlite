@@ -186,6 +186,45 @@ void main() {
     await mercury.close();
   });
 
+  test('automatic expansion defaults off and probes only known threads',
+      () async {
+    final history = transport.room.map(Message.fromJson).toList();
+    threads.updateMessages(history);
+    expect(threads.thread('root').expanded, isFalse);
+    expect(transport.requests, isEmpty);
+    transport.repliesStarted = Completer<void>();
+    threads.updateMessages(history, expandThreads: true);
+    expect(threads.thread('root').expanded, isTrue);
+    expect(threads.thread('unrelated').expanded, isFalse);
+    await transport.repliesStarted!.future.timeout(const Duration(seconds: 3));
+    expect(
+        transport.requests
+            .where((r) => r.queryParameters['parentId'] == 'root'),
+        hasLength(1));
+    expect(
+        transport.requests
+            .where((r) => r.queryParameters['parentId'] == 'unrelated'),
+        isEmpty);
+    threads.updateMessages(history, expandThreads: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(
+        transport.requests
+            .where((r) => r.queryParameters['parentId'] == 'root'),
+        hasLength(1),
+        reason: 'Rebuilds do not reload already expanded replies');
+    await threads.open('root');
+    threads.updateMessages(history, expandThreads: true);
+    expect(threads.thread('root').expanded, isFalse,
+        reason: 'A manual Hide survives rebuilds while the setting stays on');
+    threads.updateMessages(history, expandThreads: false);
+    expect(threads.thread('root').expanded, isFalse);
+    threads.updateMessages(history, expandThreads: true);
+    expect(threads.thread('root').expanded, isTrue);
+    threads.updateMessages(history, expandThreads: false);
+    expect(threads.thread('root').expanded, isFalse,
+        reason: 'Disabling the preference collapses previously expanded threads');
+  });
+
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 6; i++) {
       await tester.runAsync(
@@ -276,6 +315,36 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     unread.dispose();
     await tester.runAsync(() => bloc.close());
+  });
+
+  testWidgets('verified unread reply remains reachable when parent was deleted',
+      (tester) async {
+    transport.room = [message('unrelated', 2)];
+    transport.failParent = true;
+    final old = {
+      ...message('reply-old', 1, parent: 'root'),
+      'text': 'Reply with unavailable parent'
+    };
+    transport.targets['/messages/reply-old'] = old;
+    final unread = NavigationUnread(api, [Message.fromJson(old)]);
+    final bloc = MessagesBloc(webexApis: api);
+    addTearDown(() async {
+      await bloc.close();
+      unread.dispose();
+    });
+    await showRoom(tester, bloc, unread: unread);
+    await tester.tap(find.byTooltip('Unread messages'));
+    await settle(tester);
+    expect(unread.acknowledged, isNot(contains('reply-old')));
+    await tester.tap(find.text('Reply with unavailable parent'));
+    await settle(tester);
+    expect(find.text('Original message unavailable'), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('unread-target-reply-old')), findsOneWidget);
+    expect(find.text('Reply with unavailable parent'), findsOneWidget);
+    expect(unread.acknowledged, contains('reply-old'));
+    expect(find.text('Message unavailable. Please try again.'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('switching rooms dismisses the old unread picker',

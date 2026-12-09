@@ -23,6 +23,7 @@ class SearchLoaded extends SearchState {
   final String query;
   final bool incomplete;
   final bool isRefreshing;
+  final bool isLoadingMore;
   final bool hasMore;
 
   const SearchLoaded(
@@ -31,11 +32,19 @@ class SearchLoaded extends SearchState {
       this.query = '',
       this.incomplete = false,
       this.isRefreshing = false,
+      this.isLoadingMore = false,
       this.hasMore = false});
 
   @override
-  List<Object> get props =>
-      [results, recentSearches, query, incomplete, isRefreshing, hasMore];
+  List<Object> get props => [
+        results,
+        recentSearches,
+        query,
+        incomplete,
+        isRefreshing,
+        isLoadingMore,
+        hasMore,
+      ];
 }
 
 class SearchError extends SearchState {

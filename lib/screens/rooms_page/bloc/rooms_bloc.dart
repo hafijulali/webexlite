@@ -4,6 +4,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
+import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'rooms_event.dart';
 import 'rooms_state.dart';
@@ -12,12 +13,117 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final WebexApis webexApis;
   final Box<dynamic>? _rooms = roomsDatabase;
   final Box<dynamic>? _blocks = blockDatabase;
+  final RoomInboxCache? _inbox;
+  final Future<void> Function()? beforeInitialRefresh;
+  final _initialNetwork = Completer<void>();
+  final _initialRows = <Future<Room?>>{};
+  Future<List<dynamic>?>? _legacyRows;
+
+  Future<void> get initialNetworkReady => _initialNetwork.future;
+  bool get _canRead =>
+      _active &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery;
+
+  Future<Room?> requestVisibleRow(InboxRoomRow row) {
+    final pending = row.loadSummary();
+    if (!_initialNetwork.isCompleted) _initialRows.add(pending);
+    return pending;
+  }
+
+  void _allowNetwork() {
+    _initialRows.clear();
+    if (!_initialNetwork.isCompleted) _initialNetwork.complete();
+  }
+
+  Future<List<dynamic>?> _readLegacyRows() => _legacyRows ??= () async {
+        final raw = await _inbox?.readLegacyRows();
+        return _canRead && raw is List ? raw : null;
+      }();
+
+  List<InboxRoomRow> _cachedRows(List<dynamic> rawRows) {
+    final rows = <InboxRoomRow>[];
+    for (final raw in rawRows) {
+      if (raw is! Map) continue;
+      final id = raw['id'];
+      if (id is! String) continue;
+      final activity = raw['lastActivity'];
+      rows.add(InboxRoomRow.cached(
+          id, activity is String ? activity : null, raw, () => _canRead));
+    }
+    return rows;
+  }
+
+  Future<Room?> _legacyRoom(String id) async {
+    try {
+      final rawRows = await _readLegacyRows();
+      if (!_canRead || rawRows == null) return null;
+      for (final raw in rawRows) {
+        if (raw is Map && raw['id'] == id) {
+          return Room.fromJson(raw.cast<String, dynamic>());
+        }
+      }
+    } catch (_) {/* Do not discard the rest of an offline cache. */}
+    return null;
+  }
+
+  InboxRoomRow _storedRow(InboxRoomReference reference, RoomInboxCache cache) {
+    Future<Room?> full() async {
+      if (!_canRead) return null;
+      try {
+        final room = await cache.readFull(reference.id);
+        if (room != null && _canRead) return room;
+      } catch (_) {/* Fall back to the original account store. */}
+      return _legacyRoom(reference.id);
+    }
+
+    Future<Room?> summary() async {
+      if (!_canRead) return null;
+      if (reference.indexed) {
+        try {
+          final room = await cache.readSummary(reference.id);
+          if (room != null && _canRead) return room;
+        } catch (_) {/* A missing projection still allows explicit access. */}
+      }
+      return full();
+    }
+
+    return InboxRoomRow.stored(reference, summary, full, () => _canRead);
+  }
+
   final _visitedPageLinks = <String>{};
+  Set<String>? _validatedRoomIds;
   final int _generation = currentAccountGeneration;
   bool _hasFreshRooms = false;
   bool get hasFreshRooms => _hasFreshRooms;
   Future<void>? _requests;
-  bool get _active => !isClosed && _generation == currentAccountGeneration;
+  Completer<void>? _refreshCompletion;
+  bool _closing = false;
+  bool get _active =>
+      !_closing && !isClosed && _generation == currentAccountGeneration;
+
+  Future<void> refresh() {
+    if (!_active) return Future<void>.value();
+    final pending = _refreshCompletion;
+    if (pending != null) return pending.future;
+    final completion = _refreshCompletion = Completer<void>();
+    add(LoadRooms(forceRefresh: true, completion: completion));
+    return completion.future;
+  }
+
+  void _finishRefresh(Completer<void>? completion) {
+    if (completion == null) return;
+    if (identical(_refreshCompletion, completion)) _refreshCompletion = null;
+    if (!completion.isCompleted) completion.complete();
+  }
+
+  @override
+  Future<void> close() {
+    _closing = true;
+    _allowNetwork();
+    _finishRefresh(_refreshCompletion);
+    return super.close();
+  }
 
   Future<void> _serialize(Future<void> Function() request) {
     Future<void> run() async {
@@ -29,50 +135,27 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     return next;
   }
 
-  RoomsBloc({required this.webexApis}) : super(RoomsInitial()) {
+  RoomsBloc({
+    required this.webexApis,
+    this.beforeInitialRefresh,
+    RoomInboxCache? inboxCache,
+  })  : _inbox = inboxCache ?? _scopedInbox(),
+        super(RoomsInitial()) {
+    if (beforeInitialRefresh == null) _allowNetwork();
     on<LoadRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
           _visitedPageLinks.clear();
+          _validatedRoomIds = null;
           if (state is! RoomsLoaded) {
-            logger?.debug('Attempting to load rooms from cache...',
-                source: 'RoomsBloc');
-            try {
-              final cachedRoomsJson = _rooms?.get('rooms');
-              if (cachedRoomsJson != null) {
-                // A missing legacy cursor is unknown, not proof of more rows.
-                {
-                  logger?.debug('Showing cached rooms while refreshing',
-                      source: 'RoomsBloc');
-                  final rooms = (cachedRoomsJson as List)
-                      .map((item) {
-                        try {
-                          return Room.fromJson(Map<String, dynamic>.from(item));
-                        } catch (e, st) {
-                          logger?.error(
-                            'Error parsing cached room',
-                            source: 'RoomsBloc',
-                            stackTrace: st,
-                            extra: {'json_data': item},
-                            tags: {'parsing_context': 'cached_room'},
-                          );
-                          return null;
-                        }
-                      })
-                      .whereType<Room>()
-                      .toList();
-                  emit(RoomsLoaded(
-                    rooms: rooms,
-                    hasMore: _rooms!.get('rooms_next_link') != null,
-                    nextLink: _rooms!.get('rooms_next_link') as String?,
-                    isRefreshing: true,
-                  ));
-                }
-              }
-            } catch (e, st) {
-              logger?.error('Failed to load rooms from cache',
-                  source: 'RoomsBloc', stackTrace: st);
+            if (_inbox == null) {
+              // An injected eager box is synchronous; preserve existing
+              // refresh callers' ordering without delaying its request.
+              unawaited(_loadCachedInbox(emit));
+            } else {
+              await _loadCachedInbox(emit);
             }
           }
+          if (!_active || emit.isDone) return;
 
           final previous = state is RoomsLoaded ? state as RoomsLoaded : null;
           final background = previous != null;
@@ -81,6 +164,18 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               : RoomsLoading());
 
           try {
+            if (!_initialNetwork.isCompleted) {
+              await beforeInitialRefresh!();
+              if (!_canRead || emit.isDone) return;
+              // The first frame registers only its visible summary reads.
+              if (_initialRows.isNotEmpty) {
+                await Future.wait(_initialRows.toList(growable: false));
+                if (!_canRead || emit.isDone) return;
+                await beforeInitialRefresh!();
+              }
+              _allowNetwork();
+            }
+            if (!_canRead || emit.isDone) return;
             logger?.debug('LoadRooms: requesting maxItems=$maxItems',
                 source: 'RoomsBloc');
             final response = await webexApis.getRooms(max: maxItems);
@@ -105,15 +200,30 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   .toList();
 
               final nextLink = response['nextLink'] as String?;
+              final completePage =
+                  rooms.length == (response['items'] as List).length;
+              _validatedRoomIds =
+                  completePage ? rooms.map((room) => room.id).toSet() : null;
+              // A first page is not the complete room list. Keep cached later
+              // pages visible until this traversal reaches the actual end.
+              final mergedRooms = <String, InboxRoomRow>{
+                for (final room in rooms) room.id: InboxRoomRow.live(room),
+              };
+              if ((nextLink != null || !completePage) && previous != null) {
+                for (final room in previous.roomRows) {
+                  mergedRooms.putIfAbsent(room.id, () => room);
+                }
+              }
+              final visibleRooms = mergedRooms.values.toList();
               logger?.debug(
                   'LoadRooms: items=${rooms.length}, nextLink=${nextLink != null}',
                   source: 'RoomsBloc');
 
-              await _cacheRooms(rooms, nextLink);
+              await _cacheRooms(visibleRooms, rooms, nextLink);
               if (!_active || emit.isDone) return;
               _hasFreshRooms = true;
-              emit(RoomsLoaded(
-                rooms: rooms,
+              emit(RoomsLoaded.fromRows(
+                rows: visibleRooms,
                 hasMore: nextLink != null,
                 nextLink: nextLink,
               ));
@@ -137,7 +247,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   : RoomsError(e.toString()));
             }
           }
-        }));
+        }).whenComplete(() => _finishRefresh(event.completion)));
 
     on<LoadMoreRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
@@ -187,31 +297,40 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               logger?.debug('LoadMoreRooms: newRooms=${newRooms.length}',
                   source: 'RoomsBloc');
 
-              // Skip duplicates
-              final seen = currentState.rooms.map((room) => room.id).toSet();
-              final filteredNewRooms = <Room>[];
+              // Retain row positions, but accept fresh metadata for rooms that
+              // are already visible from cache or an earlier page.
+              final mergedRooms = <String, InboxRoomRow>{
+                for (final room in currentState.roomRows) room.id: room,
+              };
               for (final room in newRooms) {
-                if (seen.add(room.id)) filteredNewRooms.add(room);
+                mergedRooms[room.id] = InboxRoomRow.live(room);
               }
-
-              logger?.debug(
-                  'LoadMoreRooms: filteredNewRooms=${filteredNewRooms.length}',
-                  source: 'RoomsBloc');
+              final returnedLink = response['nextLink'] as String?;
+              if (newRooms.length != (response['items'] as List).length) {
+                // A partially decoded response cannot prove a room was removed.
+                _validatedRoomIds = null;
+              }
+              _validatedRoomIds?.addAll(newRooms.map((room) => room.id));
 
               _visitedPageLinks.add(currentState.nextLink!);
-              final returnedLink = response['nextLink'] as String?;
               // Even a duplicate-only page may lead to new rooms. Follow its
               // advancing cursor, but never repeatedly fetch the same cursor.
               final nextLink = _visitedPageLinks.contains(returnedLink)
                   ? null
                   : returnedLink;
-              final allRooms = [...currentState.rooms, ...filteredNewRooms];
-              await _cacheRooms(allRooms, nextLink);
+              // Only a real terminal response establishes absence. A cursor
+              // cycle stops pagination, but must not delete cached rooms.
+              if (returnedLink == null && _validatedRoomIds != null) {
+                mergedRooms
+                    .removeWhere((id, _) => !_validatedRoomIds!.contains(id));
+              }
+              final allRooms = mergedRooms.values.toList();
+              await _cacheRooms(allRooms, newRooms, nextLink);
               if (!_active || emit.isDone || !identical(state, loadingState)) {
                 return;
               }
-              emit(RoomsLoaded(
-                rooms: allRooms,
+              emit(RoomsLoaded.fromRows(
+                rows: allRooms,
                 hasMore: nextLink != null,
                 isLoadingMore: false,
                 nextLink: nextLink,
@@ -241,11 +360,83 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     });
   }
 
-  Future<void> _cacheRooms(List<Room> rooms, String? nextLink) async {
-    if (!_active) return;
+  static RoomInboxCache? _scopedInbox() {
+    final hot = roomsInboxCache;
+    final cold = roomsStore;
+    return hot == null || cold == null ? null : RoomInboxCache(hot, cold);
+  }
+
+  Future<void> _loadCachedInbox(Emitter<RoomsState> emit) async {
+    final cache = _inbox;
+    if (cache != null) {
+      RoomInboxIndex? index;
+      try {
+        index = await cache.readIndex();
+      } catch (_) {/* Fall back to legacy rows. */}
+      if (!_canRead || emit.isDone) return;
+      if (index != null) {
+        emit(RoomsLoaded.fromRows(
+          rows: index.order.map((row) => _storedRow(row, cache)).toList(),
+          hasMore: index.cursor != null,
+          nextLink: index.cursor,
+          isRefreshing: true,
+        ));
+        return;
+      }
+      // Old installations have a single Hive value for all cached rooms. Paint
+      // the shell before paying that unavoidable compatibility read.
+      if (beforeInitialRefresh != null) {
+        emit(RoomsLoading());
+        await beforeInitialRefresh!();
+      }
+      if (!_canRead || emit.isDone) return;
+      try {
+        final restored = await cache.readColdIndex();
+        if (!_canRead || emit.isDone) return;
+        if (restored != null) {
+          emit(RoomsLoaded.fromRows(
+            rows: restored.order.map((row) => _storedRow(row, cache)).toList(),
+            hasMore: restored.cursor != null,
+            nextLink: restored.cursor,
+            isRefreshing: true,
+          ));
+          return;
+        }
+      } catch (_) {/* Read the unchanged legacy snapshot on demand. */}
+    }
+    if (!_canRead || emit.isDone) return;
     try {
+      final raw =
+          cache == null ? _rooms?.get('rooms') : await _readLegacyRows();
+      if (!_canRead || emit.isDone || raw is! List) return;
+      final rawCursor = cache == null
+          ? _rooms?.get('rooms_next_link')
+          : await cache.readLegacyCursor();
+      if (!_canRead || emit.isDone) return;
+      final cursor = rawCursor is String ? rawCursor : null;
+      emit(RoomsLoaded.fromRows(
+        rows: _cachedRows(raw),
+        hasMore: cursor != null,
+        nextLink: cursor,
+        isRefreshing: true,
+      ));
+    } catch (_) {/* Failed cache reads must not block REST. */}
+  }
+
+  Future<void> _cacheRooms(
+      List<InboxRoomRow> rows, List<Room> fetched, String? nextLink) async {
+    if (!_canRead) return;
+    try {
+      if (_inbox case final cache?) {
+        await cache.persist(
+            order: rows.map((row) => row.reference),
+            rooms: fetched,
+            cursor: nextLink,
+            isCurrent: () => _canRead);
+        return;
+      }
       await _rooms?.putAll({
-        'rooms': rooms.map((room) => room.toJson()).toList(),
+        'rooms': rows.map((row) => row.cacheValue).nonNulls.toList(),
         'rooms_next_link': nextLink,
         'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,
       });

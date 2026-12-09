@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/screens/login_page/callback_uri.dart';
 import 'package:webexlite/screens/login_page/login_controller.dart';
 
 class _Gateway implements LoginGateway {
@@ -58,6 +59,30 @@ Uri callbackFor(PendingLogin pending) =>
     Uri.parse('webexlite://callback?code=one-use&state=${pending.state}');
 
 void main() {
+  test('malformed callback values fail closed without exchanging or saving',
+      () async {
+    final gateway = _Gateway();
+    final controller = LoginController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await controller.begin();
+    final pending = gateway.pending!;
+    await controller.handleCallback(Uri.parse(
+        'webexlite://callback?code=%FF&state=${pending.state}'));
+    expect(controller.phase, LoginPhase.error);
+    expect(controller.canBegin, isTrue);
+    expect(gateway.exchanges, 0);
+    expect(gateway.saves, 0);
+    expect(gateway.pending, same(pending));
+  });
+
+  test('callback cleanup removes malformed OAuth values without decoding others',
+      () {
+    final uri = Uri.parse(
+        'https://example.invalid/app?filter=%FF&filter=two&%63ode=%FF&state=synthetic&error_description=%FF#route?keep');
+    expect(clearOAuthParameters(uri).toString(),
+        'https://example.invalid/app?filter=%FF&filter=two#route?keep');
+  });
+
   test('cancel during token exchange synchronously invalidates saving',
       () async {
     final gateway = _Gateway()..exchangeGate = Completer<Token>();

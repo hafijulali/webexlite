@@ -1,4 +1,5 @@
 import 'package:hive_ce/hive.dart';
+import '../services/history_storage.dart';
 import 'account_model.dart';
 
 class AccountBoxes {
@@ -9,9 +10,16 @@ class AccountBoxes {
 }
 
 class AccountStorage {
-  AccountStorage({Future<Box<dynamic>> Function(String)? openBox})
-      : _openBox = openBox ?? ((name) => Hive.openBox<dynamic>(name));
+  AccountStorage({
+    Future<Box<dynamic>> Function(String)? openBox,
+    this.historyStorage,
+  }) : _openBox = openBox ?? ((name) => Hive.openBox<dynamic>(name));
   final Future<Box<dynamic>> Function(String) _openBox;
+  final HistoryStorage? historyStorage;
+  static const historyNames = {'messages', 'calls', 'meetings', 'webexlite'};
+  static const roomsInboxName = 'rooms_inbox';
+  static const legacyMetadataNames = {'people', 'search', 'rooms'};
+  static const deferredNames = {...historyNames, ...legacyMetadataNames};
   static const logicalNames = <String>{
     'preferences',
     'currentuser',
@@ -20,6 +28,7 @@ class AccountStorage {
     'search',
     'rooms',
     'messages',
+    'drafts',
     'meetings',
     'calls',
     'favorites',
@@ -27,7 +36,7 @@ class AccountStorage {
   };
   static String namespace(String uid, String logicalName) {
     validateAccountUid(uid);
-    if (!logicalNames.contains(logicalName)) {
+    if (!logicalNames.contains(logicalName) && logicalName != roomsInboxName) {
       throw const FormatException('Unknown account store');
     }
     return 'acct_${uid.replaceAll('-', '')}_$logicalName';
@@ -40,8 +49,22 @@ class AccountStorage {
     final names = namesFor(uid);
     final result = <String, Box<dynamic>>{};
     for (final entry in names.entries) {
-      result[entry.key] = await _openBox(entry.value);
+      if (historyStorage == null || !deferredNames.contains(entry.key)) {
+        result[entry.key] = await _openBox(entry.value);
+      }
     }
     return AccountBoxes(result);
+  }
+
+  Future<Map<String, BoxBase<dynamic>>> openAll(String uid) async {
+    final stores = <String, BoxBase<dynamic>>{...(await open(uid)).boxes};
+    final history = historyStorage;
+    if (history != null) {
+      for (final logical in deferredNames) {
+        stores[logical] = await history.openLogical(namespace(uid, logical),
+            legacyMetadata: legacyMetadataNames.contains(logical));
+      }
+    }
+    return stores;
   }
 }

@@ -9,11 +9,52 @@ import 'package:webexlite/main.dart' as root;
 import 'package:webexlite/screens/login_page/login_controller.dart';
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 import 'package:hive_ce/hive.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
+import 'package:webexlite/core/services/history_storage.dart';
+import 'package:webexlite/core/services/history_snapshot_pages.dart';
+import 'package:webexlite/core/services/person_cache.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/rooms_page/rooms_page.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
+import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
+import 'package:webexlite/screens/search_page/bloc/search_event.dart';
+import 'package:webexlite/screens/search_page/bloc/search_state.dart';
+
+class _ObservedPeopleBox extends Fake implements LazyBox<dynamic> {
+  _ObservedPeopleBox(this.inner, this.reads);
+  final LazyBox<dynamic> inner;
+  final List<dynamic> reads;
+
+  @override
+  Iterable<dynamic> get keys => inner.keys;
+
+  @override
+  Future<dynamic> get(dynamic key, {dynamic defaultValue}) {
+    reads.add(key);
+    return inner.get(key, defaultValue: defaultValue);
+  }
+}
+
+class _ObservedPeopleStorage extends HistoryStorage {
+  _ObservedPeopleStorage(super.directory);
+  final reads = <dynamic>[];
+
+  @override
+  Future<BoxBase<dynamic>> open(String name,
+      {bool legacyMetadata = false}) async {
+    final box = await super.open(name, legacyMetadata: legacyMetadata);
+    return name.endsWith('_people') && box is LazyBox<dynamic>
+        ? _ObservedPeopleBox(box, reads)
+        : box;
+  }
+}
 
 class _Api extends Fake implements WebexApis {
   _Api(this.token);
@@ -37,6 +78,26 @@ class _Api extends Fake implements WebexApis {
   void setToken(Token value) {
     token = value;
   }
+
+  @override
+  Future<Map<String, dynamic>> getRooms({
+    int max = 10,
+    String sortBy = 'lastactivity',
+    String? search,
+    String? teamId,
+    String? type,
+  }) async =>
+      {
+        'items': [
+          {
+            'id': 'synthetic-favorite',
+            'title': 'Restart favorite',
+            'type': 'group',
+            'creatorId': 'synthetic-person',
+            'created': '2026-11-29T00:00:00Z',
+          }
+        ]
+      };
 }
 
 class _HoldingSession extends WebexServiceSession {
@@ -148,6 +209,73 @@ void main() {
     expect(app.messagesDatabase!.get('private'), 'A');
     expect(app.accountPreferencesDatabase!.get('unread'), 3);
     expect(app.currentUserEmail, 'A@example.invalid');
+  });
+
+  testWidgets(
+      'UI favorite survives Hive close reopen and canonical account publication',
+      (tester) async {
+    await tester.runAsync(() async {
+      await initialize();
+      await app.accountCoordinator!.addAccount(token('A'));
+    });
+    final uid = app.accountCoordinator!.activeUid!;
+    final originalFavorites = app.favoritesDatabase!;
+    RoomsBloc? rooms;
+    addTearDown(() async {
+      await rooms?.close();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+    Future<void> mount({bool favoritesOnly = false}) async {
+      final selectedApi = app.activeWebexApi.value!;
+      await tester.runAsync(() async {
+        rooms = RoomsBloc(webexApis: selectedApi);
+        final loaded =
+            rooms!.stream.firstWhere((state) => state is RoomsLoaded);
+        rooms!.add(const LoadRooms());
+        await loaded;
+      });
+      await tester.pumpWidget(Provider<WebexApis?>.value(
+        value: selectedApi,
+        child: BlocProvider<RoomsBloc>.value(
+          value: rooms!,
+          child: MaterialApp(
+              home: Scaffold(
+            body: RoomsPage(favoritesOnly: favoritesOnly),
+          )),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await mount();
+    await tester
+        .longPress(find.byKey(const ValueKey('room-synthetic-favorite')));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.text('Add to Favorites')));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      await rooms!.close();
+      rooms = null;
+      await app.accountCoordinator!.close();
+      app.accountCoordinator = null;
+      await Hive.close();
+      Hive.init(directory.path);
+      app.settingsDatabase = await Hive.openBox<dynamic>('settings');
+      app.accountsDatabase = await Hive.openBox<dynamic>('accounts');
+      app.legacyDatabaseBoxes['settings'] = app.settingsDatabase!;
+      storage = AccountStorage();
+      await initialize();
+    });
+    expect(app.accountCoordinator!.activeUid, uid);
+    expect(app.favoritesDatabase, isNot(same(originalFavorites)));
+    expect(app.favoritesDatabase!.name,
+        AccountStorage.namespace(uid, 'favorites'));
+    expect(app.favoritesDatabase!.get('synthetic-favorite'),
+        containsPair('title', 'Restart favorite'));
+    await mount(favoritesOnly: true);
+    expect(find.text('Restart favorite'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   test('retiring legacy Token event cannot disconnect the selected account',
@@ -547,5 +675,219 @@ void main() {
             'Rollback must not restore a raw credential over newer account ownership');
     expect(
         coordinator.repository.accounts.map((record) => record.userId), ['B']);
+  });
+
+  test('display names read one summary and explicit search resumes by batch',
+      () async {
+    final observed = _ObservedPeopleStorage(directory.path);
+    storage = AccountStorage(historyStorage: observed);
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('A'));
+    final peopleName =
+        AccountStorage.namespace(coordinator.activeUid!, 'people');
+    const email = 'visible@example.invalid';
+    final person = await Hive.openBox<dynamic>(peopleName);
+    await person.putAll({
+      for (var i = 0; i < 25; i++)
+        'p${i.toString().padLeft(2, '0')}': {
+          'id': 'p$i',
+          'displayName': i == 24 ? 'needle in final page' : 'other person',
+        },
+      PersonCache.displayKey(email): {
+        'email': email,
+        'id': 'p0',
+        'displayName': 'visible label',
+        'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+      }
+    });
+    await person.close();
+
+    final api = coordinator.currentContext!.api;
+    expect(Hive.isBoxOpen(peopleName), isFalse);
+    expect((await PersonCache(api).readDisplayName(email))?.data['displayName'],
+        'visible label');
+    expect(observed.reads, [PersonCache.displayKey(email)]);
+    observed.reads.clear();
+
+    final bloc = SearchBloc(webexApis: api);
+    addTearDown(bloc.close);
+    Future<SearchLoaded> settled() async =>
+        await bloc.stream.firstWhere((state) =>
+            state is SearchLoaded &&
+            !state.isRefreshing &&
+            !state.isLoadingMore) as SearchLoaded;
+    var completion = settled();
+    bloc.add(const PerformSearch('needle'));
+    var state = await completion;
+    expect(observed.reads, hasLength(12));
+    expect(state.results, isEmpty);
+    expect(state.hasMore, isTrue);
+
+    completion = settled();
+    bloc.add(const LoadMoreSearchResults());
+    state = await completion;
+    expect(observed.reads, hasLength(24));
+    expect(state.results, isEmpty);
+
+    completion = settled();
+    bloc.add(const LoadMoreSearchResults());
+    state = await completion;
+    expect(observed.reads, hasLength(25));
+    expect(state.results.single.data['id'], 'p24');
+  });
+
+  test('native recent search metadata avoids opening its legacy journal',
+      () async {
+    final history = HistoryStorage(directory.path, segmentRecords: true);
+    storage = AccountStorage(historyStorage: history);
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('A'));
+    final name = AccountStorage.namespace(coordinator.activeUid!, 'search');
+    final raw = File('${directory.path}/$name.hive');
+    final cache = history.scope(name, isCurrent: () => true);
+    await cache.putAll({
+      'search.v2:recent': ['new query'],
+      'search.v2:legacy-recent': ['retained query'],
+    });
+    await HistorySnapshotPages(cache, 'search.v2:previous').write([
+      {
+        'type': 'room',
+        'data': {'id': 'native-result', 'title': 'Needle segment'},
+      },
+    ], {
+      'query': 'previous'
+    }, isCurrent: () => true);
+    await raw.writeAsBytes([255, 255, 255, 255]);
+    final search = SearchBloc(webexApis: coordinator.currentContext!.api);
+    addTearDown(search.close);
+    final loaded = search.stream.firstWhere((state) => state is SearchLoaded);
+    search.add(const LoadRecentSearches());
+    expect(
+        (await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded)
+            .recentSearches,
+        ['retained query', 'new query']);
+    expect(Hive.isBoxOpen(name), isFalse);
+    final results = search.stream.firstWhere((state) =>
+        state is SearchLoaded &&
+        state.query == 'needle' &&
+        !state.isRefreshing);
+    search.add(const PerformSearch('needle'));
+    expect(
+        (await results.timeout(const Duration(seconds: 3)) as SearchLoaded)
+            .results
+            .map((row) => row.data['id']),
+        contains('native-result'));
+    final cleared = search.stream
+        .firstWhere((state) => state is SearchLoaded && state.query.isEmpty);
+    search.add(const ClearRecentSearches());
+    expect(
+        (await cleared.timeout(const Duration(seconds: 3)) as SearchLoaded)
+            .recentSearches,
+        isEmpty);
+    expect(await cache.keys((_) => true), isEmpty);
+    expect(Hive.isBoxOpen(name), isFalse);
+    expect(await raw.readAsBytes(), [255, 255, 255, 255]);
+  });
+
+  test('people and search open on demand and stay inside their account',
+      () async {
+    storage = AccountStorage(historyStorage: HistoryStorage(directory.path));
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('A'));
+    final uid = coordinator.activeUid!;
+    final peopleName = AccountStorage.namespace(uid, 'people');
+    final searchName = AccountStorage.namespace(uid, 'search');
+    expect(Hive.isBoxOpen(peopleName), isFalse);
+    expect(Hive.isBoxOpen(searchName), isFalse);
+
+    final people = await Hive.openBox<dynamic>(peopleName);
+    const email = 'stored@example.invalid';
+    final person = {
+      'id': 'old-person',
+      'displayName': 'Stored person',
+      'emails': [email],
+    };
+    await people.putAll({
+      email: person,
+      '_personCacheTimes.v1': {email: DateTime.now().millisecondsSinceEpoch},
+    });
+    await people.close();
+    final searches = await Hive.openBox<dynamic>(searchName);
+    await searches.put('stored', [
+      {
+        'type': 'room',
+        'data': {'id': 'old-search-room', 'title': 'Stored room'},
+      },
+    ]);
+    await searches.close();
+
+    final api = coordinator.currentContext!.api;
+    final cache = PersonCache(api);
+    final search = SearchBloc(webexApis: api);
+    addTearDown(search.close);
+    expect(Hive.isBoxOpen(peopleName), isFalse);
+    expect(Hive.isBoxOpen(searchName), isFalse);
+    expect(await cache.load(email: email), person);
+    expect(Hive.lazyBox<dynamic>(peopleName).lazy, isTrue);
+    expect(Hive.isBoxOpen(searchName), isFalse);
+
+    final loaded = search.stream.firstWhere((state) =>
+        state is SearchLoaded &&
+        state.query == 'Stored' &&
+        !state.isRefreshing);
+    search.add(const PerformSearch('Stored'));
+    final state = await loaded as SearchLoaded;
+    expect(state.results.map((result) => result.data['id']),
+        unorderedEquals(['old-person', 'old-search-room']));
+    expect(state.recentSearches, ['stored']);
+    expect(Hive.lazyBox<dynamic>(searchName).lazy, isTrue);
+
+    await coordinator.addAccount(token('B'));
+    expect(await cache.readDeferred(email: email), isNull);
+    await expectLater(cache.load(email: email), throwsStateError);
+    final currentUid = coordinator.activeUid!;
+    expect(Hive.isBoxOpen(AccountStorage.namespace(currentUid, 'people')),
+        isFalse);
+    expect(Hive.isBoxOpen(AccountStorage.namespace(currentUid, 'search')),
+        isFalse);
+    final opened = await storage.openAll(uid);
+    expect(await readBoxValue(opened['people']!, email), person);
+    expect(await readBoxValue(opened['search']!, 'stored'), isA<List>());
+  });
+
+  test('compatible legacy runtime defers retained people and search', () async {
+    final old = await Hive.openBox<dynamic>('people');
+    const email = 'legacy@example.invalid';
+    final person = {
+      'id': 'retained-person',
+      'displayName': 'Retained person',
+      'emails': [email],
+    };
+    await old.put(email, person);
+    await old.close();
+    final recent = await Hive.openBox<dynamic>('search');
+    await recent.put('legacy query', const []);
+    await recent.close();
+    await app.openStartupDatabases(
+      directory: directory.path,
+      catalogOpener: () => Hive.openBox<dynamic>('accounts'),
+    );
+    await app.settingsDatabase!.put('Token', token('legacy').toJson());
+    await initialize();
+    final legacy = WebexServiceSession(createApi: (value) => _Api(value));
+    final api = await app.initServices(services: legacy);
+    expect(api, isNotNull);
+    expect(app.accountCoordinator!.legacyMode, isTrue);
+    expect(Hive.isBoxOpen('people'), isFalse);
+    expect(Hive.isBoxOpen('search'), isFalse);
+    expect((await PersonCache(api!).readDeferred(email: email))?.data, person);
+    expect(Hive.lazyBox<dynamic>('people').lazy, isTrue);
+    expect(Hive.isBoxOpen('search'), isFalse);
+    final backup = await app.openLegacyBackupBoxes();
+    expect(await readBoxValue(backup['people']!, email), person);
+    expect(await readBoxValue(backup['search']!, 'legacy query'), isEmpty);
   });
 }

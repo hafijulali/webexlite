@@ -17,12 +17,14 @@ import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/message_history_pages.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/core/accounts/account_storage.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 import 'package:webexlite/core/services/room_participants.dart';
+import 'package:webexlite/core/services/message_drafts.dart';
 import 'package:webexlite/screens/messages_page/mention_draft.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
@@ -262,6 +264,8 @@ void main() {
   });
 
   tearDown(() async {
+    messageDrafts.detach();
+    await messageDrafts.drain;
     await bloc.close();
     await mercury.close();
     dio.close(force: true);
@@ -410,6 +414,29 @@ void main() {
 
   Finder getDraft() => find.byKey(const ValueKey('message-draft'));
   Finder getSend() => find.byTooltip('Send message');
+
+  Future<void> withDrafts(
+      WidgetTester tester, Future<void> Function() body) async {
+    await withDatabases(tester, () async {
+      const uid = '11111111-1111-4111-8111-111111111111';
+      final drafts = await tester.runAsync(
+          () => Hive.openBox<dynamic>(AccountStorage.namespace(uid, 'drafts')));
+      canonicalIdentity();
+      final original = app.accountCoordinator!.currentContext!;
+      app.accountCoordinator = _CanonicalAccounts(AccountContext(
+          uid: original.uid,
+          epoch: original.epoch,
+          api: original.api,
+          storage: AccountBoxes({'drafts': drafts!}),
+          account: original.account));
+      messageDrafts.bind(accountUid: uid, box: drafts);
+      try {
+        await body();
+      } finally {
+        messageDrafts.detach();
+      }
+    });
+  }
 
   Finder renderedMarkdown() => find.byWidgetPredicate((widget) =>
       widget is RichText &&
@@ -833,19 +860,20 @@ void main() {
     await withDatabases(tester, () async {
       await showRoom(tester);
       await toggleMarkdown(tester);
+      final savedPreferences = app.settingsDatabase!.toMap();
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
       app.currentAccountGeneration++;
-      transport.accountGate = Completer<ResponseBody>();
+      transport.failAccount = true;
       await showRoom(tester);
-      expect(renderedMarkdown(), findsNothing);
+      // After the failed verification, the in-memory default must not read
+      // the previous verified owner's persisted disabled preference.
+      expect(renderedMarkdown(), findsOneWidget);
       await toggleMarkdown(tester);
       await toggleMarkdown(tester);
-      transport.accountGate!.complete(MessageTransport.jsonResponse({
-        'id': 'me',
-        'emails': ['me@example.com'],
-        'displayName': 'My real name',
-      }));
+      expect(app.settingsDatabase!.toMap(), savedPreferences);
+      transport.failAccount = false;
+      await tester.tap(find.text('Retry account'));
       await settle(tester);
       expect(find.text('**Markdown message**'), findsOneWidget);
       expect(renderedMarkdown(), findsNothing);
@@ -998,6 +1026,19 @@ void main() {
         hasLength(2));
   });
 
+  testWidgets('unsent room draft survives conversation removal and reopening',
+      (tester) async {
+    await withDrafts(tester, () async {
+      await showRoom(tester);
+      await tester.enterText(getDraft(), 'Unsent room draft');
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text,
+          'Unsent room draft');
+    });
+  });
+
   testWidgets('failed send retains draft and offers retry', (tester) async {
     await showRoom(tester);
     transport.failSend = true;
@@ -1007,7 +1048,8 @@ void main() {
     await settle(tester);
     expect(
         tester.widget<TextField>(getDraft()).controller!.text, 'Keep my draft');
-    expect(find.text('Message not sent. Your draft is saved.'), findsOneWidget);
+    expect(find.text('Message not sent. Your draft is still here.'),
+        findsOneWidget);
     transport.failSend = false;
     await tester.tap(find.text('Retry'));
     await settle(tester);
@@ -1029,6 +1071,116 @@ void main() {
     await tester.pump();
     expect(find.text('Replying in thread'), findsOneWidget);
   }
+
+  testWidgets('canonical chat and thread targets restore separate drafts',
+      (tester) async {
+    await withDrafts(tester, () async {
+      await openReplyThread(tester);
+      await tester.enterText(getDraft(), 'Room unsent');
+      await tester.pump();
+      await selectThreadReply(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+      await tester.enterText(getDraft(), 'Thread unsent');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Cancel thread reply'));
+      await tester.pump();
+      expect(
+          tester.widget<TextField>(getDraft()).controller!.text, 'Room unsent');
+      await selectThreadReply(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text,
+          'Thread unsent');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester, room: 'room-b');
+      expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+      await tester.enterText(getDraft(), 'Other room');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      expect(
+          tester.widget<TextField>(getDraft()).controller!.text, 'Room unsent');
+    });
+  });
+
+  testWidgets('failed canonical send keeps durable draft after reopening',
+      (tester) async {
+    await withDrafts(tester, () async {
+      transport.failSend = true;
+      await showRoom(tester);
+      await tester.enterText(getDraft(), 'Keep after failed send');
+      await tester.pump();
+      await tester.tap(getSend());
+      await settle(tester);
+      expect(transport.requests.where((request) => request.method == 'POST'),
+          hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text,
+          'Keep after failed send');
+    });
+  });
+
+  testWidgets('late success cannot erase newer remounted canonical draft',
+      (tester) async {
+    await withDrafts(tester, () async {
+      await showRoom(tester);
+      transport.sending = Completer<ResponseBody>();
+      await tester.enterText(getDraft(), 'Submitted draft');
+      await tester.pump();
+      await tester.tap(getSend());
+      for (var i = 0; i < 6; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(transport.requests.where((request) => request.method == 'POST'),
+          hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      await tester.enterText(getDraft(), 'Newer keystrokes');
+      await tester.pump();
+      transport.sending!
+          .complete(MessageTransport.jsonResponse({'id': 'sent'}));
+      await settle(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text,
+          'Newer keystrokes');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      expect(tester.widget<TextField>(getDraft()).controller!.text,
+          'Newer keystrokes');
+    });
+  });
+
+  testWidgets('late success clears unchanged remounted canonical draft',
+      (tester) async {
+    await withDrafts(tester, () async {
+      await showRoom(tester);
+      transport.sending = Completer<ResponseBody>();
+      await tester.enterText(getDraft(), 'Submitted draft');
+      await tester.pump();
+      await tester.tap(getSend());
+      for (var i = 0; i < 6; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(transport.requests.where((request) => request.method == 'POST'),
+          hasLength(1));
+      final owner = app.accountCoordinator!.currentContext!;
+      final lease =
+          messageDrafts.leaseFor(owner.uid, owner.storage.boxes['drafts']!)!;
+      const target = DraftTarget('room-a');
+      final submittedRevision = lease.read(target)!.revision;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showRoom(tester);
+      expect(lease.read(target)!.revision, submittedRevision,
+          reason: 'Remount/focus must not change the content revision');
+      transport.sending!
+          .complete(MessageTransport.jsonResponse({'id': 'sent'}));
+      await settle(tester);
+      expect(lease.read(target), isNull,
+          reason: 'Confirmed send must remove its unchanged stored revision');
+      expect(tester.widget<TextField>(getDraft()).controller!.text, isEmpty);
+    });
+  });
 
   List<Map<String, dynamic>> sentMessages() => transport.requests
       .where((request) => request.method == 'POST')
@@ -1286,6 +1438,8 @@ void main() {
   test('confirmed delete cannot resurrect from Hive after reopening room',
       () async {
     await enableCache();
+    await bloc.close();
+    bloc = MessagesBloc(webexApis: api);
     await loadCachedRoom();
     await app.messagesDatabase!.put('other-room', [
       {'id': 'unrelated'}
@@ -1306,23 +1460,27 @@ void main() {
 
   test('failed delete leaves Hive snapshot intact', () async {
     await enableCache();
+    await bloc.close();
+    bloc = MessagesBloc(webexApis: api);
     await loadCachedRoom();
-    final before = jsonEncode(app.messagesDatabase!.get('room-a'));
-    final cachedAt = app.messagesDatabase!.get('room-a_cached_at');
+    final key = MessageHistoryPages.headKey('room-a');
+    final before = jsonEncode(app.messagesDatabase!.get(key));
+    expect(before, isNot('null'));
     transport.failDelete = true;
     final failed = bloc.stream.firstWhere(
         (state) => state is MessagesLoaded && state.deleteError != null);
     bloc.add(const DeleteMessage('own'));
     final loaded =
         await failed.timeout(const Duration(seconds: 3)) as MessagesLoaded;
-    expect(jsonEncode(app.messagesDatabase!.get('room-a')), before);
-    expect(app.messagesDatabase!.get('room-a_cached_at'), cachedAt);
+    expect(jsonEncode(app.messagesDatabase!.get(key)), before);
     expect(loaded.messages.any((m) => m.id == 'own'), isTrue);
   });
 
   test('overlapping refresh cannot restore confirmed deletion in state or Hive',
       () async {
     await enableCache();
+    await bloc.close();
+    bloc = MessagesBloc(webexApis: api);
     await loadCachedRoom();
     transport.deleting = Completer<ResponseBody>();
     final pending = bloc.stream.firstWhere((state) =>
@@ -1348,8 +1506,9 @@ void main() {
     final loaded =
         await refreshed.timeout(const Duration(seconds: 3)) as MessagesLoaded;
     expect(loaded.messages.any((m) => m.id == 'own'), isFalse);
-    final cached = app.messagesDatabase!.get('room-a') as List?;
-    expect(cached?.any((item) => item['id'] == 'own') ?? false, isFalse);
+    final cached = await MessageHistoryPages(app.messagesHistory)
+        .readPage(MessageHistoryPages.headKey('room-a'));
+    expect(cached?.rows.any((item) => item['id'] == 'own') ?? false, isFalse);
     await bloc.close();
     bloc = MessagesBloc(webexApis: api);
     expect(
@@ -1471,6 +1630,7 @@ void main() {
       await showRoom(tester);
       expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
       expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+      expect(find.byKey(const ValueKey('neutral-message-own')), findsNothing);
       expect(find.text('Preparing conversation…'), findsOneWidget);
     } finally {
       transport.accountGate!.complete(MessageTransport.jsonResponse({
@@ -1526,7 +1686,135 @@ void main() {
     }
   });
 
-  testWidgets('bubbles wait for identity and first appear on the correct side',
+  testWidgets(
+      'verified legacy session identity survives remount with offline me',
+      (tester) async {
+    await showRoom(tester);
+    expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    transport.accountGate = Completer<ResponseBody>();
+    try {
+      await showRoom(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.text('Preparing conversation…'), findsNothing);
+      transport.accountGate!.complete(
+          MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+      expect(find.text('Unable to identify your account'), findsNothing);
+    } finally {
+      if (!transport.accountGate!.isCompleted) {
+        transport.accountGate!.complete(
+            MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await settle(tester);
+    }
+  });
+
+  testWidgets(
+      'wrong background me cannot replace verified legacy session owner',
+      (tester) async {
+    await showRoom(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    transport.accountGate = Completer<ResponseBody>();
+    await showRoom(tester);
+    transport.accountGate!.complete(MessageTransport.jsonResponse({
+      'id': 'wrong-owner',
+      'emails': ['other@example.com'],
+      'displayName': 'Wrong returned owner',
+    }));
+    await settle(tester);
+    expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+    expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+    expect(find.byKey(const ValueKey('own-message-incoming')), findsNothing);
+    expect(find.text('Wrong returned owner'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    transport.accountGate = null;
+    transport.failAccount = true;
+    await showRoom(tester);
+    expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+  });
+
+  for (final boundary in ['api', 'generation', 'box', 'restore', 'recovery']) {
+    testWidgets('verified legacy identity cannot cross $boundary boundary',
+        (tester) async {
+      await withDatabases(tester, () async {
+        app.currentUserDatabase =
+            await tester.runAsync(() => Hive.openBox('verified-self'));
+        final generation = app.currentAccountGeneration;
+        final restore = app.databaseRestoreInProgress.value;
+        final control = app.restoreControlDatabase;
+        try {
+          await showRoom(tester);
+          expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          if (boundary == 'api') {
+            await tester.runAsync(bloc.close);
+            api = WebexApis(
+                customApiClient: DioApiClient(dio: dio),
+                token: api.token,
+                mercuryClientFactory: (_) => TestMercury(mercury.stream));
+            bloc = MessagesBloc(webexApis: api);
+          } else if (boundary == 'generation') {
+            app.currentAccountGeneration++;
+          } else if (boundary == 'box') {
+            app.currentUserDatabase =
+                await tester.runAsync(() => Hive.openBox('replacement-self'));
+          } else if (boundary == 'restore') {
+            app.databaseRestoreInProgress.value = true;
+          } else {
+            app.restoreControlDatabase =
+                await tester.runAsync(() => Hive.openBox('identity-recovery'));
+            await tester.runAsync(() => app.restoreControlDatabase!
+                .put('pending', {'schemaVersion': 1, 'uids': <String>[]}));
+          }
+          transport.accountGate = Completer<ResponseBody>();
+          await showRoom(tester);
+          expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+          expect(
+              find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+          if (boundary == 'restore' || boundary == 'recovery') {
+            expect(find.byKey(const ValueKey('neutral-message-own')),
+                findsNothing);
+          }
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          if (transport.accountGate?.isCompleted == false) {
+            transport.accountGate!.complete(MessageTransport.jsonResponse({
+              'id': 'me',
+              'emails': ['me@example.com']
+            }));
+          }
+          await settle(tester);
+          app.currentAccountGeneration = generation;
+          app.databaseRestoreInProgress.value = restore;
+          app.restoreControlDatabase = control;
+        }
+      });
+    });
+  }
+
+  testWidgets('unverified cached me cannot bypass offline identity check',
+      (tester) async {
+    await withDatabases(tester, () async {
+      app.currentUserDatabase =
+          await tester.runAsync(() => Hive.openBox('unverified-self'));
+      await tester.runAsync(() => app.currentUserDatabase!.put('me', {
+            'id': 'me',
+            'emails': ['me@example.com'],
+          }));
+      transport.failAccount = true;
+      await showRoom(tester);
+      expect(find.text('Unable to identify your account'), findsNothing);
+      expect(find.byKey(const ValueKey('neutral-message-own')), findsOneWidget);
+      expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+      expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
+    });
+  });
+
+  testWidgets(
+      'timeline waits for identity before positioning its first bubbles',
       (tester) async {
     transport.accountGate = Completer<ResponseBody>();
     await showRoom(tester);
@@ -1534,6 +1822,8 @@ void main() {
     for (var frame = 0; frame < 3; frame++) {
       expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
       expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+      expect(find.byKey(const ValueKey('neutral-message-own')), findsNothing);
+      expect(find.text('Preparing conversation…'), findsOneWidget);
       expect(find.text('Incoming in room-a'), findsNothing);
       await tester.pump(const Duration(milliseconds: 100));
     }
@@ -1553,13 +1843,29 @@ void main() {
     expect(find.byKey(const ValueKey('incoming-message-own')), findsNothing);
   });
 
-  testWidgets('identity failure keeps bubbles hidden and can retry',
+  testWidgets('identity failure keeps neutral bubbles visible and can retry',
       (tester) async {
     transport.failAccount = true;
     await showRoom(tester);
-    expect(find.text('Incoming in room-a'), findsNothing);
-    expect(renderedMarkdown(), findsNothing);
-    expect(find.text('Unable to identify your account'), findsOneWidget);
+    expect(find.text('Incoming in room-a'), findsOneWidget);
+    expect(renderedMarkdown(), findsOneWidget);
+    expect(find.byKey(const ValueKey('neutral-message-own')), findsOneWidget);
+    expect(find.text('Unable to identify your account'), findsNothing);
+    final captureDirectory =
+        Platform.environment['WEBEXLITE_MESSAGE_CAPTURE_DIR'];
+    if (captureDirectory != null) {
+      await showRoom(tester, brightness: Brightness.dark);
+      expect(find.byKey(const ValueKey('neutral-message-own')), findsOneWidget);
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(const ValueKey('conversation-capture')));
+      await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        await File('$captureDirectory/identity-unavailable.png')
+            .writeAsBytes(bytes!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
     transport.failAccount = false;
     await tester.tap(find.text('Retry account'));
     await settle(tester);
@@ -1570,13 +1876,15 @@ void main() {
         hasLength(1));
   });
 
-  testWidgets('invalid identity does not paint provisional bubbles',
+  testWidgets('invalid identity cannot classify neutral bubbles',
       (tester) async {
     transport.accountId = ' ';
     await showRoom(tester);
-    expect(find.text('Incoming in room-a'), findsNothing);
-    expect(renderedMarkdown(), findsNothing);
-    expect(find.text('Unable to identify your account'), findsOneWidget);
+    expect(find.text('Incoming in room-a'), findsOneWidget);
+    expect(renderedMarkdown(), findsOneWidget);
+    expect(find.byKey(const ValueKey('neutral-message-own')), findsOneWidget);
+    expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
+    expect(find.text('Unable to identify your account'), findsNothing);
   });
 
   testWidgets(
@@ -1585,8 +1893,9 @@ void main() {
     transport.accountGate = Completer<ResponseBody>();
     await showRoom(tester);
     await tester.pump(const Duration(seconds: 16));
-    expect(find.text('Incoming in room-a'), findsNothing);
-    expect(find.text('Unable to identify your account'), findsOneWidget);
+    expect(find.text('Incoming in room-a'), findsOneWidget);
+    expect(find.byKey(const ValueKey('neutral-message-own')), findsOneWidget);
+    expect(find.text('Unable to identify your account'), findsNothing);
     final expired = transport.accountGate!;
     transport.accountGate = null;
     await tester.tap(find.text('Retry account'));

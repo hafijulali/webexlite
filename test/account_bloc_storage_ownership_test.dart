@@ -10,6 +10,7 @@ import 'package:packer/network/apiclient.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/message_history_pages.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
@@ -92,6 +93,9 @@ class _HeldWrite extends Fake implements Box<dynamic> {
   dynamic get(dynamic key, {dynamic defaultValue}) =>
       inner.get(key, defaultValue: defaultValue);
   @override
+  bool containsKey(dynamic key) => inner.containsKey(key);
+
+  @override
   Future<void> put(dynamic key, dynamic value) async {
     await inner.put(key, value);
     if (key == this.key) {
@@ -99,6 +103,9 @@ class _HeldWrite extends Fake implements Box<dynamic> {
       await release.future;
     }
   }
+
+  @override
+  Future<void> flush() => inner.flush();
 
   @override
   Future<void> putAll(Map<dynamic, dynamic> entries) async {
@@ -201,9 +208,10 @@ void main() {
     });
   }
 
-  test('a held message metadata write cannot continue into a rebound account',
+  test('a held message page write cannot continue into a rebound account',
       () async {
-    final held = _HeldWrite(a['messages']!, 'room_cached_at');
+    final held =
+        _HeldWrite(a['messages']!, MessageHistoryPages.headKey('room'));
     app.messagesDatabase = held;
     final bloc = MessagesBloc(webexApis: _Api());
     blocs.add(bloc);

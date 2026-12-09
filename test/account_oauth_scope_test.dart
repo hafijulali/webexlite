@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
@@ -38,6 +39,37 @@ class _RetainedAccountState extends State<_RetainedAccount> {
 void main() {
   tearDown(() {
     app.activeWebexApi.value = null;
+  });
+
+  testWidgets('malformed live callback is contained without replacing account',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        const MethodChannel('com.llfbandit.app_links/messages'),
+        (_) async => null);
+    late MockStreamHandlerEventSink events;
+    messenger.setMockStreamHandler(
+        const EventChannel('com.llfbandit.app_links/events'),
+        MockStreamHandler.inline(onListen: (_, sink) {
+          events = sink;
+        }));
+    final activeApi = _Api();
+    app.activeWebexApi.value = activeApi;
+    late LoginController controller;
+    await tester.pumpWidget(MaterialApp(
+        home: AccountOAuthScope(child: Builder(builder: (context) {
+      controller = AccountOAuthScope.maybeControllerOf(context)!;
+      return const Scaffold(body: Text('Selected account retained'));
+    }))));
+    await tester.pump();
+    events.success('webexlite://callback?code=%FF&state=synthetic');
+    await tester.pump();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(controller.phase, LoginPhase.error);
+    expect(app.activeWebexApi.value, same(activeApi));
+    expect(find.text('Selected account retained'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('root cancellation revokes a persisted attempt after reload',

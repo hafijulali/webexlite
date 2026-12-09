@@ -79,6 +79,35 @@ void main() {
   });
 
   test(
+      'restart handoff retains legacy favorites without assigning unowned rows',
+      () async {
+    final favorite = {'id': 'synthetic-room', 'title': 'Saved legacy room'};
+    var favorites = await Hive.openBox<dynamic>('favorites');
+    await currentuser.clear();
+    await settings.put('Token', token.toJson());
+    expect(await migration().run(), isTrue);
+    await favorites.put('synthetic-room', favorite);
+    // A later verified self lookup can make the next startup eligible for handoff.
+    await currentuser.put('me', {'id': 'person-A'});
+    await Hive.close();
+    Hive.init(directory.path);
+    settings = await Hive.openBox('settings');
+    catalog = await Hive.openBox('accounts');
+    messages = await Hive.openBox('messages');
+    currentuser = await Hive.openBox('currentuser');
+    favorites = await Hive.openBox<dynamic>('favorites');
+    repository = AccountRepository(accountsBox: catalog, settingsBox: settings);
+    storage = AccountStorage();
+    await repository.recover();
+    expect(await migration().run(), isFalse);
+    final canonical = await storage.open(repository.state.activeUid!);
+    expect(canonical.boxes['favorites']!.values, isEmpty,
+        reason: 'Credential handoff must not claim unbound legacy cache rows');
+    expect(favorites.get('synthetic-room'), favorite,
+        reason: 'The legacy favorite is retained on disk, not deleted');
+  });
+
+  test(
       'missing cached identity defers without lookup or credential/cache changes',
       () async {
     await currentuser.clear();

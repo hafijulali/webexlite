@@ -25,11 +25,19 @@ import 'core/services/chat_notification_preferences.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
 import 'core/services/legacy_account_migration.dart';
+import 'core/services/legacy_account_profile.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
 import 'core/services/message_notifications.dart';
+import 'core/services/message_drafts.dart';
 import 'core/services/notification_platform.dart';
 import 'core/services/app_logging.dart';
+import 'core/services/startup_failure.dart';
+import 'core/services/settings_journal_recovery_stub.dart'
+    if (dart.library.io) 'core/services/settings_journal_recovery.dart';
+import 'core/services/history_storage.dart';
+import 'core/services/room_inbox_cache.dart';
+import 'core/services/unread_room_snapshots.dart';
 import 'screens/home_page/home_page.dart';
 import 'screens/login_page/login_page.dart';
 import 'screens/messages_page/messages_page.dart';
@@ -60,12 +68,161 @@ bool get databaseRestoreNeedsRecovery =>
 Box<dynamic>? accountPreferencesDatabase;
 Future<void> Function()? cancelPendingAccountOAuth;
 final legacyDatabaseBoxes = <String, Box<dynamic>>{};
+Future<Box<dynamic>> Function(String)? _legacyBoxLoader;
+HistoryStorage? _historyStorage;
+Map<String, HistoryCache> _historyCaches = const {};
+
+Future<Box<dynamic>> _legacyBox(String name) async {
+  final existing = legacyDatabaseBoxes[name];
+  if (existing != null && existing.isOpen) return existing;
+  final load = _legacyBoxLoader;
+  if (load == null) throw StateError('Legacy storage is unavailable.');
+  final box = await load(name);
+  return legacyDatabaseBoxes[name] = box;
+}
+
+/// Backup and restore deliberately request the complete legacy store set.
+Future<Map<String, BoxBase<dynamic>>> openLegacyBackupBoxes() async {
+  final stores = <String, BoxBase<dynamic>>{};
+  for (final name in const {
+    'settings',
+    'block',
+    'people',
+    'currentuser',
+    'search',
+    'rooms',
+    'messages',
+    'calls',
+    'meetings',
+    'favorites',
+    'webexlite',
+  }) {
+    final existing = legacyDatabaseBoxes[name];
+    final history = _historyStorage;
+    stores[name] = history != null &&
+            AccountStorage.deferredNames.contains(name)
+        ? await history.openLogical(name,
+            legacyMetadata: AccountStorage.legacyMetadataNames.contains(name))
+        : existing?.isOpen == true
+            ? existing!
+            : await _legacyBox(name);
+  }
+  return stores;
+}
+
+UnreadRoomSnapshots? get accountUnreadSnapshots {
+  final coordinator = accountCoordinator;
+  final history = coordinator?.storage.historyStorage;
+  final owner = coordinator?.currentContext;
+  if (coordinator == null ||
+      coordinator.legacyMode ||
+      history?.directory == null ||
+      owner == null ||
+      !identical(owner.storage.preferences, accountPreferencesDatabase)) {
+    return null;
+  }
+  return UnreadRoomSnapshots(history!);
+}
+
+HistoryCache? get messagesHistory => _historyFor('messages', messagesDatabase);
+HistoryCache? get callsHistory => _historyFor('calls', callsDatabase);
+HistoryCache? get meetingsHistory => _historyFor('meetings', meetingsDatabase);
+HistoryCache? get deferredPeopleCache => _historyCaches['people'];
+HistoryCache? get deferredSearchCache => _historyCaches['search'];
+HistoryCache? get roomsInboxCache =>
+    _historyCaches[AccountStorage.roomsInboxName];
+HistoryCache? get roomsStore {
+  final injected = roomsDatabase;
+  if (injected == null) return _historyCaches['rooms'];
+  final generation = currentAccountGeneration;
+  return HistoryCache(() async => injected,
+      isCurrent: () =>
+          generation == currentAccountGeneration &&
+          identical(injected, roomsDatabase) &&
+          !databaseRestoreInProgress.value &&
+          !databaseRestoreNeedsRecovery);
+}
+
+HistoryCache? get attachmentHistory => _historyFor(
+    'webexlite',
+    accountCoordinator?.currentContext?.storage.boxes['webexlite'] ??
+        (_legacyBoxLoader == null && Hive.isBoxOpen('webexlite')
+            ? Hive.box<dynamic>('webexlite')
+            : null));
+
+void refreshHistoryWriteBudgets() => _historyStorage?.invalidateWriteBudgets();
+
+/// Discard only presentation indexes before replacing durable room data.
+Future<void> invalidateRoomsInboxForRestore(Iterable<String> uids,
+    {HistoryStorage? accountStorage}) async {
+  Future<void> invalidate(HistoryStorage? storage, String name) async {
+    if (storage == null) return;
+    await storage.runExclusive(() async {
+      if (!Hive.isBoxOpen(name) && !await Hive.boxExists(name)) return;
+      final BoxBase<dynamic> box;
+      try {
+        box = await storage.open(name);
+      } on HistoryProjectionRejected {
+        // This derived file cannot serve a stale index after restore.
+        return;
+      }
+      if (!box.containsKey(RoomInboxCache.indexKey)) return;
+      await box.delete(RoomInboxCache.indexKey);
+      await box.flush();
+      storage.invalidateWriteBudgets();
+    });
+  }
+
+  await invalidate(_historyStorage, AccountStorage.roomsInboxName);
+  for (final uid in uids) {
+    await invalidate(accountStorage,
+        AccountStorage.namespace(uid, AccountStorage.roomsInboxName));
+  }
+}
+
+Future<T> runHistorySnapshot<T>(Future<T> Function() snapshot) {
+  final storage = _historyStorage;
+  return storage == null ? snapshot() : storage.runExclusive(snapshot);
+}
+
+HistoryCache? _historyFor(String name, Box<dynamic>? eager) {
+  if (eager == null) return _historyCaches[name];
+  // Compatibility for embedders, injected storage, and legacy test fixtures.
+  final generation = currentAccountGeneration;
+  return HistoryCache(() async => eager,
+      isCurrent: () => generation == currentAccountGeneration);
+}
+
+void _bindHistory(HistoryStorage? storage, String? uid) {
+  final preferences =
+      uid == null ? settingsDatabase : accountPreferencesDatabase;
+  final generation = currentAccountGeneration;
+  _historyCaches = storage == null
+      ? const {}
+      : {
+          for (final logical in {
+            ...AccountStorage.deferredNames,
+            AccountStorage.roomsInboxName,
+          })
+            logical: storage.scope(
+                uid == null ? logical : AccountStorage.namespace(uid, logical),
+                legacyMetadata:
+                    AccountStorage.legacyMetadataNames.contains(logical),
+                invalidations: logical == 'messages' ? preferences : null,
+                isCurrent: () =>
+                    generation == currentAccountGeneration &&
+                    !databaseRestoreInProgress.value &&
+                    !databaseRestoreNeedsRecovery),
+        };
+}
 
 final chatNotificationPreferences = ChatNotificationPreferences(
   read: (key) => settingsDatabase?.get(key),
   write: (key, value) async {
     final settings = settingsDatabase;
-    if (databaseRestoreInProgress.value || settings == null || !settings.isOpen) {
+    if (databaseRestoreInProgress.value ||
+        settings == null ||
+        !settings.isOpen) {
       throw StateError('Notification preferences storage is unavailable.');
     }
     await settings.put(key, value);
@@ -75,7 +232,9 @@ final chatNotificationPreferences = ChatNotificationPreferences(
     final context = coordinator?.currentContext;
     final box = context?.account.userId == accountId
         ? context?.storage.preferences
-        : coordinator == null || coordinator.legacyMode ? settingsDatabase : null;
+        : coordinator == null || coordinator.legacyMode
+            ? settingsDatabase
+            : null;
     return ChatNotificationStore(
       read: (key) => box?.isOpen == true ? box!.get(key) : null,
       write: (key, value) async {
@@ -117,11 +276,103 @@ int currentAccountGeneration = 0;
 // removed. Storage publication alone must not start a session mid-restore.
 final databaseRestoreInProgress = ValueNotifier<bool>(false);
 final activeWebexApi = ValueNotifier<WebexApis?>(null);
+final _legacyProfiles = LegacyAccountProfileHydrator(currentSession: () {
+  final coordinator = accountCoordinator;
+  final api = activeWebexApi.value;
+  final settings = settingsDatabase;
+  final box = currentUserDatabase;
+  if (coordinator == null ||
+      !coordinator.legacyMode ||
+      coordinator.busy ||
+      api == null ||
+      settings == null ||
+      box == null) {
+    return null;
+  }
+  final generation = currentAccountGeneration;
+  final state = coordinator.repository.state.toMap();
+  bool current() =>
+      identical(accountCoordinator, coordinator) &&
+      coordinator.legacyMode &&
+      coordinator.accounts.isEmpty &&
+      coordinator.currentContext == null &&
+      coordinator.activeUid == null &&
+      identical(activeWebexApi.value, api) &&
+      identical(_legacyAccountServices?.current, api) &&
+      identical(settingsDatabase, settings) &&
+      identical(currentUserDatabase, box) &&
+      identical(legacyDatabaseBoxes['currentuser'], box) &&
+      generation == currentAccountGeneration &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery &&
+      const DeepCollectionEquality()
+          .equals(state, coordinator.repository.state.toMap());
+  return LegacyProfileSession(
+      api: api,
+      settings: settings,
+      profileBox: box,
+      isCurrent: current,
+      commit: (write) => coordinator.runSnapshot(write));
+});
+
+/// Verified display metadata only; it never claims ownership of imported caches.
+final ValueNotifier<Map<String, dynamic>?> legacyAccountProfile =
+    _legacyProfiles.profile;
+final ValueNotifier<bool> legacyProfileLoading = _legacyProfiles.loading;
+
+/// Returns the identity verified for the currently published legacy credential.
+Map<String, dynamic>? verifiedLegacyChatIdentity(WebexApis api) =>
+    _legacyProfiles.verifiedChatIdentity(api);
+
+Future<void> refreshLegacyAccountProfile() {
+  _observeLegacyProfileAuthority();
+  return _legacyProfiles.refresh();
+}
+
+bool _legacyProfileObserversAttached = false;
+void _observeLegacyProfileAuthority() {
+  if (_legacyProfileObserversAttached) return;
+  _legacyProfileObserversAttached = true;
+  activeWebexApi.addListener(_legacyProfiles.invalidate);
+  databaseRestoreInProgress.addListener(() {
+    if (databaseRestoreInProgress.value) _legacyProfiles.invalidate();
+  });
+}
+
 Future<void> Function()? databaseRestoreUiBarrier;
+
+/// Stops in-memory session authority before a startup exit. This deliberately
+/// leaves catalog credentials, databases, ownership and OAuth intent storage
+/// untouched. The caller must not release the lock if shutdown fails.
+Future<void> stopServicesForStartupExit() async {
+  ++currentAccountGeneration;
+  messageDrafts.detach();
+  await messageDrafts.drain;
+  _pendingLegacyConnection = null;
+  _pendingLegacyAuthority = null;
+  activeWebexApi.value = null;
+  token = null;
+  accessToken = null;
+  currentUserEmail = null;
+  currentRoomId = null;
+  currentRoomTitle = null;
+  currentRoomType = null;
+  accountPreferencesDatabase = null;
+  messageNotifications.discardPendingIntents();
+  messageNotifications.endSession();
+  final coordinator = accountCoordinator;
+  await coordinator?.close();
+  if (identical(accountCoordinator, coordinator)) accountCoordinator = null;
+  final legacy = _legacyAccountServices;
+  await legacy?.update(null);
+  if (identical(_legacyAccountServices, legacy)) _legacyAccountServices = null;
+  await _serviceSession.update(null);
+}
 
 Future<void> pauseServicesForDatabaseRestore(
     {WebexServiceSession? services}) async {
   ++currentAccountGeneration;
+  messageDrafts.detach();
   accountPreferencesDatabase = null;
   _pendingLegacyConnection = null;
   _pendingLegacyAuthority = null;
@@ -131,6 +382,7 @@ Future<void> pauseServicesForDatabaseRestore(
   token = null;
   accessToken = null;
   await databaseRestoreUiBarrier?.call();
+  await messageDrafts.drain;
   // Drain queued service changes and close Mercury before touching databases.
   await (services ?? _legacyAccountServices ?? _serviceSession).update(null);
 }
@@ -223,180 +475,94 @@ Future<void> _initConfig() async {
 
 Future<void> _initDatabase() async {
   logger?.debug('start', source: 'initDatabase');
-  await acquireStorageOwnership();
-  if (kIsWeb) {
-    await Hive.initFlutter(Constants().appName);
-    logger?.debug('Hive initialized for web with ${Constants().appName}',
-        source: 'initDatabase');
-  } else {
-    final databaseFilePath = kReleaseMode
-        ? (await getApplicationDocumentsDirectory()).path
-        : (await getTemporaryDirectory()).path;
-    Hive.init(databaseFilePath);
-    logger?.debug('Hive initialized for non-web with path: $databaseFilePath',
-        source: 'initDatabase');
-  }
+  await startupPhase(StartupPhase.ownership, acquireStorageOwnership);
+  String? directory;
+  await startupPhase(StartupPhase.databaseInitialization, () async {
+    if (kIsWeb) {
+      await Hive.initFlutter(Constants().appName);
+    } else {
+      directory = kReleaseMode
+          ? (await getApplicationDocumentsDirectory()).path
+          : (await getTemporaryDirectory()).path;
+      Hive.init(directory);
+    }
+  });
 
-  try {
-    settingsDatabase = await Hive.openBox<dynamic>(
-      Constants().settingsDatabaseFileName,
-    );
-    logger?.debug(
-        'settingsDatabase opened successfully. Is null: ${settingsDatabase == null}',
-        source: 'initDatabase');
-  } catch (e) {
-    logger?.error('Error opening settingsDatabase: $e', source: 'initDatabase');
-    settingsDatabase = null;
-  }
+  await openStartupDatabases(directory: directory);
+}
 
-  try {
-    blockDatabase = await Hive.openBox<dynamic>(
-      Constants().blockDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening blockDatabase: $e', source: 'initDatabase');
-    blockDatabase = null;
+@visibleForTesting
+Future<void> openStartupDatabases({
+  required String? directory,
+  Future<Box<dynamic>> Function()? catalogOpener,
+}) async {
+  legacyDatabaseBoxes.clear();
+  final loading = <String, Future<Box<dynamic>>>{};
+  _legacyBoxLoader = (name) => loading.putIfAbsent(
+      name,
+      () => startupPhase(StartupPhase.legacyDatabase, () async {
+            if (directory != null) {
+              for (final suffix in const ['hive', 'hivec']) {
+                final file = File('${directory}/${name.toLowerCase()}.$suffix');
+                if (await file.exists()) {
+                  debugPrint(
+                      'WebexLite startup store=$name type=$suffix bytes=${await file.length()}');
+                }
+              }
+            }
+            debugPrint('WebexLite startup opening store=$name');
+            final box = await Hive.openBox<dynamic>(name, crashRecovery: false);
+            debugPrint('WebexLite startup opened store=$name');
+            return box;
+          }));
+  _historyStorage = HistoryStorage(directory, segmentRecords: true);
+  if (directory != null) {
+    debugPrint('WebexLite startup checking settings journal');
+    await startupPhase(
+        StartupPhase.legacyDatabase, () => recoverSettingsJournal(directory));
+    debugPrint('WebexLite startup settings journal ready');
   }
-
-  try {
-    peopleDatabase = await Hive.openBox<dynamic>(
-      Constants().peopleDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening peopleDatabase: $e', source: 'initDatabase');
-    peopleDatabase = null;
-  }
-
-  try {
-    currentUserDatabase = await Hive.openBox<dynamic>(
-      Constants().currentUserDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening currentUserDatabase: $e',
-        source: 'initDatabase');
-    currentUserDatabase = null;
-  }
-
-  try {
-    searchDatabase = await Hive.openBox<dynamic>(
-      Constants().searchDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening searchDatabase: $e', source: 'initDatabase');
-    searchDatabase = null;
-  }
-
-  try {
-    roomsDatabase = await Hive.openBox<dynamic>(
-      Constants().roomsDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening roomsDatabase: $e', source: 'initDatabase');
-    roomsDatabase = null;
-  }
-
-  try {
-    messagesDatabase = await Hive.openBox<dynamic>(
-      Constants().messagesDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening messagesDatabase: $e', source: 'initDatabase');
-    messagesDatabase = null;
-  }
-
-  try {
-    meetingsDatabase = await Hive.openBox<dynamic>(
-      Constants().meetingsDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening meetingsDatabase: $e', source: 'initDatabase');
-    meetingsDatabase = null;
-  }
-
-  try {
-    callsDatabase = await Hive.openBox<dynamic>(
-      Constants().callsDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening callsDatabase: $e', source: 'initDatabase');
-    callsDatabase = null;
-  }
-
-  try {
-    favoritesDatabase = await Hive.openBox<dynamic>(
-      Constants().favoritesDatabaseFileName,
-    );
-  } catch (e) {
-    logger?.error('Error opening favoritesDatabase: $e',
-        source: 'initDatabase');
-    favoritesDatabase = null;
-  }
-
-  try {
-    await Hive.openBox<dynamic>(Constants().appName);
-  } catch (e) {
-    logger?.error('Error opening webexlite Hive box: $e',
-        source: 'initDatabase');
-  }
-
-  roomsDatabaseFilePath = roomsDatabase?.path.toString();
-  messagesDatabaseFilePath = messagesDatabase?.path.toString();
-  meetingsDatabaseFilePath = meetingsDatabase?.path.toString();
-  callsDatabaseFilePath = callsDatabase?.path.toString();
-  favoritesDatabaseFilePath = favoritesDatabase?.path.toString();
-  settingsDatabaseFilePath = settingsDatabase?.path.toString();
-  peopleDatabaseFilePath = peopleDatabase?.path.toString();
-  searchDatabaseFilePath = searchDatabase?.path.toString();
-  if (!kIsWeb && roomsDatabaseFilePath != null) {
-    databaseDirectory = Directory(roomsDatabaseFilePath!).parent;
-  }
-  final legacy = <String, Box<dynamic>?>{
-    'settings': settingsDatabase,
-    'block': blockDatabase,
-    'people': peopleDatabase,
-    'currentuser': currentUserDatabase,
-    'search': searchDatabase,
-    'rooms': roomsDatabase,
-    'messages': messagesDatabase,
-    'meetings': meetingsDatabase,
-    'calls': callsDatabase,
-    'favorites': favoritesDatabase,
-    'webexlite': Hive.isBoxOpen(Constants().appName)
-        ? Hive.box<dynamic>(Constants().appName) : null,
-  };
-  if (legacy.values.any((box) => box == null || !box.isOpen)) {
-    throw StateError('Local storage could not be opened. No data was replaced.');
-  }
-  legacyDatabaseBoxes
-    ..clear()
-    ..addAll(legacy.cast<String, Box<dynamic>>());
-  accountsDatabase = await openAccountCatalog();
-  restoreControlDatabase = await Hive.openBox<dynamic>('restore_control',
-      crashRecovery: false);
+  settingsDatabase = await _legacyBox(Constants().settingsDatabaseFileName);
+  settingsDatabaseFilePath = settingsDatabase?.path;
+  databaseDirectory = directory == null ? null : Directory(directory);
+  accountsDatabase = await startupPhase(
+      StartupPhase.accountCatalog, catalogOpener ?? openAccountCatalog);
+  restoreControlDatabase = await startupPhase(StartupPhase.restoreControl,
+      () => Hive.openBox<dynamic>('restore_control', crashRecovery: false));
 }
 
 Future<void> initApp() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await _initConfig();
-  logger = await createAppLogger(debugEnabled: () => enableDebug);
+  await startupPhase(StartupPhase.configuration, _initConfig, retrySafe: true);
+  logger = await startupPhase(StartupPhase.logging,
+      () => createAppLogger(debugEnabled: () => enableDebug),
+      retrySafe: true);
   logger?.debug("start", source: 'initApp');
-  await dotenv.load(fileName: ".env");
+  await startupPhase(
+      StartupPhase.environment, () => dotenv.load(fileName: '.env'),
+      retrySafe: true);
   logger?.debug("dotenv loaded", source: 'initApp');
-  await _initDatabase(); // Call _initDatabase first
+  await startupPhase(StartupPhase.databaseInitialization, _initDatabase);
   logger?.debug("database initialized", source: 'initApp');
 
-  // Never request browser/OS permission without an explicit Settings gesture.
-  await messageNotifications.initialize();
+  // Optional notification setup starts after the bootstrap's first frame and
+  // does not gate local storage or the inbox. Permission still requires an
+  // explicit Settings gesture.
 
   // Initialize theme notifier
-  appThemeNotifier.value = settingsDatabase?.get(
-        Constants().appThemeSettingsKey,
-        defaultValue: Constants().systemTheme,
-      ) ??
-      Constants().systemTheme;
+  await startupPhase(StartupPhase.settings, () async {
+    appThemeNotifier.value = settingsDatabase?.get(
+          Constants().appThemeSettingsKey,
+          defaultValue: Constants().systemTheme,
+        ) ??
+        Constants().systemTheme;
+  });
 
-  await _initCloud();
-  await logger?.log('Application initialized', source: 'initApp');
+  await startupPhase(StartupPhase.services, _initCloud);
+  await startupPhase(
+      StartupPhase.logging,
+      () async =>
+          await logger?.log('Application initialized', source: 'initApp'));
   logger?.debug("cloud initialized", source: 'initApp');
 }
 
@@ -429,6 +595,7 @@ Future<WebexApis?> resumeLegacyAccountServices({
   required AccountState expectedState,
   WebexServiceSession? services,
 }) async {
+  _observeLegacyProfileAuthority();
   const equality = DeepCollectionEquality();
   // Snapshot before the coordinator busy notification can invoke other writers.
   final credential = jsonDecode(jsonEncode(expectedCredential));
@@ -448,8 +615,19 @@ Future<WebexApis?> resumeLegacyAccountServices({
           throw const FormatException('Missing credential');
         }
         _publishAccountContext(null);
+        if (_legacyBoxLoader != null) {
+          for (final name in const {
+            'currentuser',
+            'block',
+            'favorites',
+          }) {
+            if (!ownsSession()) throw StateError('Legacy session superseded');
+            await _legacyBox(name);
+          }
+        }
         final api = await activeServices.prepare(saved);
         if (!ownsSession()) throw StateError('Legacy session superseded');
+        _bindHistory(_historyStorage, null);
         // All caches belong to this sole legacy runtime, never a canonical UID.
         currentUserDatabase = legacyDatabaseBoxes['currentuser'];
         blockDatabase = legacyDatabaseBoxes['block'];
@@ -510,6 +688,7 @@ void startRestoredLegacySession(WebexApis api) {
   _pendingLegacyConnection = null;
   _pendingLegacyAuthority = null;
   _legacyAccountServices?.connect();
+  unawaited(refreshLegacyAccountProfile().catchError((Object _) {}));
 }
 
 /// Wires the account authority once. Optional factories keep native vault and
@@ -525,15 +704,24 @@ Future<void> initializeAccountServices({
   if (catalog == null || settings == null) {
     throw StateError('Account storage is unavailable.');
   }
-  final repository = AccountRepository(accountsBox: catalog, settingsBox: settings);
+  final repository =
+      AccountRepository(accountsBox: catalog, settingsBox: settings);
   final interruptedRestore = databaseRestoreNeedsRecovery;
   // Invalid durable metadata is a storage failure, not an online sign-in error.
   // Do not mount a writable empty chooser over a catalog that failed recovery.
-  if (!interruptedRestore) await repository.recover();
-  final stores = storage ?? AccountStorage();
+  if (!interruptedRestore) {
+    await startupPhase(StartupPhase.accountRecovery, repository.recover);
+  }
+  if (!interruptedRestore &&
+      _legacyBoxLoader != null &&
+      settings.get(Constants().tokenSettingsKey) != null) {
+    await _legacyBox('currentuser');
+  }
+  final stores = storage ?? AccountStorage(historyStorage: _historyStorage);
   final verify = verifyCandidate ?? _verifyAccountCandidate;
   final migration = LegacyAccountMigration(
-    repository: repository, storage: stores,
+    repository: repository,
+    storage: stores,
     legacyBoxes: legacyDatabaseBoxes,
     beforePublish: () async {
       // Retire the sole legacy transport before publishing a canonical account.
@@ -541,13 +729,19 @@ Future<void> initializeAccountServices({
     },
   );
   final coordinator = AccountCoordinator(
-    repository: repository, storage: stores, verifyCandidate: verify,
-    sessionFactory: sessionFactory ?? (owner) => _accountSession(repository, owner),
+    repository: repository,
+    storage: stores,
+    verifyCandidate: verify,
+    sessionFactory:
+        sessionFactory ?? (owner) => _accountSession(repository, owner),
     migrateLegacy: migration.run,
     captureLegacyHandoff: migration.captureHandoff,
     onContext: _publishAccountContext,
     onTransition: (busy) => databaseRestoreInProgress.value = busy,
-    awaitUiDisposed: () async => await databaseRestoreUiBarrier?.call(),
+    awaitUiDisposed: () async {
+      await databaseRestoreUiBarrier?.call();
+      await messageDrafts.drain;
+    },
     cancelPendingOAuth: () async => await cancelPendingAccountOAuth?.call(),
   );
   accountCoordinator = coordinator;
@@ -573,8 +767,10 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
   if (databaseRestoreNeedsRecovery) {
     throw StateError('Finish restoring local data before signing in.');
   }
-  final api = WebexApis(token: candidate,
-      clientId: dotenv.env['CLIENT_ID'], clientSecret: dotenv.env['CLIENT_SECRET']);
+  final api = WebexApis(
+      token: candidate,
+      clientId: dotenv.env['CLIENT_ID'],
+      clientSecret: dotenv.env['CLIENT_SECRET']);
   // No socket, event subscription, global token or cached identity is involved.
   final me = await api.getMe().timeout(const Duration(seconds: 20));
   final id = me['id'];
@@ -585,11 +781,18 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
   String? email;
   if (emails is List) {
     for (final item in emails.whereType<String>()) {
-      if (item.trim().isNotEmpty) { email = item.trim(); break; }
+      if (item.trim().isNotEmpty) {
+        email = item.trim();
+        break;
+      }
     }
   }
-  return VerifiedAccount(token: api.token!, userId: id, userEmail: email,
-      displayName: me['displayName'] is String ? me['displayName'] as String : null);
+  return VerifiedAccount(
+      token: api.token!,
+      userId: id,
+      userEmail: email,
+      displayName:
+          me['displayName'] is String ? me['displayName'] as String : null);
 }
 
 final _refreshBindings = Expando<AccountRefreshBinding>();
@@ -617,27 +820,31 @@ class RealtimeUnavailableLog {
   void reset() => _warnedReasons.clear();
 }
 
-WebexServiceSession _accountSession(AccountRepository repository, AccountRecord owner) {
+WebexServiceSession _accountSession(
+    AccountRepository repository, AccountRecord owner) {
   if (databaseRestoreNeedsRecovery) {
-    throw StateError('Finish restoring local data before connecting an account.');
+    throw StateError(
+        'Finish restoring local data before connecting an account.');
   }
   final binding = AccountRefreshBinding(repository, owner);
   final connectionLog = RealtimeUnavailableLog();
   WebexApis? api;
   return WebexServiceSession(
     createApi: (credential) {
-      final created = createWebexRestApi(token: credential,
-        clientId: dotenv.env['CLIENT_ID'], clientSecret: dotenv.env['CLIENT_SECRET'],
-        onTokenRefreshed: (refreshed) async {
-          try {
-            await binding.persist(refreshed);
-          } catch (_) {
-            // The SDK callback is not awaited by its transport. Contain storage
-            // failures rather than leaking an unhandled credential exception.
-            logger?.warn('Account credential update could not be saved.',
-                source: 'accounts');
-          }
-        });
+      final created = createWebexRestApi(
+          token: credential,
+          clientId: dotenv.env['CLIENT_ID'],
+          clientSecret: dotenv.env['CLIENT_SECRET'],
+          onTokenRefreshed: (refreshed) async {
+            try {
+              await binding.persist(refreshed);
+            } catch (_) {
+              // The SDK callback is not awaited by its transport. Contain storage
+              // failures rather than leaking an unhandled credential exception.
+              logger?.warn('Account credential update could not be saved.',
+                  source: 'accounts');
+            }
+          });
       api = created;
       _refreshBindings[created] = binding;
       // Bind only after the canonical context and UID stores are published.
@@ -685,6 +892,12 @@ void _publishAccountContext(AccountContext? context) {
     token = context!.account.token;
     accessToken = token?.accessToken;
     currentUserEmail = context.account.userEmail;
+    messageDrafts.bind(
+        accountUid: context.uid, box: context.storage.boxes['drafts']!);
+    messageNotifications.bind(api,
+        accountUid: context.uid,
+        ownPersonId: context.account.userId,
+        notificationEpoch: context.account.notificationEpoch);
     return;
   }
   ++currentAccountGeneration;
@@ -697,6 +910,7 @@ void _publishAccountContext(AccountContext? context) {
   accountPreferencesDatabase = context?.storage.preferences;
   if (context != null) {
     final boxes = context.storage.boxes;
+    _bindHistory(accountCoordinator?.storage.historyStorage, context.uid);
     currentUserDatabase = boxes['currentuser'];
     blockDatabase = boxes['block'];
     peopleDatabase = boxes['people'];
@@ -706,8 +920,14 @@ void _publishAccountContext(AccountContext? context) {
     meetingsDatabase = boxes['meetings'];
     callsDatabase = boxes['calls'];
     favoritesDatabase = boxes['favorites'];
-    messageNotifications.bind(context.api);
+    messageDrafts.bind(accountUid: context.uid, box: boxes['drafts']!);
+    messageNotifications.bind(context.api,
+        accountUid: context.uid,
+        ownPersonId: context.account.userId,
+        notificationEpoch: context.account.notificationEpoch);
   } else {
+    _historyCaches = const {};
+    messageDrafts.detach();
     messageNotifications.endSession();
   }
   activeWebexApi.value = api;
@@ -737,7 +957,9 @@ Stream<WebexApis?> watchStoredTokenChanges({WebexServiceSession? services}) {
       final generation = currentAccountGeneration;
       final duringRestore = databaseRestoreInProgress.value;
       pending = pending.then((_) async {
-        if (cancelled || accountCoordinator != null || databaseRestoreNeedsRecovery ||
+        if (cancelled ||
+            accountCoordinator != null ||
+            databaseRestoreNeedsRecovery ||
             duringRestore ||
             databaseRestoreInProgress.value ||
             generation != currentAccountGeneration) {
@@ -762,7 +984,8 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
   if (databaseRestoreNeedsRecovery) return null;
   // The coordinator owns account selection, migration and restore authority.
   // Raw legacy-token events must never activate a parallel unbound session.
-  if (accountCoordinator != null) return accountCoordinator!.currentContext?.api;
+  if (accountCoordinator != null)
+    return accountCoordinator!.currentContext?.api;
   if (databaseRestoreInProgress.value) return null;
   return _applyStoredToken(storedToken, services: services);
 }
@@ -770,7 +993,8 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
 Future<WebexApis?> _applyStoredToken(dynamic storedToken,
     {WebexServiceSession? services}) async {
   if (databaseRestoreNeedsRecovery) return null;
-  if (accountCoordinator != null) return accountCoordinator!.currentContext?.api;
+  if (accountCoordinator != null)
+    return accountCoordinator!.currentContext?.api;
   token = null;
   accessToken = null;
   if (storedToken != null) {

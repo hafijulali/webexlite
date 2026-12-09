@@ -19,6 +19,12 @@ class _SettingsBox extends Fake implements Box<dynamic> {
   final reads = <dynamic>[];
 
   @override
+  bool get isOpen => true;
+
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => const Stream<BoxEvent>.empty();
+
+  @override
   dynamic get(dynamic key, {dynamic defaultValue}) {
     reads.add(key);
     return const {'MessageOverlay', 'Subtitle'}.contains(key)

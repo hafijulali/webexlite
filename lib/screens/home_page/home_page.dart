@@ -1,3 +1,4 @@
+import '../../core/services/history_snapshot_pages.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -10,6 +11,7 @@ import 'package:webexapis/webexapis.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_sections.dart';
+import '../../core/services/webex_rest_transport.dart';
 import '../../init.dart';
 import '../calls_page/calls_page.dart';
 import '../calls_page/bloc/calls_bloc.dart';
@@ -26,6 +28,7 @@ import '../rooms_page/rooms_page.dart';
 import '../search_page/bloc/search_bloc.dart';
 import '../search_page/bloc/search_event.dart';
 import '../search_page/bloc/search_state.dart';
+import '../teams_page/teams_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key, this.notifications});
@@ -40,7 +43,7 @@ class _HomePageState extends State<HomePage> {
   final _searchFocusNode = FocusNode();
   final _searchMenuController = MenuController();
   final _pageStorage = PageStorageBucket();
-  final _visited = <int>{0};
+  final _visited = <int>{};
   Room? _selectedRoom;
   Message? _initialMessage;
   int _messageSelection = 0;
@@ -57,7 +60,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _index = currentPageIndex.clamp(0, 2);
+    _index = currentPageIndex.clamp(0, 3);
     _visited.add(_index);
     _notifications = widget.notifications ?? messageNotifications;
     _notifications.addListener(_notificationClicked);
@@ -114,15 +117,16 @@ class _HomePageState extends State<HomePage> {
 
   void _navigate(int index) {
     ++_selectionGeneration;
-    if (index == 3) {
-      Navigator.pushNamed(context, Constants().settingsPageRoute);
-      return;
-    }
     setState(() {
       _index = index;
       _visited.add(index);
       currentPageIndex = index;
     });
+  }
+
+  void _openWorkspaceRoute(String route) {
+    ++_selectionGeneration;
+    Navigator.pushNamed(context, route);
   }
 
   void _refresh() {
@@ -445,10 +449,7 @@ class _HomePageState extends State<HomePage> {
             PopupMenuButton<String>(
               tooltip: 'Workspace options',
               icon: const Icon(Icons.more_horiz),
-              onSelected: (value) {
-                ++_selectionGeneration;
-                Navigator.pushNamed(context, value);
-              },
+              onSelected: _openWorkspaceRoute,
               itemBuilder: (_) => [
                 PopupMenuItem(
                     value: Constants().favoritesPageRoute,
@@ -501,6 +502,7 @@ class _HomePageState extends State<HomePage> {
                   if (state is SearchLoaded &&
                       state.results.isEmpty &&
                       !state.isRefreshing &&
+                      !state.isLoadingMore &&
                       !state.incomplete)
                     const Padding(
                         padding: EdgeInsets.all(16),
@@ -511,28 +513,41 @@ class _HomePageState extends State<HomePage> {
                         child: Text(state.results.isEmpty
                             ? 'Could not search. Please try again.'
                             : 'Some results are unavailable. Try again.')),
-                  if (state is SearchLoading ||
-                      (state is SearchLoaded && state.isRefreshing))
-                    const Padding(
-                      padding: EdgeInsets.all(16),
-                      child: Center(
-                        child: SizedBox.square(
-                          dimension: 24,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      ),
-                    ),
-                  if (state is SearchLoaded)
-                    SizedBox(
-                      width: constraints.maxWidth,
-                      height: (state.results.length * 48.0 +
-                              (state.hasMore ? 48 : 0))
-                          .clamp(0, 200),
-                      child: NotificationListener<ScrollUpdateNotification>(
+                  if (state
+                      case SearchLoaded(:final query) ||
+                          SearchLoading(:final query))
+                    Builder(builder: (context) {
+                      final loaded = state is SearchLoaded ? state : null;
+                      final results = loaded?.results ?? const <SearchResult>[];
+                      final loadingMore = loaded?.isLoadingMore ?? false;
+                      final refreshing = state is SearchLoading ||
+                          loaded?.isRefreshing == true;
+                      final hasMore = loaded?.hasMore ?? false;
+                      final hasPageFooter =
+                          !refreshing && (loadingMore || hasMore);
+                      final itemCount =
+                          results.length + (hasPageFooter ? 1 : 0);
+                      const rowHeight = 48.0;
+                      Widget progressFooter(String label) => SizedBox(
+                            height: rowHeight,
+                            child: Center(
+                              child: SizedBox.square(
+                                dimension: 24,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  semanticsLabel: label,
+                                ),
+                              ),
+                            ),
+                          );
+
+                      final resultList =
+                          NotificationListener<ScrollUpdateNotification>(
                         onNotification: (notification) {
-                          if (state.hasMore &&
-                              !state.isRefreshing &&
-                              !state.incomplete &&
+                          if (hasMore &&
+                              !refreshing &&
+                              !loadingMore &&
+                              loaded?.incomplete == false &&
                               notification.metrics.extentAfter < 60) {
                             context
                                 .read<SearchBloc>()
@@ -542,21 +557,24 @@ class _HomePageState extends State<HomePage> {
                         },
                         child: ListView.builder(
                           primary: false,
-                          key: ValueKey('global-search-${state.query}'),
                           padding: EdgeInsets.zero,
-                          itemCount:
-                              state.results.length + (state.hasMore ? 1 : 0),
+                          itemCount: itemCount,
                           itemBuilder: (context, index) {
-                            if (index == state.results.length) {
-                              return TextButton(
-                                  onPressed: state.isRefreshing
-                                      ? null
-                                      : () => context
-                                          .read<SearchBloc>()
-                                          .add(const LoadMoreSearchResults()),
-                                  child: const Text('Load more results'));
+                            if (index == results.length) {
+                              if (loadingMore) {
+                                return progressFooter('Loading more results');
+                              }
+                              return SizedBox(
+                                height: rowHeight,
+                                child: TextButton(
+                                  onPressed: () => context
+                                      .read<SearchBloc>()
+                                      .add(const LoadMoreSearchResults()),
+                                  child: const Text('Load more results'),
+                                ),
+                              );
                             }
-                            final result = state.results[index];
+                            final result = results[index];
                             return MenuItemButton(
                               leadingIcon: Icon(result.type == 'person'
                                   ? Icons.person_outline
@@ -585,8 +603,21 @@ class _HomePageState extends State<HomePage> {
                             );
                           },
                         ),
-                      ),
-                    ),
+                      );
+                      return SizedBox(
+                        key: ValueKey('global-search-$query'),
+                        width: constraints.maxWidth,
+                        height: ((itemCount + (refreshing ? 1 : 0)) * rowHeight)
+                            .clamp(0, 200),
+                        child: Column(
+                          children: [
+                            Expanded(child: resultList),
+                            // Keep progress visible while cached matches scroll.
+                            if (refreshing) progressFooter('Searching'),
+                          ],
+                        ),
+                      );
+                    }),
                 ],
                 child: SizedBox(
                   height: 50,
@@ -598,13 +629,15 @@ class _HomePageState extends State<HomePage> {
                     style: Theme.of(context).textTheme.bodyMedium,
                     onChanged: (value) {
                       _searchMenuController.close();
-                      context.read<SearchBloc>().add(PerformSearch(value));
+                      context.read<SearchBloc>().add(PerformSearch(value,
+                          beforeRequest: afterHistoryFrame));
                       setState(() => _unreadOnly = false);
                     },
                     onEditingComplete: () {
                       final query = _searchController.text.trim();
                       if (query.isNotEmpty) {
-                        context.read<SearchBloc>().add(PerformSearch(query));
+                        context.read<SearchBloc>().add(PerformSearch(query,
+                            beforeRequest: afterHistoryFrame));
                       }
                     },
                     decoration: InputDecoration(
@@ -825,7 +858,8 @@ class _HomePageState extends State<HomePage> {
                                 padding: const EdgeInsets.only(bottom: 20),
                                 child: IconButton(
                                     tooltip: 'Settings',
-                                    onPressed: () => _navigate(3),
+                                    onPressed: () => _openWorkspaceRoute(
+                                        Constants().settingsPageRoute),
                                     icon:
                                         const Icon(Icons.settings_outlined))))),
                     destinations: const [
@@ -841,6 +875,10 @@ class _HomePageState extends State<HomePage> {
                           icon: Icon(Icons.calendar_month_outlined),
                           selectedIcon: Icon(Icons.calendar_month),
                           label: Text('Meetings')),
+                      NavigationRailDestination(
+                          icon: Icon(Icons.groups_outlined),
+                          selectedIcon: Icon(Icons.groups),
+                          label: Text('Teams')),
                     ],
                   ),
                   const VerticalDivider(width: 1),
@@ -850,15 +888,28 @@ class _HomePageState extends State<HomePage> {
                     child: PageStorage(
                       bucket: _pageStorage,
                       child: IndexedStack(index: _index, children: [
-                        _messages(split),
+                        if (_visited.contains(0))
+                          _messages(split)
+                        else
+                          const SizedBox.shrink(),
                         if (_visited.contains(1))
-                          _secondary('Calls',
-                              CallsPage(onGoToFirstPage: () => _navigate(0)))
+                          _secondary(
+                              'Calls',
+                              CallsPage(
+                                  visible: _index == 1,
+                                  onGoToFirstPage: () => _navigate(0)))
                         else
                           const SizedBox.shrink(),
                         if (_visited.contains(2))
-                          _secondary('Meetings',
-                              MeetingsPage(onGoToFirstPage: () => _navigate(0)))
+                          _secondary(
+                              'Meetings',
+                              MeetingsPage(
+                                  visible: _index == 2,
+                                  onGoToFirstPage: () => _navigate(0)))
+                        else
+                          const SizedBox.shrink(),
+                        if (_visited.contains(3))
+                          _teamsTab(context)
                         else
                           const SizedBox.shrink(),
                       ]),
@@ -883,12 +934,24 @@ class _HomePageState extends State<HomePage> {
                             selectedIcon: Icon(Icons.calendar_month),
                             label: 'Meetings'),
                         NavigationDestination(
-                            icon: Icon(Icons.settings_outlined),
-                            label: 'Settings'),
+                            icon: Icon(Icons.groups_outlined),
+                            selectedIcon: Icon(Icons.groups),
+                            label: 'Teams'),
                       ],
                     ),
             ));
       });
+
+  Widget _teamsTab(BuildContext context) {
+    final api = context.watch<WebexApis?>();
+    return TeamsPage(
+      key: ValueKey((api, currentAccountGeneration)),
+      reader: switch (api) {
+        WebexTeamsReader reader => reader,
+        _ => null,
+      },
+    );
+  }
 
   Widget _secondary(String title, Widget child) => Column(children: [
         AppBar(title: Text(title), automaticallyImplyLeading: false, actions: [

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/app_shell.dart';
 import 'package:webexlite/core/services/background_sync.dart';
 import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/core/services/local_unread.dart';
@@ -16,6 +17,7 @@ import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
+import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 
 import 'local_unread_test.dart' show UnreadApi, unreadMessage, unreadRoom;
 
@@ -23,12 +25,21 @@ class _Api extends UnreadApi {
   final events = StreamController<Map<String, dynamic>>.broadcast();
   int connects = 0;
   int loads = 0;
+  void Function(String)? onRequest;
   final roomMessages = <String, List<Message>>{};
   final failedMessageRooms = <String>{};
   final roomRequests = <String, int>{};
+
+  @override
+  Future<Map<String, dynamic>> getMe() {
+    onRequest?.call('identity');
+    return super.getMe();
+  }
+
   @override
   Future<Map<String, dynamic>> getMessages(
       {int max = 10, String roomId = '', String? before, String? after}) async {
+    onRequest?.call('messages');
     requests++;
     roomRequests.update(roomId, (count) => count + 1, ifAbsent: () => 1);
     if (failedMessageRooms.contains(roomId)) throw StateError('offline');
@@ -49,6 +60,7 @@ class _Api extends UnreadApi {
   Stream<Map<String, dynamic>> get mercuryMessages => events.stream;
   @override
   Future<void> connectMercury() async {
+    onRequest?.call('mercury');
     connects++;
     if (connectFails) throw StateError('offline');
     await connection?.future;
@@ -61,6 +73,7 @@ class _Api extends UnreadApi {
       String? sortBy,
       int? max,
       String? search}) async {
+    onRequest?.call('rooms');
     loads++;
     activeRequests++;
     if (activeRequests > peakRequests) peakRequests = activeRequests;
@@ -100,7 +113,91 @@ class _Api extends UnreadApi {
       });
 }
 
+class _InboxCache extends Fake implements Box<dynamic> {
+  _InboxCache(this.rows);
+
+  final List<Map<String, dynamic>> rows;
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      key == 'rooms' ? rows : defaultValue;
+}
+
 void main() {
+  group('App shell startup', _appShellTests);
+  group('Background sync', _backgroundSyncTests);
+}
+
+void _appShellTests() {
+  for (final (cachedRows, label) in [
+    (null, 'the loading indicator'),
+    (<Map<String, dynamic>>[], 'No spaces yet'),
+    ([unreadRoom(1, title: 'Cached inbox row').toJson()], 'Cached inbox row'),
+  ]) {
+    testWidgets('paints $label before startup reaches Webex', (tester) async {
+      final oldRooms = app.roomsDatabase;
+      app.roomsDatabase = cachedRows == null ? null : _InboxCache(cachedRows);
+      app.currentPageIndex = 0;
+      app.maxItems = 20;
+      final api = _Api()..roomsResponse = Completer();
+      var firstPaint = false;
+      var watching = true;
+      final requests = <(String, bool)>[];
+      api.onRequest = (operation) => requests.add((operation, firstPaint));
+      app.messageNotifications.bind(api);
+      addTearDown(() async {
+        watching = false;
+        app.messageNotifications.endSession();
+        app.roomsDatabase = oldRooms;
+        if (!api.roomsResponse!.isCompleted) {
+          api.roomsResponse!.complete({'items': []});
+        }
+        await api.events.close();
+      });
+
+      final target = cachedRows == null
+          ? find.descendant(
+              of: find.byType(RoomsPage),
+              matching: find.byType(CircularProgressIndicator))
+          : find.text(label);
+      void observePaint(Duration _) {
+        if (!watching) return;
+        if (target.evaluate().length == 1) {
+          final viewport = tester.getRect(find.byType(RoomsPage));
+          if (viewport.overlaps(tester.getRect(target))) {
+            firstPaint = true;
+            return;
+          }
+        }
+        tester.binding.addPostFrameCallback(observePaint);
+      }
+
+      tester.binding.addPostFrameCallback(observePaint);
+      await tester.pumpWidget(Provider<WebexApis?>.value(
+          value: api, child: const MaterialApp(home: AppShell())));
+      for (var frame = 0; frame < 5; frame++) {
+        await tester.pump();
+      }
+
+      expect(firstPaint, isTrue);
+      expect(
+          requests,
+          containsAll(
+              [('rooms', true), ('mercury', true), ('identity', true)]));
+      if (cachedRows?.isNotEmpty == true) {
+        expect(requests, contains(('messages', true)));
+      }
+      expect(requests.where((request) => !request.$2), isEmpty);
+      expect(target, findsOneWidget,
+          reason: 'The initial REST response is still pending');
+      await tester.pumpWidget(const SizedBox());
+      api.roomsResponse!.complete({'items': []});
+      await tester.pump();
+    });
+  }
+}
+
+void _backgroundSyncTests() {
   late _Api api;
   late LocalUnread unread;
   late RoomsBloc rooms;
@@ -397,15 +494,22 @@ void main() {
 
   test('reopen catches up a valid cached first page', () async {
     await storage();
+    final requestStarted = Completer<void>();
     api = _Api()..roomsResponse = Completer();
+    api.onRequest = (operation) {
+      if (operation == 'rooms' && !requestStarted.isCompleted) {
+        requestStarted.complete();
+      }
+    };
     unread = LocalUnread(api: api);
     rooms = RoomsBloc(webexApis: api)..add(const LoadRooms());
-    final cached = await rooms.stream.firstWhere((state) => state is RoomsLoaded)
-        as RoomsLoaded;
+    final cached = await rooms.stream
+        .firstWhere((state) => state is RoomsLoaded) as RoomsLoaded;
     expect(cached.rooms.single.id, 'r');
     expect(cached.isRefreshing, isTrue);
+    await requestStarted.future.timeout(const Duration(seconds: 3));
     expect(api.loads, 1,
-        reason: 'Showing cache must also start the immediate REST refresh');
+        reason: 'Showing cache must also start the initial REST refresh');
     sync = BackgroundSync(
         api: api,
         rooms: rooms,
@@ -430,8 +534,8 @@ void main() {
     final previousRequests = api.requests;
     api.roomsResponse = null;
     api.messages = [unreadMessage(3)];
-    final reconciled = rooms.stream.firstWhere(
-        (state) => state is RoomsLoaded && !state.isRefreshing);
+    final reconciled = rooms.stream
+        .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
     api.activity();
     await reconciled.timeout(const Duration(seconds: 3));
     await unread.observeRooms(const []);
@@ -447,7 +551,8 @@ void main() {
     api = _Api();
     unread = LocalUnread(api: api);
     rooms = RoomsBloc(webexApis: api)..add(const LoadRooms(forceRefresh: true));
-    await rooms.stream.firstWhere((state) => state is RoomsLoaded);
+    await rooms.stream
+        .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
     sync = BackgroundSync(
         api: api,
         rooms: rooms,
@@ -544,5 +649,36 @@ void main() {
     api.ready();
     await tester.pump(const Duration(minutes: 3));
     expect(api.loads, loads + 1);
+  });
+
+  testWidgets('resume waits for startup and still requests reconciliation',
+      (tester) async {
+    api = _Api();
+    unread = LocalUnread(api: api);
+    rooms = RoomsBloc(webexApis: api)..add(const LoadRooms());
+    await tester.pump();
+    expect(api.loads, 1);
+
+    final gate = Completer<void>();
+    sync = BackgroundSync(
+        api: api,
+        rooms: rooms,
+        unread: unread,
+        startAfter: gate.future,
+        debounce: const Duration(milliseconds: 20));
+    addTearDown(() => sync?.dispose());
+    sync!.resume();
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.loads, 1);
+    expect(api.connects, 0);
+    expect(api.requests, 0);
+
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 25));
+    expect(api.loads, 2);
+    expect(api.connects, 1);
+    expect(api.requests, greaterThan(0));
+    sync!.dispose();
   });
 }

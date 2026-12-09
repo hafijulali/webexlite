@@ -10,7 +10,9 @@ abstract class SearchEvent extends Equatable {
 class PerformSearch extends SearchEvent {
   final String query;
 
-  const PerformSearch(this.query);
+  final Future<void> Function()? beforeRequest;
+
+  const PerformSearch(this.query, {this.beforeRequest});
 
   @override
   List<Object> get props => [query];

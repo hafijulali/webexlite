@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
+import '../accounts/account_model.dart' show validateAccountUid;
 import 'notification_platform.dart';
 import 'chat_notification_preferences.dart';
+import 'notification_tap_payload.dart';
 
 class NotificationIntent {
   const NotificationIntent._(this.roomId, this._session);
@@ -13,11 +16,16 @@ class NotificationIntent {
 }
 
 class _NotificationSession {
-  _NotificationSession(this.api);
+  _NotificationSession(
+      this.api, this.accountUid, this.notificationEpoch, this.ownPersonId);
   final WebexApis api;
+  final String? accountUid;
+  final int? notificationEpoch;
+  final String? ownPersonId;
   final started = DateTime.now().toUtc();
   final seen = <String>{};
   final inflight = <String>{};
+  final queued = <String, _NotificationVerification>{};
   final polledRooms = <String, (String, DateTime)>{};
   Timer? pollTimer;
   bool polling = false;
@@ -26,31 +34,52 @@ class _NotificationSession {
   int working = 0;
 }
 
+class _NotificationVerification {
+  _NotificationVerification(this.message, this.room);
+  final _Resource message;
+  final _Resource room;
+  final completed = Completer<void>();
+}
+
 /// Mercury is only an invalidation signal. Content, identity and click targets
 /// must be verified through REST and are scoped to this in-memory login session.
 class MessageNotifications extends ChangeNotifier {
   MessageNotifications(
-      {required this.platform, this.onDiagnostic, this.preferences});
+      {required this.platform, this.onDiagnostic, this.preferences}) {
+    final source = platform;
+    if (source is NotificationIntentSource) {
+      (source as NotificationIntentSource).setIntentHandler(_receiveIntent);
+    }
+  }
   final NotificationPlatform platform;
   final ChatNotificationPreferences? preferences;
   final void Function(String message)? onDiagnostic;
   static const _timeout = Duration(seconds: 8);
+  static const _maxVerifications = 8;
+  static const _maxQueuedVerifications = 128;
   _NotificationSession? _session;
   WebexApis? _pendingRestFallback;
   NotificationIntent? _pending;
+  final _waitingIntents = <NotificationTapPayload>[];
+  final _receivedIntents = <String>{};
   final _visibleRooms = <Object, String? Function()>{};
   Future<void> _platformWork = Future.value();
   NotificationIntent? get pending => _pending;
   bool isBoundTo(WebexApis api) => identical(_session?.api, api);
 
-  /// Resolve account-scoped UI preferences from this session's verified REST
-  /// identity, never a token, cached profile or a result from an earlier login.
+  Future<Map<String, dynamic>> _identityFor(_NotificationSession session) =>
+      session.ownPersonId != null
+          ? Future.value({'id': session.ownPersonId})
+          : session.api.getMe().timeout(_timeout);
+
+  /// Resolve identity from canonical saved account authority when available,
+  /// otherwise through REST. Never trust arbitrary cached profiles or tokens.
   Future<String?> identify(WebexApis api) async {
     final session = _session;
     if (session == null || !identical(session.api, api)) return null;
     Future<Map<String, dynamic>>? request;
     try {
-      request = session.identity ??= api.getMe().timeout(_timeout);
+      request = session.identity ??= _identityFor(session);
       final me = await request;
       if (!identical(_session, session)) return null;
       final person = _resource(me['id'], 'PEOPLE');
@@ -77,20 +106,58 @@ class MessageNotifications extends ChangeNotifier {
     }
   }
 
-  void bind(WebexApis api) {
-    if (identical(_session?.api, api)) return; // Refresh is not a new account.
+  void bind(WebexApis api,
+      {String? accountUid, int? notificationEpoch, String? ownPersonId}) {
+    String? trustedPersonId;
+    if (accountUid != null &&
+        notificationEpoch != null &&
+        notificationEpoch >= 0 &&
+        _resource(ownPersonId, 'PEOPLE')?.cluster != null) {
+      try {
+        validateAccountUid(accountUid);
+        trustedPersonId = ownPersonId;
+      } on FormatException {
+        // Without canonical account authority, use the verified REST fallback.
+      }
+    }
+    if (identical(_session?.api, api) &&
+        _session?.accountUid == accountUid &&
+        _session?.notificationEpoch == notificationEpoch &&
+        _session?.ownPersonId == trustedPersonId) {
+      return;
+    }
     final fallbackRequested = identical(_pendingRestFallback, api);
     if (_session != null) endSession();
     _pendingRestFallback = null;
-    _session = _NotificationSession(api);
+    _session = _NotificationSession(
+        api, accountUid, notificationEpoch, trustedPersonId);
     if (fallbackRequested) startRestFallback(api);
+    _drainIntents();
+  }
+
+  /// A validated database replacement discards the old account namespace,
+  /// unlike an ordinary detach before switching to another saved account.
+  void discardPendingIntents() {
+    _waitingIntents.clear();
+    _pending = null;
+    notifyListeners();
   }
 
   void endSession() {
     _pendingRestFallback = null;
-    _session?.pollTimer?.cancel();
+    final session = _session;
     _session = null;
+    session?.pollTimer?.cancel();
+    if (session != null) {
+      for (final work in session.queued.values) {
+        work.completed.complete();
+      }
+      session.queued.clear();
+    }
     _pending = null;
+    // Startup and account switches both detach before binding their account.
+    // Keep bounded durable targets until that account is ready; UID/epoch
+    // matching rejects targets revoked by logout, re-login or backup restore.
     _visibleRooms.clear();
     Future<void> clear() async {
       try {
@@ -108,6 +175,40 @@ class MessageNotifications extends ChangeNotifier {
       await clear();
     });
     notifyListeners();
+  }
+
+  void _receiveIntent(NotificationTapPayload target) {
+    if (!_receivedIntents.add(target.eventId)) return;
+    if (_receivedIntents.length > 256) {
+      _receivedIntents.remove(_receivedIntents.first);
+    }
+    if (_waitingIntents.length == 16) _waitingIntents.removeAt(0);
+    _waitingIntents.add(target);
+    _drainIntents();
+  }
+
+  void _drainIntents() {
+    final session = _session;
+    if (session == null || session.accountUid == null) return;
+    NotificationTapPayload? latest;
+    _waitingIntents.removeWhere((target) {
+      if (target.accountUid != session.accountUid) return false;
+      if (target.notificationEpoch == session.notificationEpoch) {
+        latest = target;
+      }
+      // The matching account is ready: an obsolete login must never navigate.
+      return true;
+    });
+    if (latest != null) _clicked(latest!.roomId, session);
+  }
+
+  @override
+  void dispose() {
+    final source = platform;
+    if (source is NotificationIntentSource) {
+      (source as NotificationIntentSource).setIntentHandler(null);
+    }
+    super.dispose();
   }
 
   /// Restricted OAuth integrations can use REST but cannot register for Mercury.
@@ -148,8 +249,7 @@ class MessageNotifications extends ChangeNotifier {
       final last = ordered.indexWhere(
           (room) => room is Map && room['id'] == session.lastPolledRoom);
       final start = last < 0 ? 0 : (last + 1) % ordered.length;
-      final me =
-          await (session.identity ??= session.api.getMe().timeout(_timeout));
+      final me = await (session.identity ??= _identityFor(session));
       final own = _resource(me['id'], 'PEOPLE');
       if (!active() || own?.cluster == null) return;
       var requests = 0;
@@ -275,7 +375,7 @@ class MessageNotifications extends ChangeNotifier {
 
   Future<void> handleEvent(Map<String, dynamic> frame) async {
     final session = _session;
-    if (session == null || session.working >= 8) return;
+    if (session == null) return;
     final data = frame['data'];
     if (data is! Map || data['eventType'] != 'conversation.activity') return;
     final activity = data['activity'];
@@ -293,7 +393,42 @@ class MessageNotifications extends ChangeNotifier {
     final targetId = _resource(target['id'], 'ROOM');
     if (targetId != null && targetId.uuid != eventRoom.uuid) return;
     final key = '${eventRoom.uuid}/${eventMessage.uuid}';
-    if (session.seen.contains(key) || !session.inflight.add(key)) return;
+    if (session.seen.contains(key) || session.inflight.contains(key)) return;
+    final queued = session.queued[key];
+    if (queued != null) return queued.completed.future;
+    if (session.working >= _maxVerifications) {
+      if (session.queued.length >= _maxQueuedVerifications) {
+        // Memory stays bounded. Beyond this queue, reconcile recent rooms with
+        // the existing bounded REST fallback; this is not lossless unbounded
+        // delivery, and never bypasses room/message REST verification.
+        _diagnose(
+            'Incoming message verification queue full; reconciling recent rooms');
+        startRestFallback(session.api);
+        return;
+      }
+      final work = _NotificationVerification(eventMessage, eventRoom);
+      session.queued[key] = work;
+      return work.completed.future;
+    }
+    await _verifyEvent(session, eventMessage, eventRoom, key);
+  }
+
+  void _drainVerifications(_NotificationSession session) {
+    while (identical(_session, session) &&
+        session.working < _maxVerifications &&
+        session.queued.isNotEmpty) {
+      final key = session.queued.keys.first;
+      final work = session.queued.remove(key)!;
+      unawaited(_verifyEvent(session, work.message, work.room, key).then(
+          (_) => work.completed.complete(),
+          onError: (Object error, StackTrace stack) =>
+              work.completed.completeError(error, stack)));
+    }
+  }
+
+  Future<void> _verifyEvent(_NotificationSession session,
+      _Resource eventMessage, _Resource eventRoom, String key) async {
+    session.inflight.add(key);
     session.working++;
     var handled = false;
     bool active() => identical(_session, session);
@@ -303,8 +438,7 @@ class MessageNotifications extends ChangeNotifier {
           !active()) {
         return;
       }
-      final me =
-          await (session.identity ??= session.api.getMe().timeout(_timeout));
+      final me = await (session.identity ??= _identityFor(session));
       final ownId = me['id'];
       if (!active() || _resource(ownId, 'PEOPLE')?.cluster == null) return;
       // Raw UUIDs have no region. Ask REST to resolve them; do not infer a room
@@ -343,10 +477,21 @@ class MessageNotifications extends ChangeNotifier {
               ? 'New attachment'
               : 'New message');
       final delivery = await _submit(
-          NotificationContent(
-              title: _clip(room['title'], 120),
-              body: _clip(body, 240),
-              onClick: () => _clicked(canonicalRoom.id, session)),
+          session.accountUid != null && session.notificationEpoch != null
+              ? RoutedNotificationContent(
+                  title: _clip(room['title'], 120),
+                  body: _clip(body, 240),
+                  target: NotificationTapPayload(
+                    roomId: canonicalRoom.id,
+                    accountUid: session.accountUid!,
+                    notificationEpoch: session.notificationEpoch!,
+                    eventId: const Uuid().v4(),
+                  ),
+                  onClick: () => _clicked(canonicalRoom.id, session))
+              : NotificationContent(
+                  title: _clip(room['title'], 120),
+                  body: _clip(body, 240),
+                  onClick: () => _clicked(canonicalRoom.id, session)),
           session,
           visibleRoom: canonicalRoom.id,
           accountId: ownId as String,
@@ -361,6 +506,7 @@ class MessageNotifications extends ChangeNotifier {
       session.inflight.remove(key);
       if (handled) session.seen.add(key);
       if (session.seen.length > 256) session.seen.remove(session.seen.first);
+      _drainVerifications(session);
     }
   }
 

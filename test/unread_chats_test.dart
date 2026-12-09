@@ -332,6 +332,92 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  Future<void> expectAccessibleReadAction(
+      WidgetTester tester, Finder action) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      await tester.pump();
+      final data = tester.getSemantics(action).getSemanticsData();
+      expect(data.tooltip, 'Mark as read');
+      expect(data.hasAction(ui.SemanticsAction.tap), isTrue);
+    } finally {
+      semantics.dispose();
+    }
+  }
+
+  for (final width in [390.0, 1200.0]) {
+    testWidgets(
+        'marking one unread sheet row read keeps others at width $width',
+        (tester) async {
+      tester.view.physicalSize = Size(width, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      api.response = () async => throw StateError('offline');
+      await conversation(tester);
+      await tester.pumpAndSettle();
+      if (width < 600) {
+        await tester.tap(find.byTooltip('Conversation options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Unread messages'));
+      } else {
+        await tester.tap(find.byTooltip('Unread messages'));
+      }
+      await tester.pumpAndSettle();
+
+      final firstRow = find.widgetWithText(ListTile, 'Message 2');
+      final firstAction = find.descendant(
+          of: firstRow, matching: find.byTooltip('Mark as read'));
+      expect(firstAction, findsOneWidget);
+      await expectAccessibleReadAction(tester, firstAction);
+      await tester.tap(firstAction);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(firstRow, findsNothing);
+      expect(find.widgetWithText(ListTile, 'Message 3'), findsOneWidget);
+      expect(unread.unreadMessages('r').map((message) => message.id),
+          [unreadMessage(3).id]);
+
+      await tester.tap(find.byTooltip('Mark as read'));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.text('No unread messages'), findsOneWidget);
+      expect(unread.hasUnread('r'), isFalse);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('marking an unread inbox room read is scoped at width $width',
+        (tester) async {
+      await tester.runAsync(() async {
+        api.roomMessages['other-room'] = [unreadMessage(1, room: 'other-room')];
+        await unread.observeRooms([unreadRoom(1, id: 'other-room')]);
+        api.roomMessages['other-room'] = [unreadMessage(4, room: 'other-room')];
+        await unread.observeRooms([unreadRoom(4, id: 'other-room')]);
+      });
+      expect(unread.hasUnread('other-room'), isTrue);
+      await home(tester, width);
+      expect(find.byTooltip('Mark as read'), findsNothing);
+
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Unread'));
+      await tester.pumpAndSettle();
+      final readAction = find.byTooltip('Mark as read');
+      expect(readAction, findsOneWidget);
+      await expectAccessibleReadAction(tester, readAction);
+      await tester.tap(readAction);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('room-r')), findsNothing);
+      expect(find.text('No unread chats'), findsOneWidget);
+      expect(find.byType(MessagesPage), findsNothing);
+      expect(unread.hasUnread('r'), isFalse);
+      expect(unread.hasUnread('other-room'), isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('visible verified target acknowledges while history is offline',
       (tester) async {
     api.targeted = unreadMessage(3);

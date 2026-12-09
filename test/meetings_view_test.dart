@@ -11,11 +11,37 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/calls_page/bloc/calls_bloc.dart';
+import 'package:webexlite/screens/calls_page/calls_page.dart';
 import 'package:webexlite/screens/meetings_page/bloc/meetings_bloc.dart';
 import 'package:webexlite/screens/meetings_page/bloc/meetings_event.dart';
 import 'package:webexlite/screens/meetings_page/bloc/meetings_state.dart';
 import 'package:webexlite/screens/meetings_page/meeting_info_page/meeting_info_page.dart';
 import 'package:webexlite/screens/meetings_page/meetings_page.dart';
+
+class _ObservedHistoryBox extends Fake implements Box<dynamic> {
+  final _values = <dynamic, dynamic>{};
+  var reads = 0;
+  var writes = 0;
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) {
+    reads++;
+    return _values[key] ?? defaultValue;
+  }
+
+  @override
+  bool containsKey(dynamic key) => _values.containsKey(key);
+
+  @override
+  Future<void> putAll(Map<dynamic, dynamic> entries) async {
+    writes++;
+    _values.addAll(entries);
+  }
+
+  @override
+  Future<void> flush() async {}
+}
 
 class _QuietLogger implements PackerLogger {
   @override
@@ -38,6 +64,7 @@ Map<String, dynamic> meeting(String id) {
 class _Api extends WebexApis {
   _Api() : super(logger: _QuietLogger());
   int loads = 0;
+  int callsLoads = 0;
   final cursors = <String>[];
   Map<String, dynamic> first = {
     'items': [meeting('first')],
@@ -62,6 +89,17 @@ class _Api extends WebexApis {
     }
     cursors.add(link);
     return next(link);
+  }
+
+  @override
+  Future<Map<String, dynamic>> getCalls({
+    int max = 10,
+    String? callType,
+    String? before,
+    String? after,
+  }) async {
+    callsLoads++;
+    return {'items': []};
   }
 
   @override
@@ -132,6 +170,77 @@ void main() {
     }
     return bloc;
   }
+
+  testWidgets('IndexedStack tabs load Calls and Meetings only while visible',
+      (tester) async {
+    final activeTab = ValueNotifier(0);
+    final meetingsCache = _ObservedHistoryBox();
+    final callsCache = _ObservedHistoryBox();
+    app.meetingsDatabase = meetingsCache;
+    app.callsDatabase = callsCache;
+    addTearDown(() {
+      app.meetingsDatabase = null;
+      app.callsDatabase = null;
+    });
+    final meetings = MeetingsBloc(webexApis: api);
+    final calls = CallsBloc(webexApis: api);
+    addTearDown(activeTab.dispose);
+    addTearDown(meetings.close);
+    addTearDown(calls.close);
+
+    await tester.pumpWidget(MultiBlocProvider(
+      providers: [
+        BlocProvider.value(value: meetings),
+        BlocProvider.value(value: calls),
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: ValueListenableBuilder<int>(
+            valueListenable: activeTab,
+            builder: (context, tab, _) => IndexedStack(
+              index: tab,
+              children: [
+                const SizedBox.expand(),
+                MeetingsPage(onGoToFirstPage: () {}, visible: tab == 1),
+                CallsPage(onGoToFirstPage: () {}, visible: tab == 2),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(api.callsLoads, 0);
+    expect(api.loads, 0);
+    expect(api.cursors, isEmpty);
+    expect((callsCache.reads, meetingsCache.reads), (0, 0));
+    expect((callsCache.writes, meetingsCache.writes), (0, 0));
+
+    activeTab.value = 1;
+    await tester.pumpAndSettle();
+    expect(api.callsLoads, 0);
+    expect(api.loads, 1);
+    expect(api.cursors, ['next-page']);
+
+    activeTab.value = 2;
+    await tester.pumpAndSettle();
+    expect(api.callsLoads, 1);
+    expect(api.loads, 1);
+
+    activeTab.value = 0;
+    await tester.pump();
+    final reads = (callsCache.reads, meetingsCache.reads);
+    final writes = (callsCache.writes, meetingsCache.writes);
+    expect(reads.$1, greaterThan(0));
+    expect(reads.$2, greaterThan(0));
+    await tester.pump(const Duration(minutes: 61));
+    await tester.pumpAndSettle();
+    expect(api.callsLoads, 1);
+    expect(api.loads, 1);
+    expect(api.cursors, ['next-page']);
+    expect((callsCache.reads, meetingsCache.reads), reads);
+    expect((callsCache.writes, meetingsCache.writes), writes);
+  });
 
   testWidgets('Today finds all seven meetings across later pages',
       (tester) async {

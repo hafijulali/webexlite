@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'package:hive_ce/hive.dart';
 import 'package:web/web.dart' as web;
+import 'startup_failure.dart';
 
 Future<void>? _acquiring;
 Completer<JSAny?>? _holding;
@@ -13,11 +14,12 @@ Future<void> _acquire() async {
   final acquired = Completer<void>();
   final hold = Completer<JSAny?>();
   try {
-    if (!web.window.isSecureContext) throw StateError('Secure origin required.');
+    if (!web.window.isSecureContext) {
+      throw StateError('Secure origin required.');
+    }
     final callback = ((web.Lock? lock) {
       if (lock == null) {
-        acquired.completeError(StateError('WebexLite is already open in '
-            'another tab. Close that tab and try again.'));
+        acquired.completeError(StorageOwnershipFailure(conflict: true));
         return null;
       }
       _holding = hold;
@@ -28,15 +30,15 @@ Future<void> _acquire() async {
         'webexlite.storage.writer.v1',
         web.LockOptions(mode: 'exclusive', ifAvailable: true),
         callback);
-    _released = request.toDart.then<void>((_) {}, onError: (Object _) {
+    _released = request.toDart.then<void>((_) {}, onError: (Object error) {
       if (!acquired.isCompleted) {
-        acquired.completeError(StateError('Exclusive browser storage '
-            'ownership is unavailable in this browser.'));
+        acquired.completeError(StorageOwnershipFailure(
+            conflict: false, sourceType: error.runtimeType.toString()));
       }
     });
-  } catch (_) {
-    throw StateError('Exclusive browser storage ownership is unavailable. '
-        'Use a browser supporting Web Locks on HTTPS or localhost.');
+  } catch (error) {
+    throw StorageOwnershipFailure(
+        conflict: false, sourceType: error.runtimeType.toString());
   }
   await acquired.future;
 }

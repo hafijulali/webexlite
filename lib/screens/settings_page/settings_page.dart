@@ -14,8 +14,12 @@ import '../../core/constants/constants.dart';
 import '../../core/services/notification_platform.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_notification_preferences.dart';
+import '../../core/services/app_update_controller.dart';
+import '../../core/services/app_updates.dart';
+import 'app_updates_page.dart';
 import 'app_theme/app_theme.dart';
 import 'chat_notification_settings.dart';
+import 'thread_expansion_settings.dart';
 import '../accounts_page/accounts_page.dart';
 import '../accounts_page/account_action_errors.dart';
 
@@ -32,9 +36,11 @@ class SettingsPage extends StatefulWidget {
       {super.key,
       this.notifications,
       this.notificationPreferences,
+      this.updates,
       this.accountId});
   final MessageNotifications? notifications;
   final ChatNotificationPreferences? notificationPreferences;
+  final AppUpdateController? updates;
   final String? accountId;
 
   @override
@@ -312,6 +318,8 @@ class _SettingsPageState extends State<SettingsPage> {
       ],
       appTheme(context),
       const SizedBox(height: 16),
+      const ThreadExpansionSettings(),
+      const SizedBox(height: 16),
       ChatNotificationSettings(
         preferences:
             widget.notificationPreferences ?? chatNotificationPreferences,
@@ -362,6 +370,14 @@ class _SettingsPageState extends State<SettingsPage> {
       const Divider(),
       const SizedBox(height: 16),
       _signOut(context),
+      const SizedBox(height: 16),
+      ListTile(
+        key: const ValueKey('settings-app-updates'),
+        leading: const Icon(Icons.system_update_outlined),
+        title: const Text('App updates'),
+        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => AppUpdatesPage(updates: widget.updates ?? appUpdates))),
+      ),
       const SizedBox(height: 16),
       _buildInfo(context),
     ];

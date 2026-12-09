@@ -182,6 +182,13 @@ build-web: ## Build isolated release web bundle without source maps
 	@set -eu; \
 	$(call _RELEASE_DIRECTORY,web) \
 	"$(FLUTTER)" build web --release --no-source-maps --output="$$release_dir/bundle" $(BUILD_ARGS); \
+	runtime_env="$$release_dir/bundle/assets/.env"; \
+	if [ ! -f "$$runtime_env" ]; then \
+		echo "ERROR: Missing web runtime environment asset; release is not safe to publish." >&2; exit 1; \
+	fi; \
+	awk '/^CLIENT_ID=/{print; exit}' "$$runtime_env" > "$$release_dir/web.env.public"; \
+	printf '\nCLIENT_SECRET=\n' >> "$$release_dir/web.env.public"; \
+	mv "$$release_dir/web.env.public" "$$runtime_env"; \
 	echo "Release build complete: $$release_dir/bundle (no upload or deployment)."
 
 build-linux: ## Build release Linux app on a Linux host

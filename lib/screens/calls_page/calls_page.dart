@@ -1,3 +1,4 @@
+import '../../core/services/history_snapshot_pages.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/widgets/card_list_view.dart';
@@ -11,23 +12,62 @@ import 'bloc/calls_state.dart';
 
 class CallsPage extends StatefulWidget {
   final VoidCallback onGoToFirstPage;
-  const CallsPage({super.key, required this.onGoToFirstPage});
+  final bool visible;
+  const CallsPage({
+    super.key,
+    required this.onGoToFirstPage,
+    this.visible = true,
+  });
 
   @override
   State<CallsPage> createState() => _CallsPageState();
 }
 
 class _CallsPageState extends State<CallsPage> {
+  late final CallsBloc _bloc;
+
   @override
   void initState() {
     super.initState();
-    context.read<CallsBloc>().add(const LoadCalls());
+    _bloc = context.read<CallsBloc>();
+    _updateVisibility();
   }
 
   @override
+  void didUpdateWidget(CallsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible != oldWidget.visible) {
+      _updateVisibility();
+    }
+  }
+
+  void _updateVisibility() {
+    _bloc.setVisible(widget.visible);
+    if (widget.visible) {
+      _bloc.add(const LoadCalls(
+          onlyWhileVisible: true, beforeRequest: afterHistoryFrame));
+    }
+  }
+
+  @override
+  void dispose() {
+    _bloc.setVisible(false);
+    super.dispose();
+  }
+
+  void _loadMore() {
+    if (widget.visible) _bloc.add(const LoadMoreCalls(onlyWhileVisible: true));
+  }
+
+  Future<void> _refresh() =>
+      widget.visible ? _bloc.refresh() : Future<void>.value();
+
+  @override
   Widget build(BuildContext context) {
-    Constants().currentPageRoute = Constants().callsPageRoute;
-    return BlocBuilder<CallsBloc, CallsState>(
+    if (widget.visible) {
+      Constants().currentPageRoute = Constants().callsPageRoute;
+    }
+    final content = BlocBuilder<CallsBloc, CallsState>(
       builder: (context, state) {
         if (state is CallsLoading || state is CallsInitial) {
           return const Center(
@@ -38,8 +78,8 @@ class _CallsPageState extends State<CallsPage> {
             ),
           );
         } else if (state is CallsError) {
-          return Center(
-            child: SingleChildScrollView(
+          return _scrollablePlaceholder(
+            child: Center(
               child: Card(
                 margin: const EdgeInsets.all(32),
                 child: Padding(
@@ -80,11 +120,7 @@ class _CallsPageState extends State<CallsPage> {
                       ),
                       const SizedBox(height: 16),
                       ElevatedButton.icon(
-                        onPressed: () {
-                          context.read<CallsBloc>().add(
-                                const LoadCalls(forceRefresh: true),
-                              );
-                        },
+                        onPressed: _refresh,
                         icon: const Icon(Icons.refresh),
                         label: Text(state.retryLabel),
                       ),
@@ -98,7 +134,9 @@ class _CallsPageState extends State<CallsPage> {
           return LayoutBuilder(
               builder: (context, constraints) => Column(children: [
                     if (state.isRefreshing) const LinearProgressIndicator(),
-                    if (state.isStale || state.refreshError != null)
+                    if (state.isStale ||
+                        state.refreshError != null ||
+                        state.paginationError != null)
                       ConstrainedBox(
                           constraints: BoxConstraints(
                               maxHeight: constraints.maxHeight * .4),
@@ -109,22 +147,25 @@ class _CallsPageState extends State<CallsPage> {
                                   padding: EdgeInsets.all(8),
                                   child: Text(
                                       'Showing saved call history. It may be out of date.')),
+                            if (state.paginationError != null)
+                              TextButton(
+                                onPressed: _loadMore,
+                                child: const Text('Retry saved calls'),
+                              ),
                             if (state.refreshError != null)
                               Padding(
                                   padding: const EdgeInsets.all(8),
                                   child: Column(children: [
                                     Text(state.refreshError!),
                                     TextButton(
-                                        onPressed: () => context
-                                            .read<CallsBloc>()
-                                            .add(const LoadCalls(
-                                                forceRefresh: true)),
+                                        onPressed: _refresh,
                                         child: Text(state.refreshRetryLabel)),
                                   ])),
                           ]))),
                     Expanded(child: Builder(builder: (context) {
                       if (state.calls.isEmpty) {
-                        return Center(
+                        return _scrollablePlaceholder(
+                            child: Center(
                           child: Card(
                             margin: const EdgeInsets.all(32),
                             child: InkWell(
@@ -181,12 +222,17 @@ class _CallsPageState extends State<CallsPage> {
                               ),
                             ),
                           ),
-                        );
+                        ));
                       }
 
                       return PackerCardList<Call>(
+                        physics: const AlwaysScrollableScrollPhysics(),
                         items: state.calls,
-                        hasMore: false,
+                        hasMore: state.hasMore &&
+                            state.paginationError == null &&
+                            !state.isRefreshing,
+                        isLoadingMore: state.isLoadingMore,
+                        onLoadMore: widget.visible ? _loadMore : null,
                         itemBuilder: (call) {
                           final timeString = formatDateTime(call.created);
                           final party = call.privacyEnabled
@@ -280,5 +326,19 @@ class _CallsPageState extends State<CallsPage> {
         return const SizedBox.shrink();
       },
     );
+    return TickerMode(
+      enabled: widget.visible,
+      child: RefreshIndicator(onRefresh: _refresh, child: content),
+    );
   }
+
+  Widget _scrollablePlaceholder({required Widget child}) => LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: child,
+          ),
+        ),
+      );
 }

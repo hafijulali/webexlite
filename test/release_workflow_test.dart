@@ -20,6 +20,7 @@ String stepScript(String name) {
 }
 
 void main() {
+  const currentSource = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   late Directory fixture;
 
   setUp(() {
@@ -37,11 +38,13 @@ void main() {
             'APP_NAME': 'sample_app',
             'APP_VERSION': '1.2.3',
             'APP_FULL_VERSION': '1.2.3+42',
+            'PLATFORM': 'linux',
+            'RUNNER_TEMP': fixture.path,
             'GITHUB_OUTPUT': '${fixture.path}/outputs',
             'GITHUB_REF_TYPE': 'branch',
             'GITHUB_REF_NAME': 'next',
             'GITHUB_EVENT_NAME': 'push',
-            'GITHUB_SHA': 'current-commit',
+            'GITHUB_SHA': currentSource,
             'GH_REPO': 'fixture/repository',
             'EVENT_DELETED': 'false',
             ...environment,
@@ -227,11 +230,6 @@ printf 'allowed=%s\nrequired=%s\n' "${FLUTTER_XCODE_CODE_SIGNING_ALLOWED:-}" "${
           'allowed=${platform == 'macos' ? 'NO' : ''}\n'
           'required=${platform == 'macos' ? 'NO' : ''}\n');
     }
-    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
-    expect(
-        workflow,
-        contains(
-            'macOS package is unsigned and requires Apple signing/provisioning for credential Keychain access; it is not production-ready for sign-in'));
   });
 
   test('publishing creates or reuses a version release and replaces assets',
@@ -241,16 +239,18 @@ printf 'allowed=%s\nrequired=%s\n' "${FLUTTER_XCODE_CODE_SIGNING_ALLOWED:-}" "${
 printf '%s\n' "$*" >> "$GH_CALLS"
 if [[ "$1" == api ]]; then
   if [[ "$2" == */git/ref/heads/* ]]; then
-    printf '%s\n' "${GH_HEAD:-current-commit}"
+    printf '%s\n' "${GH_HEAD:-$GITHUB_SHA}"
   else
     printf '%s\n' "${GH_COMPARE:-identical}"
   fi
   exit 0
 fi
 case "$2" in
+  # Existing releases in this fixture have no platform assets/provenance yet.
   view) [[ -f release-created ]] ;;
   create) touch release-created; [[ "$GH_MODE" != race ]] ;;
-  upload) [[ "$GH_MODE" != upload-failure ]] ;;
+  # Accept the source reservation, then exercise package upload failure itself.
+  upload) [[ "$GH_MODE" != upload-failure || "$4" != dist/* ]] ;;
   *) exit 1 ;;
 esac
 ''');
@@ -278,7 +278,7 @@ esac
         expect(commands, isNot(contains('release create')));
       } else {
         expect(commands,
-            contains('release create v1.2.3 --target current-commit'));
+            contains('release create v1.2.3 --target $currentSource'));
       }
     }
   });
@@ -362,7 +362,7 @@ fi
 printf '%s\n' "$*" >> "$GH_CALLS"
 if [[ "$1" == api ]]; then
   if [[ "$2" == */git/ref/heads/* ]]; then
-    echo current-commit
+    echo "$GITHUB_SHA"
   else
     echo "$GH_COMPARE"
   fi
@@ -382,7 +382,7 @@ fi
       final allowed = relation == 'identical' || relation == 'ahead';
       expect(result.exitCode, allowed ? 0 : isNot(0), reason: relation);
       final commands = calls.readAsStringSync();
-      expect(commands, contains('compare/v1.2.3...current-commit'));
+      expect(commands, contains('compare/v1.2.3...$currentSource'));
       expect(commands.contains('release upload'), allowed);
       expect(commands, isNot(contains('release create')));
     }

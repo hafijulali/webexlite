@@ -6,6 +6,8 @@ import 'package:provider/provider.dart';
 
 import '../../init.dart';
 import '../../core/services/person_cache.dart';
+import '../../core/services/history_snapshot_pages.dart';
+import '../../core/services/room_inbox_cache.dart';
 
 class ProfilePage extends StatefulWidget {
   final String? roomId;
@@ -40,7 +42,8 @@ class _ProfilePageState extends State<ProfilePage> {
     final request = ++_request;
     final generation = currentAccountGeneration;
     final userDatabase = currentUserDatabase;
-    final rooms = roomsDatabase;
+    final roomBox = roomsDatabase;
+    final rooms = roomsStore;
     final activeApi = activeWebexApi.value;
     final api = context.read<WebexApis>();
     bool ownsRequest() =>
@@ -50,7 +53,7 @@ class _ProfilePageState extends State<ProfilePage> {
         !databaseRestoreInProgress.value &&
         !databaseRestoreNeedsRecovery &&
         identical(userDatabase, currentUserDatabase) &&
-        identical(rooms, roomsDatabase) &&
+        identical(roomBox, roomsDatabase) &&
         identical(activeApi, activeWebexApi.value) &&
         (activeApi == null || identical(activeApi, api)) &&
         identical(api, context.read<WebexApis>());
@@ -79,7 +82,8 @@ class _ProfilePageState extends State<ProfilePage> {
         final detailKey = '_roomProfile.v1:$roomId';
         var fresh = false;
         try {
-          final stored = rooms?.get(detailKey);
+          final stored = await rooms?.read(detailKey);
+          if (!ownsRequest()) return;
           if (stored is Map) {
             data = _roomRow(stored['data'], roomId);
             final at = stored['fetchedAt'];
@@ -91,7 +95,13 @@ class _ProfilePageState extends State<ProfilePage> {
           }
           // List rows are useful display seeds, never evidence of full details.
           if (data == null) {
-            final list = rooms?.get('rooms');
+            final row = await rooms?.read(RoomInboxCache.fullRoomKey(roomId));
+            if (!ownsRequest()) return;
+            data = _roomRow(row, roomId);
+          }
+          if (data == null) {
+            final list = await rooms?.read(RoomInboxCache.legacyRoomsKey);
+            if (!ownsRequest()) return;
             if (list is List) {
               for (final item in list) {
                 data = _roomRow(item, roomId);
@@ -100,13 +110,18 @@ class _ProfilePageState extends State<ProfilePage> {
             }
           }
         } catch (_) {/* Missing/closed room cache must not block details. */}
-        if (data != null && ownsRequest()) {
-          _profileData = data;
-          _isLoading = false;
+        if (!ownsRequest()) return;
+        if (data != null) {
+          setState(() {
+            _profileData = data;
+            _isLoading = false;
+          });
           if (fresh && !force) return;
+          await afterHistoryFrame();
+          if (!ownsRequest()) return;
         }
         final pending = _roomRequests[api] ??= {};
-        final requestKey = '$generation/${identityHashCode(rooms)}/$roomId';
+        final requestKey = '$generation/${identityHashCode(roomBox)}/$roomId';
         final response = await pending.putIfAbsent(requestKey, () async {
           try {
             return await api.getRoom(roomId);
@@ -118,28 +133,37 @@ class _ProfilePageState extends State<ProfilePage> {
         data = _roomRow(response, roomId);
         if (data == null) throw StateError('Room unavailable');
         try {
-          if (rooms != null && rooms.isOpen && ownsRequest()) {
+          if (rooms != null && ownsRequest()) {
             // Never replace the room-list snapshot with a detail response.
-            await rooms.put(detailKey, {
-              'data': data,
-              'fetchedAt': DateTime.now().millisecondsSinceEpoch,
-            });
+            await rooms.putAll({
+              detailKey: {
+                'data': data,
+                'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+              },
+            }, isCurrent: ownsRequest);
           }
         } catch (_) {/* Fresh details remain usable without persistence. */}
       } else {
         final self = widget.personEmail == null;
         _title = self ? 'Profile' : 'Person Details';
         final cache = PersonCache(api);
-        final cached = cache.read(email: widget.personEmail, self: self);
-        if (cached != null && ownsRequest()) {
-          _profileData = cached.data;
-          _isLoading = false;
+        final cached = !self && cache.hasDeferredStore
+            ? await cache.readDeferred(email: widget.personEmail)
+            : cache.read(email: widget.personEmail, self: self);
+        if (!ownsRequest()) return;
+        if (cached != null) {
+          setState(() {
+            _profileData = cached.data;
+            _isLoading = false;
+          });
           if (!force && cached.isFresh) return;
+          await afterHistoryFrame();
+          if (!ownsRequest()) return;
         }
         data = await cache.load(
             email: widget.personEmail,
             self: self,
-            force: force,
+            force: force || (cache.hasDeferredStore && cached != null),
             isCurrent: ownsRequest);
         if (!ownsRequest()) return;
         if (self) currentUserEmail = _profileEmail(data);

@@ -29,31 +29,95 @@ class SearchSession {
     // Re-filter saved searches instead of relying on an exact query cache hit.
     for (final value in _values(searches)) {
       if (value is! List) continue;
-      for (final row in _rows(value)) {
-        final type = row['type'];
-        final data = row['data'];
-        if (type is String && data is Map) {
-          final item = Map<String, dynamic>.from(data);
-          if (type == 'room') _rememberRoom(item);
-          _add(type, item);
-        }
-      }
+      _addSavedSearch(value);
     }
   }
   final WebexApis api;
   final String query;
   final bool Function() isCurrent;
   final _results = <String, SearchResult>{};
-  final _rooms = <String, Map<String, dynamic>>{};
+  final _rooms = <String, ({String? type, String? title})>{};
   final _messagePages = Queue<_Page>();
   final _roomPage = _Page('/rooms');
   final _peoplePage = _Page('/people');
   final _errors = <String>{};
+  final _restMessageIds = <String>{};
+  final _remoteMatches = <String>{};
   bool loading = false;
-  List<SearchResult> get results => _results.values.toList();
+  Iterable<SearchResult> get results => _results.values;
   bool get incomplete => _errors.isNotEmpty;
   bool get hasMore =>
       !_roomPage.done || !_peoplePage.done || _messagePages.isNotEmpty;
+
+  Future<void> loadCachedMessages(
+      Stream<dynamic> values, void Function() publish) async {
+    try {
+      await for (final value in values) {
+        if (!isCurrent()) return;
+        for (final row in _rows(value)) {
+          if (_results.length >= 100) break;
+          _add('message', row);
+        }
+        if (_results.length >= 100) break;
+      }
+    } catch (_) {
+      // Unavailable local history must not prevent a normal Webex search.
+    }
+    if (isCurrent()) publish();
+  }
+
+  Future<void> loadCachedMatches({
+    Stream<dynamic>? rooms,
+    Stream<dynamic>? people,
+    Stream<dynamic>? searches,
+    required void Function() publish,
+  }) async {
+    Future<void> consume(
+        Stream<dynamic> values, void Function(dynamic) addValue) async {
+      try {
+        await for (final value in values) {
+          if (!isCurrent()) return;
+          addValue(value);
+        }
+      } catch (_) {
+        // A retained cache can be unavailable while remote search still works.
+      }
+      if (isCurrent()) publish();
+    }
+
+    await Future.wait([
+      if (rooms != null)
+        consume(rooms, (value) {
+          for (final row in _rows(value)) {
+            if (!isCurrent()) return;
+            _rememberRoom(row);
+            _add('room', row, keepExisting: true);
+          }
+        }),
+      if (people != null)
+        consume(people, (value) {
+          for (final row in _rows(value)) {
+            _add('person', row, keepExisting: true);
+          }
+        }),
+      if (searches != null)
+        consume(searches, (value) {
+          if (value is List) _addSavedSearch(value, keepExisting: true);
+        }),
+    ]);
+  }
+
+  void _addSavedSearch(dynamic value, {bool keepExisting = false}) {
+    for (final row in _rows(value)) {
+      final type = row['type'];
+      final data = row['data'];
+      if (type is! String || data is! Map) continue;
+      for (final item in _rows(data)) {
+        if (type == 'room') _rememberRoom(item);
+        _add(type, item, keepExisting: keepExisting);
+      }
+    }
+  }
 
   static dynamic _read(Box<dynamic>? box, dynamic key) {
     try {
@@ -76,7 +140,7 @@ class SearchSession {
     for (final row in rows) {
       if (row is Map) {
         try {
-          yield Map<String, dynamic>.from(row);
+          yield row.cast<String, dynamic>();
         } catch (_) {/* Bad cache row. */}
       }
     }
@@ -85,21 +149,30 @@ class SearchSession {
   void _rememberRoom(Map<String, dynamic> row) {
     final id = row['id'];
     if (id is! String || id.isEmpty || _rooms.containsKey(id)) return;
-    _rooms[id] = row;
+    final type = row['type'];
+    final title = row['title'];
+    _rooms[id] = (
+      type: type is String ? type : null,
+      title: title is String ? title : null,
+    );
     _messagePages.add(_Page('/messages', roomId: id));
   }
 
-  void _add(String type, Map<String, dynamic> row, {bool refreshed = false}) {
+  void _add(String type, Map<String, dynamic> row,
+      {bool refreshed = false, bool keepExisting = false}) {
     final id = row['id'];
     if (id is! String || id.isEmpty) return;
-    final data = Map<String, dynamic>.from(row);
-    if (type == 'message') {
-      if (row['roomId'] is! String || (row['roomId'] as String).isEmpty) return;
-      final room = _rooms[row['roomId']];
-      data['roomType'] ??= room?['type'] ?? 'group';
-      data['roomTitle'] ??= room?['title'] ?? 'Conversation';
+    final key = '$type:$id';
+    if (keepExisting &&
+        (_results.containsKey(key) || _remoteMatches.contains(key))) {
+      return;
     }
-    for (final key in [
+    if (refreshed) _remoteMatches.add(key);
+    if (type == 'message' &&
+        (row['roomId'] is! String || (row['roomId'] as String).isEmpty)) {
+      return;
+    }
+    for (final field in [
       'title',
       'type',
       if (type == 'person') 'displayName',
@@ -111,7 +184,14 @@ class SearchSession {
         'html',
       ],
     ]) {
-      if (data[key] != null && data[key] is! String) return;
+      if (row[field] != null && row[field] is! String) return;
+    }
+    if (type == 'message') {
+      if (refreshed) {
+        _restMessageIds.add(id);
+      } else if (_restMessageIds.contains(id)) {
+        return;
+      }
     }
     final fields = switch (type) {
       'room' => [row['title']],
@@ -124,11 +204,17 @@ class SearchSession {
     };
     if (!fields.any(
         (v) => v is String && v.toLowerCase().contains(query.toLowerCase()))) {
-      if (refreshed) _results.remove('$type:$id');
+      if (refreshed) _results.remove(key);
       return;
     }
+    final data = Map<String, dynamic>.from(row);
+    if (type == 'message') {
+      final room = _rooms[row['roomId']];
+      data['roomType'] ??= room?.type ?? 'group';
+      data['roomTitle'] ??= room?.title ?? 'Conversation';
+    }
     // Updating a hit never reorders the already visible prefix.
-    _results['$type:$id'] = SearchResult(type: type, data: data);
+    _results[key] = SearchResult(type: type, data: data);
   }
 
   /// At most one rooms page, one people page, and two room-message pages.

@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:webexlite/init.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:dio/dio.dart';
 import 'dart:typed_data';
 import 'package:image/image.dart' as img; // Import the image package
@@ -50,20 +49,17 @@ class ImageOverlayContent extends StatefulWidget {
 
 class _ImageOverlayContentState extends State<ImageOverlayContent> {
   late PageController _pageController;
-  late Box _imageBox;
+  final _imageCache = attachmentHistory;
   final _accountGeneration = currentAccountGeneration;
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: widget.initialIndex);
-    _imageBox = accountCoordinator?.currentContext?.storage.boxes['webexlite'] ??
-        Hive.box('webexlite');
   }
 
   Future<Uint8List?> _getImageData(String url) async {
-    bool current() =>
-        mounted && _accountGeneration == currentAccountGeneration;
+    bool current() => mounted && _accountGeneration == currentAccountGeneration;
     if (!current()) return null;
     logger?.debug('Attempting to fetch image from: $url',
         source: 'OverlayWidget');
@@ -71,21 +67,19 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
         rawImageData; // This will hold either cached or newly fetched raw data
 
     // 1. Try to get from cache first
-    if (_imageBox.containsKey(url)) {
-      final cachedData = _imageBox.get(url) as Uint8List?;
-      if (cachedData != null) {
-        logger?.debug(
-            'Image found in cache for $url, size: ${cachedData.length} bytes',
-            source: 'OverlayWidget');
-        rawImageData = cachedData;
-      } else {
-        logger?.debug('Image found in cache for $url but data is null',
-            source: 'OverlayWidget');
-      }
+    try {
+      rawImageData = await _imageCache?.read(url) as Uint8List?;
+    } catch (_) {
+      // A deferred attachment cache can be unavailable. Use the normal fetch.
     }
+    if (!current()) return null;
 
-    // 2. If not in cache or cached data was null, fetch from network
-    if (rawImageData == null) {
+    // Stored payloads were resized before persistence. Let the visible image
+    // widget decode the bytes, without decoding/re-encoding or rewriting here.
+    if (rawImageData != null) return rawImageData;
+
+    // Fetch one requested image on a cache miss.
+    {
       try {
         final dio = Dio();
         final response = await dio.get(
@@ -132,7 +126,11 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
 
         // Store the *resized* image data in cache
         if (!current()) return null;
-        await _imageBox.put(url, resizedImageData);
+        try {
+          await _imageCache?.putAll({url: resizedImageData});
+        } catch (_) {
+          // Display the fetched image even if local persistence failed.
+        }
         if (!current()) return null;
         logger?.debug(
             'Resized and cached image from $url, new dimensions: ${resizedImage.width}x${resizedImage.height}, new size: ${resizedImageData.length} bytes',
@@ -141,12 +139,6 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
       } else {
         logger?.error(
             'Could not decode image from $url. Raw data size: ${rawImageData.length} bytes',
-            source: 'OverlayWidget');
-        // If decoding fails, remove from cache to prevent repeated failures
-        if (!current()) return null;
-        await _imageBox.delete(url);
-        if (!current()) return null;
-        logger?.debug('Removed undecodable image from cache: $url',
             source: 'OverlayWidget');
         return null;
       }
@@ -192,8 +184,12 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
                               if (snapshot.connectionState ==
                                       ConnectionState.done &&
                                   snapshot.hasData) {
-                                return Image.memory(snapshot.data!);
-                              } else if (snapshot.hasError) {
+                                return Image.memory(snapshot.data!,
+                                    errorBuilder: (_, __, ___) => const Center(
+                                        child: Text('Error loading image')));
+                              } else if (snapshot.hasError ||
+                                  snapshot.connectionState ==
+                                      ConnectionState.done) {
                                 return const Center(
                                     child: Text('Error loading image'));
                               }

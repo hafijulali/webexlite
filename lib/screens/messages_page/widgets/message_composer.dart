@@ -5,10 +5,12 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../../core/services/room_participants.dart';
+import '../../../core/services/message_drafts.dart';
 import '../../../init.dart'
     show
         currentAccountGeneration,
         accountPreferencesDatabase,
+        accountCoordinator,
         databaseRestoreInProgress,
         databaseRestoreNeedsRecovery;
 import '../mention_draft.dart';
@@ -40,6 +42,11 @@ class _MessageComposerState extends State<MessageComposer> {
   int _roomGeneration = 0;
   int _targetGeneration = 0;
   WebexApis? _api;
+  DraftLease? _draftLease;
+  String? _draftRevision;
+  StreamSubscription<StoredMessageDraft?>? _draftChanges;
+  DraftTarget get _draftTarget =>
+      DraftTarget(widget.roomId, parentId: widget.parentId);
   int? _accountGeneration;
   List<RoomParticipant>? _participants;
   Timer? _participantsExpiry;
@@ -69,11 +76,54 @@ class _MessageComposerState extends State<MessageComposer> {
       _api = api;
       _accountGeneration = currentAccountGeneration;
       if (hadSession) _resetDraft();
+      _restoreTargetDraft();
     }
+  }
+
+  void _restoreTargetDraft() {
+    _draftChanges?.cancel();
+    _draftChanges = null;
+    _draftLease = null;
+    _draftRevision = null;
+    final owner = accountCoordinator?.currentContext;
+    final box = owner?.storage.boxes['drafts'];
+    if (owner == null ||
+        box == null ||
+        !identical(owner.api, _api) ||
+        databaseRestoreInProgress.value ||
+        databaseRestoreNeedsRecovery) return;
+    _draftLease = messageDrafts.leaseFor(owner.uid, box);
+    final lease = _draftLease;
+    if (lease == null) return;
+    final generation = _roomGeneration;
+    _draftChanges = lease.watch(_draftTarget).listen((stored) {
+      if (!mounted ||
+          !lease.isCurrent ||
+          generation != _roomGeneration ||
+          _accountGeneration != currentAccountGeneration ||
+          stored?.revision == _draftRevision) return;
+      setState(() => _applyStoredDraft(stored));
+    });
+    _applyStoredDraft(lease.read(_draftTarget));
+  }
+
+  void _applyStoredDraft(StoredMessageDraft? stored) {
+    _resetting = true;
+    if (stored == null) {
+      _controller.clear();
+    } else {
+      _controller.restoreDraft(stored.snapshot);
+    }
+    _resetting = false;
+    _draftRevision = stored?.revision;
   }
 
   void _resetDraft() {
     _roomGeneration++;
+    _draftChanges?.cancel();
+    _draftChanges = null;
+    _draftLease = null;
+    _draftRevision = null;
     _resetting = true;
     _controller.clear();
     _resetting = false;
@@ -117,6 +167,8 @@ class _MessageComposerState extends State<MessageComposer> {
       setState(() {});
       return;
     }
+    _draftRevision =
+        _draftLease?.write(_draftTarget, _controller.draftSnapshot());
     if (_lastQuery != _queryKey) {
       _selectedParticipant = 0;
       _visibleParticipants = 50;
@@ -237,8 +289,13 @@ class _MessageComposerState extends State<MessageComposer> {
         _accountGeneration != currentAccountGeneration) {
       _accountGeneration = currentAccountGeneration;
       _resetDraft();
+      _restoreTargetDraft();
     } else if (oldWidget.parentId != widget.parentId) {
       _targetGeneration++;
+      if (_draftLease != null) {
+        _resetDraft();
+        _restoreTargetDraft();
+      }
       _failed = false;
       _focus.requestFocus();
     }
@@ -257,6 +314,9 @@ class _MessageComposerState extends State<MessageComposer> {
     final parentId = widget.parentId;
     final targetGeneration = _targetGeneration;
     final sentValue = _controller.value;
+    final sentLease = _draftLease;
+    final sentRevision = _draftRevision;
+    final sentTarget = _draftTarget;
     setState(() {
       _sending = true;
       _failed = false;
@@ -266,6 +326,11 @@ class _MessageComposerState extends State<MessageComposer> {
           _controller.message(roomId: widget.roomId, parentId: parentId));
       // Never discard a draft until the server confirms a created message.
       if (result['id'] == null) throw StateError('Message was not confirmed');
+      // The send can finish after its composer was removed. A current lease
+      // may clear only the exact submitted revision, never subsequent edits.
+      if (sentRevision != null) {
+        sentLease?.clearIfRevision(sentTarget, sentRevision);
+      }
       if (!mounted ||
           generation != _roomGeneration ||
           _accountGeneration != currentAccountGeneration) {
@@ -273,7 +338,10 @@ class _MessageComposerState extends State<MessageComposer> {
       }
       if (_targetGeneration == targetGeneration &&
           _controller.value == sentValue) {
+        _resetting = true;
         _controller.clear();
+        _resetting = false;
+        _draftRevision = null;
       }
       setState(() => _sending = false);
       onSent?.call();
@@ -336,6 +404,7 @@ class _MessageComposerState extends State<MessageComposer> {
 
   @override
   void dispose() {
+    _draftChanges?.cancel();
     _demandRefreshCooldown?.cancel();
     _participantsExpiry?.cancel();
     _controller.removeListener(_draftChanged);
@@ -379,7 +448,8 @@ class _MessageComposerState extends State<MessageComposer> {
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Row(children: [
                       Expanded(
-                          child: Text('Message not sent. Your draft is saved.',
+                          child: Text(
+                              'Message not sent. Your draft is still here.',
                               style: TextStyle(color: colors.error))),
                       TextButton(onPressed: _send, child: const Text('Retry')),
                     ])),

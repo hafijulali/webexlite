@@ -12,6 +12,8 @@ import 'package:hive_ce/hive.dart';
 import 'package:packer/logging/logging.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/history_snapshot_pages.dart';
+import 'package:webexlite/core/services/history_storage.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/meetings_page/bloc/meetings_bloc.dart';
 import 'package:webexlite/screens/meetings_page/bloc/meetings_event.dart';
@@ -92,9 +94,10 @@ class _CompletionObserver extends BlocObserver {
 
 /// Exercise the real Hive payload, delaying only one write's commit boundary.
 class _HeldPaginationWrite extends Fake implements Box<dynamic> {
-  _HeldPaginationWrite(this.inner);
+  _HeldPaginationWrite(this.inner, {this.rejectId});
 
   final Box<dynamic> inner;
+  String? rejectId;
   final entered = Completer<void>();
   final release = Completer<void>();
   Map<dynamic, dynamic>? freshPayload;
@@ -107,15 +110,24 @@ class _HeldPaginationWrite extends Fake implements Box<dynamic> {
   bool containsKey(dynamic key) => inner.containsKey(key);
 
   @override
+  Future<void> flush() => inner.flush();
+
+  @override
   Future<void> putAll(Map<dynamic, dynamic> entries) async {
-    final ids = (entries['meetings'] as List)
-        .map((item) => (item as Map)['id'])
-        .toList();
+    final rows = entries.values.whereType<List>().expand((value) => value);
+    final ids = rows.whereType<Map>().map((row) => row['id']).toSet();
+    if (rejectId != null && ids.contains(rejectId)) {
+      rejectId = null;
+      throw StateError('simulated page write failure');
+    }
     if (ids.contains('old-page')) {
       entered.complete();
       await release.future;
     }
-    if (ids.contains('fresh')) freshPayload = Map.of(entries);
+    final index = entries['meetings.index.v2'];
+    if (index is Map && (index['metadata'] as Map)['next'] == null) {
+      freshPayload = Map.of(index['metadata'] as Map);
+    }
     await inner.putAll(entries);
   }
 }
@@ -523,7 +535,8 @@ void main() {
         DateTime(now.year, now.month, now.day + 30).toUtc().toIso8601String());
     expect(query['max'], '100');
     expect(box.get('meetings_query_version'), 1);
-    expect(box.get('meetings_query_day'), midnight.toIso8601String());
+    expect((box.get('meetings.index.v2')['metadata'] as Map)['day'],
+        midnight.toIso8601String());
   });
 
   test('does not reuse a fresh legacy series cache', () async {
@@ -550,6 +563,39 @@ void main() {
     expect((bloc!.state as MeetingsLoaded).meetings.single.id, 'fresh');
   });
 
+  test('reopen reads one saved page before continuing to the REST cursor',
+      () async {
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+    final now = DateTime.now();
+    final day = DateTime(now.year, now.month, now.day).toIso8601String();
+    await pages.write(List.generate(41, (i) => _meeting('saved-$i')),
+        {'day': day, 'fetchedAt': originalTimestamp, 'next': 'remote'},
+        isCurrent: () => true);
+    var pageRequests = 0;
+    api.pageResponse = () async {
+      pageRequests++;
+      return {
+        'items': [_meeting('remaining')]
+      };
+    };
+    bloc = MeetingsBloc(webexApis: api);
+    await dispatch(const LoadMeetings());
+    expect((bloc!.state as MeetingsLoaded).meetings, hasLength(20));
+    expect(api.loads, 0);
+    expect(pageRequests, 0);
+    await dispatch(const LoadMoreMeetings());
+    expect((bloc!.state as MeetingsLoaded).meetings, hasLength(40));
+    expect(pageRequests, 0);
+    await dispatch(const LoadMoreMeetings());
+    expect((bloc!.state as MeetingsLoaded).meetings, hasLength(41));
+    expect(pageRequests, 0);
+    await dispatch(const LoadMoreMeetings());
+    expect((bloc!.state as MeetingsLoaded).meetings.last.id, 'remaining');
+    expect(pageRequests, 1);
+    expect((box.get('meetings') as List).single['id'], 'old-first');
+  });
+
   test('pagination preserves the accepted first-page cache timestamp',
       () async {
     bloc = MeetingsBloc(webexApis: api);
@@ -559,8 +605,214 @@ void main() {
     expect(api.loads, 0);
     expect((bloc!.state as MeetingsLoaded).meetings.map((item) => item.id),
         ['old-first', 'old-page']);
-    expect(box.get('meetings_next_link'), 'old-next');
+    final metadata = box.get('meetings.index.v2')['metadata'] as Map;
+    expect(metadata['next'], 'old-next');
+    expect(metadata['fetchedAt'], originalTimestamp);
+    expect(box.get('meetings_next_link'), 'page-two');
     expect(box.get('meetings_cached_at'), originalTimestamp);
+  });
+
+  for (final problem in [
+    'index shape',
+    'metadata',
+    'query day',
+    'missing page',
+    'empty page',
+    'malformed row',
+  ]) {
+    test('meetings with $problem use retained legacy history offline',
+        () async {
+      const page = 'meetings.page.v2:0:0';
+      final day = box.get('meetings_query_day');
+      await box.putAll({
+        'meetings_cached_at': 0,
+        'meetings.index.v2': {
+          'bank': 0,
+          'keys': problem == 'index shape' ? 'bad index' : [page],
+          'metadata': {
+            'fetchedAt': 0,
+            'day': problem == 'query day' ? 'bad date' : day,
+            'next': problem == 'metadata' ? 123 : 'bad-cursor',
+          },
+        },
+        if (problem != 'missing page')
+          page: problem == 'empty page'
+              ? []
+              : problem == 'malformed row'
+                  ? [false]
+                  : [_meeting('wrong-new-row')],
+      });
+      bloc = MeetingsBloc(webexApis: api);
+      final load = dispatch(const LoadMeetings());
+      await api.freshRequested.future.timeout(const Duration(seconds: 3));
+      api.freshResponse.completeError(StateError('offline'));
+      await load;
+      final saved = bloc!.state as MeetingsLoaded;
+      expect(saved.meetings.map((meeting) => meeting.id), ['old-first']);
+      expect(saved.nextLink, 'page-two');
+      expect(saved.refreshError, isNotNull);
+      expect(api.loads, 1);
+      expect(box.get('meetings'), [_meeting('old-first')]);
+    });
+  }
+
+  test('partial refresh preserves the earlier complete offline tail', () async {
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+    final day = box.get('meetings_query_day');
+    final saved = List.generate(21, (i) => _meeting('saved-$i'));
+    await pages.write(
+        saved, {'day': day, 'fetchedAt': originalTimestamp, 'next': null},
+        isCurrent: () => true);
+
+    bloc = MeetingsBloc(webexApis: api);
+    final partial = dispatch(const LoadMeetings(forceRefresh: true));
+    await api.freshRequested.future.timeout(const Duration(seconds: 3));
+    api.freshResponse.complete({
+      'items': [_meeting('fresh-first')],
+      'nextLink': 'fresh-tail',
+    });
+    await partial;
+    expect((bloc!.state as MeetingsLoaded).meetings.map((row) => row.id),
+        ['fresh-first']);
+    expect((bloc!.state as MeetingsLoaded).nextLink, 'fresh-tail');
+
+    await bloc!.close();
+    bloc = null;
+    await box.close();
+    box = await Hive.openBox<dynamic>('meetings');
+    app.meetingsDatabase = box;
+    api = _Api();
+    bloc = MeetingsBloc(webexApis: api);
+    final offline = dispatch(const LoadMeetings(forceRefresh: true));
+    await api.freshRequested.future.timeout(const Duration(seconds: 3));
+    api.freshResponse.completeError(StateError('offline'));
+    await offline;
+    await dispatch(const LoadMoreMeetings());
+    final restored = bloc!.state as MeetingsLoaded;
+    expect(
+        restored.meetings.map((row) => row.id), saved.map((row) => row['id']));
+    expect(restored.nextLink, isNull);
+    expect(restored.refreshError, isNotNull);
+  });
+
+  test('a previously empty meeting cache can save a new partial result',
+      () async {
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+    await pages.write([], {
+      'day': box.get('meetings_query_day'),
+      'fetchedAt': originalTimestamp,
+      'next': null,
+    }, isCurrent: () => true);
+    bloc = MeetingsBloc(webexApis: api);
+    final first = dispatch(const LoadMeetings(forceRefresh: true));
+    await api.freshRequested.future.timeout(const Duration(seconds: 3));
+    api.freshResponse.complete({
+      'items': [_meeting('new-prefix')],
+      'nextLink': 'remaining',
+    });
+    await first;
+    final index = (await pages.readIndex())!;
+    expect(index.metadata['next'], 'remaining');
+    expect((await pages.readPage(index, 0))!.single['id'], 'new-prefix');
+  });
+
+  for (final complete in [true, false]) {
+    test(
+        'only verified terminal coverage replaces the older meeting snapshot '
+        '(terminal: $complete)', () async {
+      final pages = HistorySnapshotPages(
+          HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+      await pages.write([
+        _meeting('saved')
+      ], {
+        'day': box.get('meetings_query_day'),
+        'fetchedAt': originalTimestamp,
+        'next': null,
+      }, isCurrent: () => true);
+      bloc = MeetingsBloc(webexApis: api);
+      final first = dispatch(const LoadMeetings(forceRefresh: true));
+      await api.freshRequested.future.timeout(const Duration(seconds: 3));
+      api.freshResponse.complete({
+        'items': [_meeting('fresh')],
+        'nextLink': 'more',
+      });
+      await first;
+      var index = (await pages.readIndex())!;
+      expect(
+          (await pages.readPage(index, 0))!.map((row) => row['id']), ['saved']);
+      api.pageResponse = () async => {
+            'items': [_meeting('last')],
+            if (!complete) 'nextLink': 'more',
+          };
+      await dispatch(const LoadMoreMeetings());
+      index = (await pages.readIndex())!;
+      expect((await pages.readPage(index, 0))!.map((row) => row['id']),
+          complete ? ['fresh', 'last'] : ['saved']);
+    });
+  }
+
+  test('a later page rebuilds the durable prefix after a failed write',
+      () async {
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+    final now = DateTime.now();
+    final day = DateTime(now.year, now.month, now.day).toIso8601String();
+    final old = await pages.write([
+      _meeting('first')
+    ], {
+      'day': day,
+      'fetchedAt': originalTimestamp,
+      'next': 'page-2'
+    }, isCurrent: () => true);
+    final fault = _HeldPaginationWrite(box, rejectId: 'second');
+    app.meetingsDatabase = fault;
+    var requests = 0;
+    api.pageResponse = () async => ++requests == 1
+        ? {
+            'items': [_meeting('second')],
+            'nextLink': 'page-3'
+          }
+        : {
+            'items': [_meeting('third')],
+            'nextLink': 'page-4',
+          };
+    bloc = MeetingsBloc(webexApis: api);
+    await dispatch(const LoadMeetings());
+    await dispatch(const LoadMoreMeetings());
+    expect((bloc!.state as MeetingsLoaded).meetings.map((row) => row.id),
+        ['first', 'second']);
+    expect(fault.rejectId, isNull);
+    final frontier = (await pages.readIndex())!;
+    expect(frontier.keys, old.keys);
+    expect(frontier.metadata['next'], 'page-2');
+    await dispatch(const LoadMoreMeetings());
+    final rebuilt = (await pages.readIndex())!;
+    final saved = [
+      for (var i = 0; i < rebuilt.keys.length; i++)
+        ...?await pages.readPage(rebuilt, i),
+    ];
+    expect(saved.map((row) => row['id']), ['first', 'second', 'third']);
+    expect(rebuilt.metadata['next'], 'page-4');
+    expect(requests, 2);
+
+    await bloc!.close();
+    bloc = null;
+    await box.close();
+    box = await Hive.openBox<dynamic>('meetings');
+    app.meetingsDatabase = box;
+    api = _Api();
+    bloc = MeetingsBloc(webexApis: api);
+    final offline = dispatch(const LoadMeetings(forceRefresh: true));
+    await api.freshRequested.future.timeout(const Duration(seconds: 3));
+    api.freshResponse.completeError(StateError('offline'));
+    await offline;
+    final restored = bloc!.state as MeetingsLoaded;
+    expect(restored.meetings.map((meeting) => meeting.id),
+        ['first', 'second', 'third']);
+    expect(restored.nextLink, 'page-4');
+    expect(restored.refreshError, isNotNull);
   });
 
   test('a fresh cache load does not invalidate an in-flight meeting page',
@@ -600,7 +852,6 @@ void main() {
       await api.freshRequested.future.timeout(const Duration(seconds: 3));
       api.freshResponse.complete({
         'items': [_meeting('fresh')],
-        'nextLink': 'fresh-next',
       });
       // Let the response reach storage; a serialized writer must wait for old IO.
       await Future<void>(() {});
@@ -611,12 +862,14 @@ void main() {
 
     final loaded = bloc!.state as MeetingsLoaded;
     expect(loaded.meetings.map((item) => item.id), ['fresh']);
-    expect(loaded.nextLink, 'fresh-next');
-    expect((box.get('meetings') as List).map((item) => (item as Map)['id']),
-        ['fresh']);
-    expect(box.get('meetings_next_link'), 'fresh-next');
-    expect(box.get('meetings_cached_at'),
-        held.freshPayload!['meetings_cached_at']);
-    expect(box.get('meetings_cached_at'), greaterThan(originalTimestamp));
+    expect(loaded.nextLink, isNull);
+    final index = box.get('meetings.index.v2') as Map;
+    final firstPage = box.get((index['keys'] as List).single) as List;
+    expect(firstPage.map((item) => (item as Map)['id']), ['fresh']);
+    final metadata = index['metadata'] as Map;
+    expect(metadata['next'], isNull);
+    expect(metadata['fetchedAt'], held.freshPayload!['fetchedAt']);
+    expect(metadata['fetchedAt'], greaterThan(originalTimestamp));
+    expect((box.get('meetings') as List).single['id'], 'old-first');
   });
 }

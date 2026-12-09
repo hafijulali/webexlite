@@ -19,6 +19,7 @@ class CallsLoaded extends CallsState {
   final bool isRefreshing;
   final bool isStale;
   final String? refreshError;
+  final String? paginationError;
   final String refreshRetryLabel;
 
   const CallsLoaded({
@@ -28,6 +29,7 @@ class CallsLoaded extends CallsState {
     this.isRefreshing = false,
     this.isStale = false,
     this.refreshError,
+    this.paginationError,
     this.refreshRetryLabel = 'Retry',
   });
 
@@ -38,6 +40,7 @@ class CallsLoaded extends CallsState {
     bool? isRefreshing,
     bool? isStale,
     String? refreshError,
+    String? paginationError,
     String refreshRetryLabel = 'Retry',
   }) {
     return CallsLoaded(
@@ -47,6 +50,7 @@ class CallsLoaded extends CallsState {
       isRefreshing: isRefreshing ?? this.isRefreshing,
       isStale: isStale ?? this.isStale,
       refreshError: refreshError,
+      paginationError: paginationError,
       refreshRetryLabel: refreshRetryLabel,
     );
   }
@@ -59,6 +63,7 @@ class CallsLoaded extends CallsState {
         isRefreshing,
         isStale,
         refreshError,
+        paginationError,
         refreshRetryLabel
       ];
 }

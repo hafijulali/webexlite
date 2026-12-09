@@ -14,12 +14,21 @@ for phones and larger screens.
 
 Right-click or long-press a conversation to add or remove a favorite.
 
+## App updates
+
+Open **Settings → App updates** to check stable GitHub releases and control
+automatic checks and downloads. Downloads are verified and retained for later
+installation. Android opens the system installer after confirmation. Desktop
+downloads require manual installation; iOS shows supported-distribution
+guidance, and web reloads the deployed app. Downloading or opening an update does
+not reset your saved accounts or drafts.
+
 ## Availability
 
 The project targets Android, iOS, macOS, Windows, Linux and web. Availability and
 sign-in capabilities depend on the platform and Webex account.
 
-Updates synchronize while the app is running, not after it has been closed.
+Messages synchronize while the app is running, not after it has been closed.
 Unread indicators and favorites are local to this app; unread indicators do not
 change Webex read receipts. Recent call history requires a compatible Webex
 Calling account and is not the Webex App's full conversation-call history.

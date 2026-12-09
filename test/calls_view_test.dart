@@ -12,6 +12,8 @@ import 'package:webexapis/core/apiexception.dart';
 import 'package:webexapis/routes/calls/api.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/core/services/history_snapshot_pages.dart';
+import 'package:webexlite/core/services/history_storage.dart';
 import 'package:webexlite/screens/calls_page/bloc/calls_bloc.dart';
 import 'package:webexlite/screens/calls_page/bloc/calls_event.dart';
 import 'package:webexlite/screens/calls_page/bloc/calls_state.dart';
@@ -55,6 +57,22 @@ class _Api extends WebexApis {
   }
 }
 
+class _GatedCallsPage extends Fake implements Box<dynamic> {
+  _GatedCallsPage(this.box, this.pageKey);
+
+  final Box<dynamic> box;
+  final String pageKey;
+  final entered = Completer<void>();
+  final resumeRead = Completer<void>();
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) {
+    if (key != pageKey) return box.get(key, defaultValue: defaultValue);
+    entered.complete();
+    return resumeRead.future.then((_) => box.get(key));
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _Api api;
@@ -90,6 +108,68 @@ void main() {
       expect(api.loads, 1);
     } finally {
       await bloc.close();
+    }
+  });
+
+  test('fresh saved calls open one page and scroll without REST', () async {
+    final directory = await Directory.systemTemp.createTemp('calls-pages-');
+    Hive.init(directory.path);
+    final box = await Hive.openBox<dynamic>('calls');
+    app.callsDatabase = box;
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'calls');
+    final bloc = CallsBloc(webexApis: api);
+    try {
+      await pages.write(List.generate(41, record),
+          {'fetchedAt': DateTime.now().millisecondsSinceEpoch},
+          isCurrent: () => true);
+      expect((await load(bloc)).calls, hasLength(20));
+      for (final expected in [40, 41]) {
+        final next = bloc.stream.firstWhere(
+            (state) => state is CallsLoaded && state.calls.length == expected);
+        bloc.add(const LoadMoreCalls());
+        await next.timeout(const Duration(seconds: 2));
+      }
+      expect(api.loads, 0);
+      expect((bloc.state as CallsLoaded).hasMore, isFalse);
+    } finally {
+      await bloc.close();
+      app.callsDatabase = null;
+      await Hive.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('a fresh load cannot orphan in-flight saved call pagination', () async {
+    final directory = await Directory.systemTemp.createTemp('call-race-');
+    Hive.init(directory.path);
+    final box = await Hive.openBox<dynamic>('calls');
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'calls');
+    final index = await pages.write(List.generate(41, record),
+        {'fetchedAt': DateTime.now().millisecondsSinceEpoch},
+        isCurrent: () => true);
+    final gated = _GatedCallsPage(box, index.keys[1]);
+    app.callsDatabase = gated;
+    final bloc = CallsBloc(webexApis: api);
+    try {
+      expect((await load(bloc)).calls, hasLength(20));
+      bloc.add(const LoadMoreCalls());
+      await gated.entered.future.timeout(const Duration(seconds: 2));
+      bloc.add(const LoadCalls());
+      await Future<void>.delayed(Duration.zero);
+      final saved = bloc.stream.firstWhere(
+          (state) => state is CallsLoaded && state.calls.length == 40);
+      gated.resumeRead.complete();
+      await saved.timeout(const Duration(seconds: 2));
+      expect((bloc.state as CallsLoaded).isLoadingMore, isFalse);
+      expect(api.loads, 0);
+    } finally {
+      if (!gated.resumeRead.isCompleted) gated.resumeRead.complete();
+      await bloc.close();
+      app.callsDatabase = null;
+      await Hive.close();
+      await directory.delete(recursive: true);
     }
   });
 
@@ -153,6 +233,55 @@ void main() {
         await bloc?.close();
         await Hive.close();
         app.callsDatabase = null;
+        await directory.delete(recursive: true);
+      }
+    });
+  }
+
+  for (final problem in [
+    'index shape',
+    'metadata',
+    'missing page',
+    'empty page',
+    'malformed row',
+  ]) {
+    test('calls with $problem use retained legacy history offline', () async {
+      final directory =
+          await Directory.systemTemp.createTemp('calls-fallback-');
+      Hive.init(directory.path);
+      final box = await Hive.openBox<dynamic>('calls');
+      app.callsDatabase = box;
+      const page = 'calls.page.v2:0:0';
+      await box.putAll({
+        'calls': [record(0)],
+        'calls_cached_at': 0,
+        'calls_history_schema': 1,
+        'calls.index.v2': {
+          'bank': 0,
+          'keys': problem == 'index shape' ? 'bad index' : [page],
+          'metadata': {'fetchedAt': problem == 'metadata' ? 'bad time' : 0},
+        },
+        if (problem != 'missing page')
+          page: problem == 'empty page'
+              ? []
+              : problem == 'malformed row'
+                  ? [false]
+                  : [record(1)],
+      });
+      api.response = () async => throw StateError('offline');
+      final bloc = CallsBloc(webexApis: api);
+      try {
+        await bloc.refresh();
+        final saved = bloc.state as CallsLoaded;
+        expect(saved.calls.single.name, 'Caller 0');
+        expect(saved.hasMore, isFalse);
+        expect(saved.refreshError, isNotNull);
+        expect(api.loads, 1);
+        expect(box.get('calls'), [record(0)]);
+      } finally {
+        await bloc.close();
+        app.callsDatabase = null;
+        await Hive.close();
         await directory.delete(recursive: true);
       }
     });
@@ -280,6 +409,61 @@ void main() {
     expect(find.textContaining('code 9601'), findsOneWidget);
     expect(find.text('Check access again'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a stale call list scrolls to row 21 after REST fails',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.runAsync(() async {
+      final directory = await Directory.systemTemp.createTemp('calls-scroll-');
+      addTearDown(() async {
+        app.callsDatabase = null;
+        await Hive.close();
+        await directory.delete(recursive: true);
+      });
+      Hive.init(directory.path);
+      final box = await Hive.openBox<dynamic>('calls');
+      app.callsDatabase = box;
+      final pages = HistorySnapshotPages(
+          HistoryCache(() async => box, isCurrent: () => true), 'calls');
+      await pages.write(List.generate(21, record), {'fetchedAt': 0},
+          isCurrent: () => true);
+    });
+
+    api.response = () async => throw StateError('offline');
+    final bloc = CallsBloc(webexApis: api);
+    addTearDown(bloc.close);
+    await tester.pumpWidget(BlocProvider.value(
+      value: bloc,
+      child: MaterialApp(
+        home: Scaffold(body: CallsPage(onGoToFirstPage: () {})),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final offline = bloc.state as CallsLoaded;
+    expect(offline.calls, hasLength(20));
+    expect(offline.isStale, isTrue);
+    expect(offline.refreshError, isNotNull);
+    expect(offline.hasMore, isTrue);
+
+    final lastCall = find.text('Caller 20');
+    expect(lastCall, findsNothing);
+    await tester.scrollUntilVisible(
+      lastCall,
+      250,
+      scrollable: find.descendant(
+          of: find.byType(ListView), matching: find.byType(Scrollable)),
+    );
+    await tester.pumpAndSettle();
+    expect(lastCall.hitTestable(), findsOneWidget);
+    final scrolled = bloc.state as CallsLoaded;
+    expect(scrolled.calls, hasLength(21));
+    expect(scrolled.hasMore, isFalse);
+    expect(scrolled.refreshError, offline.refreshError);
+    expect(api.loads, 1);
   });
 
   testWidgets('HTTP 400 guidance and tracking ID fit without empty success',

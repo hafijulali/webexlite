@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -61,7 +62,7 @@ class _Operations implements DatabaseBackupOperations {
 class _Picker extends FilePicker {
   bool cancel = false;
   bool streamOnly = false;
-  bool failReadStream = false;
+  StreamController<List<int>>? selectedStream;
   bool requestedReadStream = false;
   int saves = 0;
   int picks = 0;
@@ -101,6 +102,9 @@ class _Picker extends FilePicker {
   }) async {
     picks++;
     requestedReadStream = withReadStream;
+    if (streamOnly && !cancel) {
+      selectedStream = StreamController<List<int>>(sync: true);
+    }
     return cancel
         ? null
         : FilePickerResult([
@@ -108,14 +112,7 @@ class _Picker extends FilePicker {
                 name: 'backup.zip',
                 size: size,
                 bytes: streamOnly ? null : Uint8List.fromList([1, 2, 3]),
-                readStream: failReadStream
-                    ? Stream<List<int>>.error(StateError('private read detail'))
-                    : streamOnly
-                        ? Stream<List<int>>.fromIterable([
-                            [1],
-                            [2, 3]
-                          ])
-                        : null),
+                readStream: selectedStream?.stream),
           ]);
   }
 }
@@ -153,6 +150,22 @@ void main() {
     expect(find.textContaining('Keep it private'), findsNothing);
   }
 
+  void expectExportOutcome({bool pickerReturnedNull = false}) {
+    final expected = kIsWeb
+        ? 'ZIP download started.'
+        : pickerReturnedNull
+            ? 'Export canceled.'
+            : 'ZIP saved.';
+    for (final message in [
+      'ZIP download started.',
+      'Export canceled.',
+      'ZIP saved.',
+    ]) {
+      expect(find.text(message),
+          message == expected ? findsOneWidget : findsNothing);
+    }
+  }
+
   testWidgets('JSON export saves every database as JSON in one ZIP',
       (tester) async {
     operations.exportBytes = const DatabaseBackupExporter().encode({
@@ -177,18 +190,17 @@ void main() {
       expect(jsonDecode(utf8.decode(file.content)), isA<Map>());
     }
     expect(find.text('Import ZIP'), findsNothing);
-    expect(find.text('ZIP saved.'), findsOneWidget);
+    expectExportOutcome();
   });
 
-  testWidgets('canceling JSON export does not report a saved archive',
+  testWidgets('null JSON picker result never claims a saved archive on web',
       (tester) async {
     operations.exportBytes =
         const DatabaseBackupExporter().encode({'empty': {}});
     picker.cancel = true;
     await open(tester, initialAction: DatabaseBackupAction.exportJson);
     await tester.pumpAndSettle();
-    expect(find.text('Export canceled.'), findsOneWidget);
-    expect(find.text('ZIP saved.'), findsNothing);
+    expectExportOutcome(pickerReturnedNull: true);
     expect(operations.imports, 0);
   });
 
@@ -244,27 +256,27 @@ void main() {
     expect(operations.exports, 1);
     expect(picker.saves, 1);
     expect(picker.saved, [1, 2, 3]);
-    expect(find.text('ZIP saved.'), findsOneWidget);
+    expectExportOutcome();
   });
 
-  testWidgets('Settings export initial action saves without a second action',
+  testWidgets(
+      'Settings export requests save or download without a second action',
       (tester) async {
     await open(tester, initialAction: DatabaseBackupAction.export);
     await tester.pumpAndSettle();
     expect(operations.exports, 1);
     expect(picker.saves, 1);
     expectNoExportWarnings();
-    expect(find.text('ZIP saved.'), findsOneWidget);
+    expectExportOutcome();
   });
 
-  testWidgets('canceling export does not claim the ZIP was saved',
+  testWidgets('null export picker result never claims a saved archive on web',
       (tester) async {
     picker.cancel = true;
     await open(tester, initialAction: DatabaseBackupAction.export);
     await tester.pumpAndSettle();
     expect(picker.saves, 1);
-    expect(find.text('Export canceled.'), findsOneWidget);
-    expect(find.text('ZIP saved.'), findsNothing);
+    expectExportOutcome(pickerReturnedNull: true);
   });
 
   testWidgets('Settings import initial action works with a signed-in account',
@@ -310,10 +322,22 @@ void main() {
     expect(find.text('Database restored.'), findsOneWidget);
   });
 
-  testWidgets('native stream-only picker imports validated bytes immediately',
+  testWidgets('stream-only picker imports validated bytes after stream closes',
       (tester) async {
     picker.streamOnly = true;
     await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pump();
+    final stream = picker.selectedStream!;
+    expect(stream.hasListener, isTrue);
+    expect(operations.inspections, 0);
+    expect(operations.imports, 0);
+    // Deliver external file-read events outside the widget fake clock. Await
+    // actual stream consumption instead of spinning the busy indicator.
+    await tester.runAsync(() async {
+      stream.add([1]);
+      stream.add([2, 3]);
+      await stream.close();
+    });
     await tester.pumpAndSettle();
     expect(picker.requestedReadStream, isTrue);
     expect(operations.inspectedBytes, [1, 2, 3]);
@@ -488,8 +512,15 @@ void main() {
   testWidgets('stream read failure is reported before backup inspection',
       (tester) async {
     picker.streamOnly = true;
-    picker.failReadStream = true;
     await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pump();
+    final stream = picker.selectedStream!;
+    expect(stream.hasListener, isTrue);
+    await tester.runAsync(() async {
+      stream.add([1]);
+      stream.addError(StateError('private read detail'));
+      await stream.close();
+    });
     await tester.pumpAndSettle();
     expect(operations.inspections, 0);
     expect(operations.imports, 0);

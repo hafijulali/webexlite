@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:packer/widgets/scaffold_key.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
+import 'package:hive_ce/hive.dart';
 
 import 'app_shell.dart';
 import 'init.dart';
@@ -12,59 +15,210 @@ import 'screens/login_page/login_controller.dart';
 import 'screens/login_page/account_oauth_scope.dart';
 import 'screens/accounts_page/accounts_page.dart';
 import 'core/accounts/account_coordinator.dart';
+import 'core/navigation/account_navigator.dart';
 import 'core/theme/app_theme.dart';
 import 'custom/widgets/staged_session_transfer.dart';
 import 'custom/widgets/database_backup_dialog.dart';
 import 'core/services/webex_service_session.dart';
+import 'core/services/startup_failure.dart';
+import 'core/services/startup_platform.dart';
+import 'core/services/startup_recovery.dart';
+import 'core/services/account_platform.dart';
+import 'core/services/app_updates.dart';
+import 'screens/startup_failure_page.dart';
 
 Future<void> configureContextMenus() async {
   if (kIsWeb) await BrowserContextMenu.disableContextMenu();
 }
 
-Future<dynamic> main() async {
-  try {
-    await initApp();
-    await configureContextMenus();
-  } catch (_) {
-    // Do not release ownership or retry initialization while partially opened
-    // Hive writers may still be alive. A process restart reclaims them safely.
-    runApp(const _StartupFailureApp());
-    return;
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(AppBootstrap(
+    initialize: _initializeApplication,
+    initializeOptional: messageNotifications.initialize,
+    initializeAfterStartup: appUpdates.initialize,
+    recovery: StartupRecoveryController(
+      platform: createStartupPlatformActions(),
+      stopServices: stopServicesForStartupExit,
+      closeStorage: Hive.close,
+      releaseOwnership: releaseStorageOwnership,
+      acquireOwnership: acquireStorageOwnership,
+      onDiagnostic: _logStartupDiagnostic,
+    ),
+  ));
+}
+
+/// Paints a safe first frame before storage, credentials or services are opened.
+/// The injected initializer also keeps startup ordering testable without real
+/// application storage or platform credentials.
+class AppBootstrap extends StatefulWidget {
+  const AppBootstrap(
+      {super.key,
+      required this.initialize,
+      this.initializeOptional,
+      this.initializeAfterStartup,
+      this.recovery});
+
+  final Future<Widget> Function() initialize;
+  final Future<void> Function()? initializeOptional;
+  final Future<void> Function()? initializeAfterStartup;
+  final StartupRecoveryController? recovery;
+
+  @override
+  State<AppBootstrap> createState() => _AppBootstrapState();
+}
+
+class _AppBootstrapState extends State<AppBootstrap> {
+  Widget? _application;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_initialize());
+    });
   }
+
+  Future<void> _initializeOptional() async {
+    try {
+      await widget.initializeOptional?.call();
+    } catch (_) {
+      // Optional platform work must not prevent startup or leak private errors.
+    }
+  }
+
+  Future<void> _initialize() async {
+    unawaited(_initializeOptional());
+    Widget application;
+    var initialized = false;
+    try {
+      application = await widget.initialize();
+      initialized = true;
+    } catch (error) {
+      final failure = StartupFailure.capture(StartupPhase.bootstrap, error);
+      _logStartupDiagnostic(failure.diagnostic);
+      final recovery = widget.recovery;
+      application = StartupFailureApp(
+        failure: failure,
+        onRetry: failure.retrySafe ? _retry : null,
+        onExit: recovery?.platform.canExit == true
+            ? () => recovery!.exit(failure)
+            : null,
+        onReset: recovery?.platform.supportsLocalReset == true &&
+                failure.phase != StartupPhase.ownership
+            ? () => recovery!.resetLocalData(confirmed: true)
+            : null,
+        reopenGuidance: recovery?.platform.reopenGuidance ??
+            'Quit WebexLite, then reopen it. Local data has not been reset.',
+        manualRecoveryGuidance: _manualStartupRecoveryGuidance(),
+      );
+    }
+    if (!mounted) return;
+    setState(() => _application = application);
+    if (initialized && widget.initializeAfterStartup != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_initializeAfterStartup());
+      });
+    }
+  }
+
+  Future<void> _initializeAfterStartup() async {
+    try {
+      await widget.initializeAfterStartup?.call();
+    } catch (_) {
+      // Update checks must never replace or delay the usable application.
+    }
+  }
+
+  Future<void> _retry() async {
+    if (!mounted) return;
+    setState(() => _application = null);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_initialize());
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _application ??
+      const MaterialApp(
+          debugShowCheckedModeBanner: kDebugMode,
+          home: Scaffold(
+              body: SafeArea(
+                  child: Center(
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 16),
+            Text('Starting WebexLite…'),
+          ])))));
+}
+
+Future<Widget> _initializeApplication() async {
+  // This clock starts only after the bootstrap's first frame. Phase names and
+  // elapsed time deliberately contain no account, request or storage values.
+  final startup = Stopwatch()..start();
+  await initApp();
+  await startupPhase(StartupPhase.contextMenus, configureContextMenus);
+  logger?.debug('Startup storage ready: ${startup.elapsedMilliseconds}ms',
+      source: 'startup');
   WebexApis? initialWebexApis;
   String? startupMessage;
   try {
     initialWebexApis = await initServices();
-  } catch (_) {
+  } catch (error, stack) {
+    final failure = StartupFailure.capture(StartupPhase.services, error);
     if (accountCoordinator == null) {
-      runApp(const _StartupFailureApp());
-      return;
+      Error.throwWithStackTrace(failure, stack);
     }
+    _logStartupDiagnostic(failure.diagnostic);
     initialWebexApis = activeWebexApi.value;
     startupMessage =
         'We couldn’t connect the selected account. Choose an account to try again, or sign in again.';
   }
 
-  logger?.debug(
-      'before runApp - settingsDatabase is null: ${settingsDatabase == null}',
-      source: 'main');
-  runApp(AppSessionRoot(
-      initialWebexApis: initialWebexApis, startupMessage: startupMessage));
+  logger?.debug('Startup session ready: ${startup.elapsedMilliseconds}ms',
+      source: 'startup');
+  return AppSessionRoot(
+      initialWebexApis: initialWebexApis, startupMessage: startupMessage);
 }
 
-class _StartupFailureApp extends StatelessWidget {
-  const _StartupFailureApp();
-  @override
-  Widget build(BuildContext context) => const MaterialApp(
-      debugShowCheckedModeBanner: kDebugMode,
-      home: Scaffold(
-          body: SafeArea(
-              child: Center(
-                  child: Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Text(
-                          'WebexLite could not start safely. Close other WebexLite windows or tabs, then quit and reopen the app.',
-                          textAlign: TextAlign.center))))));
+void _logStartupDiagnostic(String diagnostic) {
+  // Exception messages/stack traces may include paths, tokens or account data.
+  // Only the classifier's fixed phase/kind and type-only string reach logs.
+  debugPrint(diagnostic);
+  try {
+    final logged = logger?.error(diagnostic, source: 'startup');
+    if (logged != null) unawaited(logged.catchError((Object _) {}));
+  } catch (_) {
+    // Diagnostics remain visible even if file logging is the startup failure.
+  }
+}
+
+String _manualStartupRecoveryGuidance() {
+  const warning = 'Keep a separate backup before any reset. Reset removes '
+      'saved accounts, credentials, drafts, cached messages and settings; '
+      'you must sign in again. ';
+  if (kIsWeb) {
+    return '${warning}First close and reopen this tab. As a last resort, use '
+        'browser site settings to clear data for this WebexLite origin. '
+        'This also affects any other application sharing the same origin.';
+  }
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.android => '${warning}First reboot and reopen the app. '
+        'In Android Settings → Apps → WebexLite → Storage & cache, Clear cache '
+        'can remove local databases in debug/profile builds, so do not use it '
+        'without identifying your build and preserving a backup. Clear storage '
+        'is a destructive last resort, equivalent to Reset local data here.',
+    TargetPlatform.iOS => '${warning}First close the app using the app switcher '
+        'and reopen it. This screen cannot reset iOS app data. As a last '
+        'resort, Settings → General → iPhone Storage → WebexLite → Delete App '
+        'removes its local data; reinstall and sign in again. Offload App '
+        'preserves data and is not a reset.',
+    _ => '${warning}First quit all WebexLite processes and reopen the app. '
+        'Automatic reset is not supported on this desktop. Copy Details and '
+        'request profile-specific recovery assistance; do not delete random '
+        'database, lock or credential files.',
+  };
 }
 
 /// Keeps the credential watcher alive while restore disposes the entire old
@@ -210,13 +364,19 @@ class _AppSessionRootState extends State<AppSessionRoot> {
                                 ]))))));
       }
       if (api != null) {
-        if (accounts.legacyMode) {
+        final custom = widget.authenticatedBuilder;
+        if (custom != null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) startRestoredLegacySession(api);
+            if (!mounted || !identical(activeWebexApi.value, api)) return;
+            if (accounts.legacyMode) {
+              startRestoredLegacySession(api);
+            } else {
+              accounts.startActiveConnection(api);
+            }
           });
+          return custom(context, api);
         }
-        return widget.authenticatedBuilder?.call(context, api) ??
-            const StagedSessionTransfer(signedIn: true, child: AppShell());
+        return const StagedSessionTransfer(signedIn: true, child: AppShell());
       }
       if (widget.signedOutBuilder != null) {
         return widget.signedOutBuilder!(context);
@@ -235,7 +395,7 @@ class _AppSessionRootState extends State<AppSessionRoot> {
               signedIn: false, enabled: login.canBegin, child: chooser));
     }
 
-    Widget selected = Navigator(
+    Widget selected = AccountNavigator(
         key: ValueKey(identity),
         onGenerateRoute: (settings) => MaterialPageRoute<void>(
             settings: settings,

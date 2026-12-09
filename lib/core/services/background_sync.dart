@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:provider/provider.dart';
-import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart'
@@ -32,10 +31,12 @@ class _BackgroundSyncScopeState extends State<BackgroundSyncScope>
   @override
   void initState() {
     super.initState();
+    final rooms = context.read<RoomsBloc>();
     _sync = BackgroundSync(
         api: context.read<WebexApis>(),
-        rooms: context.read<RoomsBloc>(),
-        unread: context.read<LocalUnread>());
+        rooms: rooms,
+        unread: context.read<LocalUnread>(),
+        startAfter: rooms.initialNetworkReady);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -62,6 +63,7 @@ class BackgroundSync {
       {required WebexApis api,
       required RoomsBloc rooms,
       required LocalUnread unread,
+      Future<void>? startAfter,
       Duration debounce = const Duration(milliseconds: 200),
       Duration reconciliationPeriod = const Duration(minutes: 2)})
       : _api = api,
@@ -69,8 +71,18 @@ class BackgroundSync {
         _unread = unread,
         _debounce = debounce,
         _generation = currentAccountGeneration {
-    _events = api.mercuryMessages.listen(_onEvent, onError: (Object _) {});
-    _states = rooms.stream.listen(_onState);
+    if (startAfter == null) {
+      _start(reconciliationPeriod);
+    } else {
+      unawaited(startAfter.then((_) => _start(reconciliationPeriod)));
+    }
+  }
+
+  void _start(Duration reconciliationPeriod) {
+    if (!_active) return;
+    _started = true;
+    _events = _api.mercuryMessages.listen(_onEvent, onError: (Object _) {});
+    _states = _rooms.stream.listen(_onState);
     _favorites = favoritesDatabase?.watch().listen((_) {
       if (_active) _observe();
     });
@@ -82,8 +94,8 @@ class BackgroundSync {
     _observe();
     _connect();
     // A cached first page must not postpone reopen catch-up for the cache TTL.
-    _startup = !rooms.hasFreshRooms;
-    if (_startup) _schedule();
+    _startup = !_rooms.hasFreshRooms;
+    if (_startup || _pending) _schedule();
     _periodic = Timer.periodic(reconciliationPeriod, (_) {
       if (!_active) {
         dispose();
@@ -100,7 +112,7 @@ class BackgroundSync {
   final LocalUnread _unread;
   final Duration _debounce;
   final int _generation;
-  final _known = <String, Room>{};
+  final _known = <String, ({String id, String? lastActivity})>{};
   final _affected = <String>{};
   Set<String> _verifying = {};
   bool _verifyAll = false;
@@ -109,6 +121,7 @@ class BackgroundSync {
   bool _startup = false;
   bool _refreshing = false;
   bool _connecting = false;
+  bool _started = false;
   bool _disposed = false;
   Timer? _timer;
   Timer? _periodic;
@@ -126,22 +139,30 @@ class BackgroundSync {
               (_rooms.state as RoomsLoaded).isRefreshing));
 
   void _remember() {
-    for (final section in ChatSections.capture().sections) {
-      for (final room in section.rooms) {
-        _known[room.id] = room;
+    void rememberSaved(dynamic raw) {
+      if (raw is! Map) return;
+      final id = raw['id'];
+      final lastActivity = raw['lastActivity'];
+      if (id is String) {
+        _known[id] = (
+          id: id,
+          lastActivity: lastActivity is String ? lastActivity : null
+        );
       }
     }
-    for (final value in favoritesDatabase?.values ?? const <dynamic>[]) {
-      if (value is! Map) continue;
-      try {
-        final room = Room.fromJson(Map<String, dynamic>.from(value));
-        _known[room.id] = room;
-      } catch (_) {/* A malformed favorite does not break synchronization. */}
+
+    for (final section in ChatSections.capture().sections) {
+      for (final raw in section.roomValues) {
+        rememberSaved(raw);
+      }
+    }
+    for (final raw in favoritesDatabase?.values ?? const <dynamic>[]) {
+      rememberSaved(raw);
     }
     final state = _rooms.state;
     if (state is RoomsLoaded) {
-      for (final room in state.rooms) {
-        _known[room.id] = room;
+      for (final row in state.roomRows) {
+        _known[row.id] = (id: row.id, lastActivity: row.lastActivity);
       }
     }
   }
@@ -154,9 +175,9 @@ class BackgroundSync {
     final ordinary = _known.values
         .where((room) => !all && !force.contains(room.id))
         .toList();
-    if (ordinary.isNotEmpty) unawaited(_unread.observeRooms(ordinary));
+    if (ordinary.isNotEmpty) unawaited(_unread.observeRoomActivity(ordinary));
     if (forced.isNotEmpty) {
-      unawaited(_unread.observeRooms(forced, force: true));
+      unawaited(_unread.observeRoomActivity(forced, force: true));
     }
   }
 
@@ -225,9 +246,10 @@ class BackgroundSync {
 
   void resume() {
     if (!_active) return;
-    _connect();
     _pending = true;
     _verifyAll = true;
+    if (!_started) return;
+    _connect();
     _schedule();
   }
 

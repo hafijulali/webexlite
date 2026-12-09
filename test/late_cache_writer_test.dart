@@ -387,9 +387,8 @@ void main() {
           if (boundary != 'none') {
             expect(imageBox.get(url), orderedEquals(restored));
           } else if (invalid) {
-            expect(imageBox.containsKey(url), isFalse,
-                reason:
-                    'An active invalid-image result still evicts its cache.');
+            expect(imageBox.get(url), orderedEquals(restored),
+                reason: 'An invalid response cannot remove retained bytes.');
           } else {
             expect(imageBox.get(url), isNot(orderedEquals(restored)),
                 reason: 'An active successful download still populates cache.');

@@ -13,6 +13,7 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/message_history_pages.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
@@ -229,7 +230,11 @@ void main() {
       expect(controlled.responses, hasLength(2));
       expect(controlled.peak, 1);
       expect(
-          (app.messagesDatabase!.get(roomId) as List).single['id'], 'latest');
+          (await MessageHistoryPages(app.messagesHistory)
+                  .readPage(MessageHistoryPages.headKey(roomId)))!
+              .rows
+              .single['id'],
+          'latest');
     } finally {
       for (final response in controlled.responses) {
         if (!response.isCompleted) response.complete({'items': []});
@@ -307,7 +312,8 @@ void main() {
           await Future<void>.delayed(Duration.zero);
           expect(controlled.rooms, [roomId, 'other-room']);
         }
-        expect(app.messagesDatabase!.get(roomId), isNull);
+        expect(app.messagesDatabase!.get(MessageHistoryPages.headKey(roomId)),
+            isNull);
       } finally {
         for (final response in controlled.responses) {
           if (!response.isCompleted) response.complete({'items': []});
@@ -384,7 +390,10 @@ void main() {
         expect(requests.single.queryParameters['roomId'], roomId);
         expect(mercury.listeners, 1);
         // Cache is populated, so a refresh without forceRefresh would be ineffective.
-        expect(app.messagesDatabase!.containsKey(roomId), isTrue);
+        expect(
+            app.messagesDatabase!
+                .containsKey(MessageHistoryPages.headKey(roomId)),
+            isTrue);
 
         mercury.events.add(activity('another-room'));
         await tester.pump();
@@ -473,7 +482,11 @@ void main() {
         }
         expect(find.text('Newest REST message'), findsOneWidget);
         expect(find.text('Delayed older REST message'), findsNothing);
-        expect((app.messagesDatabase!.get(roomId) as List).single['text'],
+        expect(
+            (await MessageHistoryPages(app.messagesHistory)
+                    .readPage(MessageHistoryPages.headKey(roomId)))!
+                .rows
+                .single['text'],
             'Newest REST message');
         expect(tester.takeException(), isNull);
       } finally {

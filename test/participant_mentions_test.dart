@@ -776,6 +776,43 @@ void main() {
     controller.dispose();
   });
 
+  test('durable draft round trip retains chosen mention identity without email',
+      () {
+    final original = MentionDraftController();
+    original.value = const TextEditingValue(
+        text: '@ali', selection: TextSelection.collapsed(offset: 4));
+    original.choose(const RoomParticipant(
+        personId: _aliceId, name: 'Alice Cooper', email: 'alice@example.com'));
+    final snapshot = original.draftSnapshot();
+    expect(snapshot.toString(), isNot(contains('alice@example.com')));
+    final restored = MentionDraftController()..restoreDraft(snapshot);
+    expect(
+        restored.message(roomId: 'room-a'), original.message(roomId: 'room-a'));
+    expect(restored.selection, original.selection);
+    restored.text = 'Edited label';
+    expect(restored.message(roomId: 'room-a').containsKey('markdown'), isFalse);
+    original.dispose();
+    restored.dispose();
+  });
+
+  test('malformed persisted mention spans never invent identities', () {
+    final controller = MentionDraftController();
+    controller.restoreDraft({
+      'text': '@Alice Cooper ',
+      'selectionBase': 999,
+      'selectionExtent': -3,
+      'mentions': [
+        {'start': -1, 'end': 13, 'personId': _aliceId, 'name': 'Alice Cooper'},
+        {'start': 0, 'end': 13, 'personId': '<unsafe>', 'name': 'Alice Cooper'},
+      ]
+    });
+    expect(controller.text, '@Alice Cooper ');
+    expect(
+        controller.message(roomId: 'room-a').containsKey('markdown'), isFalse);
+    expect(controller.selection.isValid, isTrue);
+    controller.dispose();
+  });
+
   for (final removeFirst in [true, false]) {
     testWidgets(
         'two selected mentions keep IDs and order when first is ${removeFirst ? 'deleted' : 'edited'}',

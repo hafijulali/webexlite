@@ -1,3 +1,4 @@
+import '../../../core/services/history_snapshot_pages.dart';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
@@ -31,16 +32,28 @@ Map<String, dynamic> _failureDetails(Object error) {
 
 class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   final WebexApis webexApis;
-  final Box<dynamic>? _meetings = meetingsDatabase;
+  final _meetings = meetingsHistory;
+  late final _pages = HistorySnapshotPages(_meetings, 'meetings');
+  HistorySnapshotIndex? _index;
+  Iterable<dynamic> _legacyTail = const [];
+  int _nextSavedPage = 0;
+  bool get hasSavedPage =>
+      _legacyTail.isNotEmpty || _nextSavedPage < (_index?.keys.length ?? 0);
+  final _eagerMeetings = meetingsDatabase;
   final Box<dynamic>? _settings = settingsDatabase;
   final int _accountGeneration = currentAccountGeneration;
   final WebexApis? _publishedApi = activeWebexApi.value;
+  bool _closing = false;
+  bool _visible = false;
+
+  void setVisible(bool visible) => _visible = visible;
   bool get _active =>
+      !_closing &&
       !isClosed &&
       !databaseRestoreInProgress.value &&
       !databaseRestoreNeedsRecovery &&
       _accountGeneration == currentAccountGeneration &&
-      identical(_meetings, meetingsDatabase) &&
+      identical(_eagerMeetings, meetingsDatabase) &&
       identical(_publishedApi, activeWebexApi.value) &&
       (_publishedApi == null || identical(_publishedApi, webexApis));
   Timer? _timer;
@@ -51,165 +64,272 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   final _visitedPageLinks = <String>{};
   bool _loading = false;
   bool _cacheNeedsRepair = false;
+  bool _hasSavedSnapshot = false;
+  bool _replaceWhenComplete = false;
+  Completer<void>? _loadFinished;
+  Completer<void>? _pullRefresh;
+
+  /// Completes after the actual refresh (including persistence), not cache emit.
+  Future<void> refresh() {
+    if (!_active) return Future<void>.value();
+    if (_pullRefresh != null) return _pullRefresh!.future;
+    final completion = Completer<void>();
+    _pullRefresh = completion;
+    add(LoadMeetings(forceRefresh: true, completion: completion));
+    return completion.future;
+  }
 
   MeetingsBloc({required this.webexApis}) : super(MeetingsInitial()) {
     final cacheExpiryTime = _settings
             ?.get(Constants().cacheExpiryTimeSettingsKey, defaultValue: 60) ??
         60;
     _timer = Timer.periodic(Duration(minutes: cacheExpiryTime), (timer) {
-      if (!_active) return;
+      if (!_active || !_visible) return;
       logger?.debug('Cache expired, forcing refresh', source: 'MeetingsBloc');
-      add(const LoadMeetings(forceRefresh: true));
+      add(const LoadMeetings(forceRefresh: true, onlyWhileVisible: true));
     });
 
-    on<LoadMeetings>((event, emit) async {
-      if (!_active || _loading) return;
-      final now = DateTime.now();
-      final queryStart = DateTime(now.year, now.month, now.day);
-      final queryDay = queryStart.toIso8601String();
-      MeetingsLoaded? previous =
-          state is MeetingsLoaded ? state as MeetingsLoaded : null;
-      if (previous == null) {
-        try {
-          final cachedItems = _meetings?.get('meetings');
-          final cachedAt = _meetings?.get('meetings_cached_at') as int?;
-          if (cachedItems is List &&
-              cachedAt != null &&
-              _meetings?.get('meetings_query_version') == 1 &&
-              _meetings?.get('meetings_query_day') is String &&
-              _meetings!.containsKey('meetings_next_link')) {
-            final meetings = cachedItems
-                .map((item) {
-                  try {
-                    return Meeting.fromJson(Map<String, dynamic>.from(item));
-                  } catch (e, st) {
-                    _cacheNeedsRepair = true;
-                    logger?.error(
-                      'Error parsing cached meeting',
-                      source: 'MeetingsBloc',
-                      stackTrace: st,
-                      extra: _failureDetails(e),
-                      tags: {'parsing_context': 'cached_meeting'},
-                    );
-                    return null;
-                  }
-                })
-                .whereType<Meeting>()
-                .toList();
-            _snapshotFetchedAt = cachedAt;
-            _snapshotQueryDay = _meetings!.get('meetings_query_day') as String;
-            previous = MeetingsLoaded(
-              meetings: meetings,
-              hasMore: _meetings!.get('meetings_next_link') != null,
-              nextLink: _meetings!.get('meetings_next_link') as String?,
-            );
+    on<LoadMeetings>((event, emit) => _completeRefresh(event, () async {
+          bool wantsLoad() => !event.onlyWhileVisible || _visible;
+          if (!_active || !wantsLoad()) return;
+          if (_loading) {
+            // A pull during the initial/background refresh joins that real request.
+            if (event.completion != null) await _loadFinished?.future;
+            return;
           }
-        } catch (e, st) {
-          logger?.error('Failed to load meetings from cache',
-              source: 'MeetingsBloc', stackTrace: st);
-        }
-      }
-      final currentQuery = _snapshotQueryDay == queryDay;
-      final stale = !currentQuery ||
-          _cacheNeedsRepair ||
-          _snapshotFetchedAt == null ||
-          now.millisecondsSinceEpoch < _snapshotFetchedAt! ||
-          now.millisecondsSinceEpoch - _snapshotFetchedAt! >=
-              Duration(minutes: cacheExpiryTime).inMilliseconds;
-      if (previous != null && !currentQuery) {
-        previous = previous.copyWith(
-            hasMore: false, clearNextLink: true, isCurrentQuery: false);
-      }
-      if (previous != null && !stale && !event.forceRefresh) {
-        if (!identical(previous, state)) emit(previous);
-        return;
-      }
-      final generation = ++_generation;
-      _loading = true;
-      emit(previous?.copyWith(
-              isRefreshing: true, isLoadingMore: false, isStale: stale) ??
-          MeetingsLoading());
-
-      try {
-        // The API defaults to one meetingSeries entry per recurring series and
-        // a range starting now. Calendar views need occurrences, including
-        // earlier today, rather than only each series' next future occurrence.
-        // Use the existing same-endpoint guarded query/link API so this does
-        // not require changing the shared WebexApis dependency contract.
-        final query = Uri(queryParameters: {
-          'meetingType': 'scheduledMeeting',
-          'from': queryStart.toUtc().toIso8601String(),
-          'to': DateTime(now.year, now.month, now.day + 30)
-              .toUtc()
-              .toIso8601String(),
-          'max': maxItems.clamp(1, 100).toString(),
-        });
-        final response = await webexApis.getMeetingsFromLink(query.toString());
-        if (!_active || emit.isDone || generation != _generation) return;
-        if (response['items'] != null) {
-          final meetings = (response['items'] as List)
-              .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
-              .toList();
-          final nextLink = response['nextLink'] as String?;
-          final fetchedAt = DateTime.now().millisecondsSinceEpoch;
-          _snapshotFetchedAt = fetchedAt;
-          _snapshotQueryDay = queryDay;
-          _cacheNeedsRepair = false;
-          _visitedPageLinks.clear();
-          String? persistenceError;
+          var generation = _generation;
+          final now = DateTime.now();
+          final queryStart = DateTime(now.year, now.month, now.day);
+          final queryDay = queryStart.toIso8601String();
+          MeetingsLoaded? previous =
+              state is MeetingsLoaded ? state as MeetingsLoaded : null;
+          _loading = true;
+          _loadFinished = Completer<void>();
           try {
-            await _cacheMeetings(meetings, nextLink,
-                generation: generation,
-                fetchedAt: fetchedAt,
-                queryDay: queryDay);
-          } catch (_) {
-            persistenceError =
-                'Meetings loaded, but could not be saved for offline use.';
+            if (previous == null) {
+              try {
+                _index = null;
+                _nextSavedPage = 0;
+                _legacyTail = const [];
+                List<Meeting>? cachedMeetings;
+                int? cachedAt;
+                String? day;
+                String? next;
+                try {
+                  final index = await _pages.readIndex();
+                  if (!_active || !wantsLoad()) return;
+                  final timestamp = index?.metadata['fetchedAt'];
+                  final queryDay = index?.metadata['day'];
+                  final cursor = index?.metadata['next'];
+                  if (index != null &&
+                      timestamp is int &&
+                      queryDay is String &&
+                      DateTime.tryParse(queryDay) != null &&
+                      index.metadata.containsKey('next') &&
+                      (cursor == null || cursor is String)) {
+                    final head = index.keys.isEmpty
+                        ? const []
+                        : await _pages.readPage(index, 0);
+                    if (!_active || emit.isDone || generation != _generation) {
+                      return;
+                    }
+                    if (head != null &&
+                        (index.keys.isEmpty || head.isNotEmpty)) {
+                      final parsed = _parseCachedMeetings(head);
+                      if (index.keys.isEmpty || parsed.isNotEmpty) {
+                        cachedMeetings = parsed;
+                        cachedAt = timestamp;
+                        day = queryDay;
+                        next = cursor as String?;
+                        _index = index;
+                        _nextSavedPage = 1;
+                      }
+                    }
+                  }
+                } catch (_) {
+                  // The paged head is unusable. Try the retained snapshot.
+                }
+                if (!_active || emit.isDone || generation != _generation) {
+                  return;
+                }
+                if (cachedMeetings == null) {
+                  _cacheNeedsRepair = false;
+                  cachedAt =
+                      await _meetings?.read('meetings_cached_at') as int?;
+                  day = await _meetings?.read('meetings_query_day') as String?;
+                  final schema =
+                      await _meetings?.read('meetings_query_version');
+                  if (cachedAt != null &&
+                      day != null &&
+                      schema == 1 &&
+                      await _meetings?.containsKey('meetings_next_link') ==
+                          true) {
+                    next =
+                        await _meetings?.read('meetings_next_link') as String?;
+                    if (!_active || !wantsLoad()) return;
+                    final legacy = await _meetings?.read('meetings');
+                    if (!_active || emit.isDone || generation != _generation) {
+                      return;
+                    }
+                    if (legacy is List) {
+                      cachedMeetings = _parseCachedMeetings(
+                          legacy.take(HistorySnapshotPages.pageSize).toList());
+                      _legacyTail = legacy.skip(HistorySnapshotPages.pageSize);
+                    }
+                  }
+                }
+                if (!_active || emit.isDone || generation != _generation) {
+                  return;
+                }
+                if (cachedMeetings != null && cachedAt != null && day != null) {
+                  _snapshotFetchedAt = cachedAt;
+                  _snapshotQueryDay = day;
+                  _hasSavedSnapshot = cachedMeetings.isNotEmpty || hasSavedPage;
+                  previous = MeetingsLoaded(
+                    meetings: cachedMeetings,
+                    hasMore: hasSavedPage || next != null,
+                    nextLink: next,
+                  );
+                }
+              } catch (e, st) {
+                logger?.error('Failed to load meetings from cache',
+                    source: 'MeetingsBloc', stackTrace: st);
+              }
+            }
+            if (!_active ||
+                emit.isDone ||
+                generation != _generation ||
+                !wantsLoad()) return;
+            final currentQuery = _snapshotQueryDay == queryDay;
+            final stale = !currentQuery ||
+                _cacheNeedsRepair ||
+                _snapshotFetchedAt == null ||
+                now.millisecondsSinceEpoch < _snapshotFetchedAt! ||
+                now.millisecondsSinceEpoch - _snapshotFetchedAt! >=
+                    Duration(minutes: cacheExpiryTime).inMilliseconds;
+            if (previous != null && !currentQuery) {
+              previous = previous.copyWith(
+                  hasMore: hasSavedPage,
+                  clearNextLink: true,
+                  isCurrentQuery: false);
+            }
+            if (previous != null && !stale && !event.forceRefresh) {
+              if (!identical(previous, state)) emit(previous);
+              return;
+            }
+            // A fresh local read does not supersede active pagination.
+            generation = ++_generation;
+            emit(previous?.copyWith(
+                    isRefreshing: true, isLoadingMore: false, isStale: stale) ??
+                MeetingsLoading());
+            // The API defaults to one meetingSeries entry per recurring series and
+            // a range starting now. Calendar views need occurrences, including
+            // earlier today, rather than only each series' next future occurrence.
+            // Use the existing same-endpoint guarded query/link API so this does
+            // not require changing the shared WebexApis dependency contract.
+            final query = Uri(queryParameters: {
+              'meetingType': 'scheduledMeeting',
+              'from': queryStart.toUtc().toIso8601String(),
+              'to': DateTime(now.year, now.month, now.day + 30)
+                  .toUtc()
+                  .toIso8601String(),
+              'max': maxItems.clamp(1, 100).toString(),
+            });
+            if (event.beforeRequest case final frame?) await frame();
+            if (!_active || emit.isDone || generation != _generation) return;
+            bool stopForHiddenTab() {
+              if (wantsLoad()) return false;
+              emit(previous?.copyWith(
+                      isRefreshing: false, isLoadingMore: false) ??
+                  MeetingsInitial());
+              return true;
+            }
+
+            if (stopForHiddenTab()) return;
+            final response =
+                await webexApis.getMeetingsFromLink(query.toString());
+            if (!_active || emit.isDone || generation != _generation) return;
+            if (stopForHiddenTab()) return;
+            if (response['items'] != null) {
+              final meetings = (response['items'] as List)
+                  .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
+                  .toList();
+              final nextLink = response['nextLink'] as String?;
+              final fetchedAt = DateTime.now().millisecondsSinceEpoch;
+              _snapshotFetchedAt = fetchedAt;
+              _snapshotQueryDay = queryDay;
+              _cacheNeedsRepair = false;
+              _visitedPageLinks.clear();
+              _index = null;
+              _nextSavedPage = 0;
+              _legacyTail = const [];
+              String? persistenceError;
+              // Keep the durable snapshot reachable until this REST query
+              // has covered its full range. The new prefix remains live in UI.
+              _replaceWhenComplete = _hasSavedSnapshot && nextLink != null;
+              try {
+                if (!_replaceWhenComplete) {
+                  await _cacheMeetings(meetings, nextLink,
+                      generation: generation,
+                      fetchedAt: fetchedAt,
+                      queryDay: queryDay);
+                }
+              } catch (_) {
+                persistenceError =
+                    'Meetings loaded, but could not be saved for offline use.';
+              }
+              if (!_active || emit.isDone || generation != _generation) return;
+              emit(MeetingsLoaded(
+                meetings: meetings,
+                hasMore: nextLink != null,
+                nextLink: nextLink,
+                refreshError: persistenceError,
+                snapshotRevision: generation,
+              ));
+            } else {
+              throw StateError('Missing meeting response items');
+            }
+          } catch (e, st) {
+            final details = _failureDetails(e);
+            logger?.error('Error during API call',
+                source: 'MeetingsBloc', stackTrace: st, extra: details);
+            if (_active && !emit.isDone && generation == _generation) {
+              final status = details['http_status'];
+              final message = status == null
+                  ? 'Could not load meetings. Please try again.'
+                  : 'Could not load meetings (HTTP $status). Please try again.';
+              emit(previous == null
+                  ? MeetingsError(message)
+                  : previous.copyWith(
+                      isRefreshing: false,
+                      isLoadingMore: false,
+                      isStale: true,
+                      refreshError: message));
+            }
+          } finally {
+            _loading = false;
+            _loadFinished?.complete();
+            _loadFinished = null;
           }
-          if (!_active || emit.isDone || generation != _generation) return;
-          emit(MeetingsLoaded(
-            meetings: meetings,
-            hasMore: nextLink != null,
-            nextLink: nextLink,
-            refreshError: persistenceError,
-            snapshotRevision: generation,
-          ));
-        } else {
-          throw StateError('Missing meeting response items');
-        }
-      } catch (e, st) {
-        final details = _failureDetails(e);
-        logger?.error('Error during API call',
-            source: 'MeetingsBloc', stackTrace: st, extra: details);
-        if (_active && !emit.isDone && generation == _generation) {
-          final status = details['http_status'];
-          final message = status == null
-              ? 'Could not load meetings. Please try again.'
-              : 'Could not load meetings (HTTP $status). Please try again.';
-          emit(previous == null
-              ? MeetingsError(message)
-              : previous.copyWith(
-                  isRefreshing: false,
-                  isLoadingMore: false,
-                  isStale: true,
-                  refreshError: message));
-        }
-      } finally {
-        _loading = false;
-      }
-    });
+        }));
 
     on<LoadMoreMeetings>((event, emit) async {
-      if (!_active) return;
+      if (!_active || (event.onlyWhileVisible && !_visible)) return;
       if (state is! MeetingsLoaded) return;
       final currentState = state as MeetingsLoaded;
 
       if (!currentState.hasMore ||
           currentState.isLoadingMore ||
           currentState.isRefreshing ||
-          !currentState.isCurrentQuery ||
-          _cacheNeedsRepair ||
           _loading) {
+        return;
+      }
+      if (hasSavedPage) {
+        await _loadSavedPage(currentState, emit,
+            onlyWhileVisible: event.onlyWhileVisible);
+        return;
+      }
+      if (!currentState.isCurrentQuery || _cacheNeedsRepair || _loading) {
         return;
       }
       if (currentState.nextLink == null) return;
@@ -237,6 +357,10 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
           return;
         }
 
+        if (event.onlyWhileVisible && !_visible) {
+          emit(currentState);
+          return;
+        }
         if (response['items'] is List) {
           final newMeetings = (response['items'] as List)
               .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
@@ -260,11 +384,24 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
               _visitedPageLinks.contains(returnedLink) ? null : returnedLink;
           String? persistenceError;
           try {
-            await _cacheMeetings(allMeetings, nextLink,
-                generation: generation,
-                fetchedAt: fetchedAt,
-                queryDay: queryDay);
+            // A repeated cursor ends the UI loop but does not verify coverage.
+            if (!_replaceWhenComplete || returnedLink == null) {
+              await _cacheMeetings(
+                  _index == null ? allMeetings : filteredNewMeetings, nextLink,
+                  append: _index != null,
+                  generation: generation,
+                  fetchedAt: fetchedAt,
+                  queryDay: queryDay);
+            }
           } catch (_) {
+            // The new page remains usable in memory, but it is not part of
+            // the durable prefix. Rebuild that prefix before saving a later
+            // cursor so a reopen cannot skip the page whose write failed.
+            if (_active &&
+                generation == _generation &&
+                identical(state, loadingState)) {
+              _index = null;
+            }
             persistenceError =
                 'Meetings loaded, but could not be saved for offline use.';
           }
@@ -305,19 +442,84 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
     });
   }
 
+  List<Meeting> _parseCachedMeetings(List<dynamic> rows) {
+    final meetings = <Meeting>[];
+    for (final raw in rows) {
+      try {
+        meetings.add(Meeting.fromJson(Map<String, dynamic>.from(raw)));
+      } catch (_) {
+        _cacheNeedsRepair = true;
+      }
+    }
+    return meetings;
+  }
+
+  Future<void> _loadSavedPage(
+      MeetingsLoaded current, Emitter<MeetingsState> emit,
+      {required bool onlyWhileVisible}) async {
+    final generation = _generation;
+    final loading = current.copyWith(
+        isLoadingMore: true, refreshError: current.refreshError);
+    emit(loading);
+    bool active() =>
+        _active &&
+        !emit.isDone &&
+        generation == _generation &&
+        identical(state, loading);
+    try {
+      final legacy = _legacyTail;
+      final page = legacy.isNotEmpty
+          ? legacy.take(HistorySnapshotPages.pageSize).toList()
+          : await _pages.readPage(_index!, _nextSavedPage);
+      if (!active()) return;
+      if (onlyWhileVisible && !_visible) {
+        emit(current);
+        return;
+      }
+      if (page == null) {
+        throw const FormatException('Missing saved meeting page.');
+      }
+      final meetings = _parseCachedMeetings(page);
+      if (legacy.isNotEmpty) {
+        _legacyTail = legacy.skip(HistorySnapshotPages.pageSize);
+      } else {
+        _nextSavedPage++;
+      }
+      final seen = current.meetings.map((meeting) => meeting.id).toSet();
+      emit(current.copyWith(
+          meetings: [
+            ...current.meetings,
+            ...meetings.where((m) => seen.add(m.id))
+          ],
+          hasMore: hasSavedPage || current.nextLink != null,
+          isLoadingMore: false,
+          refreshError: current.refreshError));
+    } catch (_) {
+      if (active())
+        emit(current.copyWith(
+            paginationError: 'Could not read more saved meetings.',
+            refreshError: current.refreshError));
+    }
+  }
+
   Future<void> _cacheMeetings(List<Meeting> meetings, String? nextLink,
-      {required int generation,
+      {bool append = false,
+      required int generation,
       required int fetchedAt,
       required String queryDay}) {
     final write = _cacheWrites.then((_) async {
       if (!_active || generation != _generation) return;
-      await _meetings?.putAll({
-        'meetings': meetings.map((meeting) => meeting.toJson()).toList(),
-        'meetings_next_link': nextLink,
-        'meetings_cached_at': fetchedAt,
-        'meetings_query_version': 1,
-        'meetings_query_day': queryDay,
-      });
+      if (_meetings == null) return;
+      final written = await _pages.write(
+          meetings.map((meeting) => meeting.toJson()),
+          {'next': nextLink, 'fetchedAt': fetchedAt, 'day': queryDay},
+          previous: append ? _index : null,
+          isCurrent: () => _active && generation == _generation);
+      if (!_active || generation != _generation) return;
+      _index = written;
+      _nextSavedPage = written.keys.length;
+      _hasSavedSnapshot = written.keys.isNotEmpty;
+      _replaceWhenComplete = false;
     });
     // A failed write still reaches its event handler, without blocking later IO.
     _cacheWrites = write.onError((_, __) {});
@@ -326,8 +528,25 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
 
   @override
   Future<void> close() {
+    _closing = true;
     ++_generation;
     _timer?.cancel();
+    final pending = _pullRefresh;
+    if (pending != null && !pending.isCompleted) pending.complete();
+    _pullRefresh = null;
     return super.close();
+  }
+
+  Future<void> _completeRefresh(
+      LoadMeetings event, Future<void> Function() load) async {
+    try {
+      await load();
+    } finally {
+      final completion = event.completion;
+      if (completion != null) {
+        if (!completion.isCompleted) completion.complete();
+        if (identical(_pullRefresh, completion)) _pullRefresh = null;
+      }
+    }
   }
 }

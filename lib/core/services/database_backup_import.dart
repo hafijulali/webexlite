@@ -5,6 +5,9 @@ import 'package:archive/archive.dart';
 import 'package:collection/collection.dart';
 import 'package:hive_ce/hive.dart';
 
+import 'history_segments.dart';
+import 'history_storage.dart';
+import '../accounts/account_storage.dart';
 import 'database_backup_export.dart';
 
 class _RestoreOwnershipLost implements Exception {
@@ -128,10 +131,32 @@ class DatabaseBackupImporter {
         final manifest = envelope['manifest'];
         if (manifest is! Map)
           throw const FormatException('Missing namespace manifest.');
-        DatabaseBackupV2.validate(result, manifest);
-        result[DatabaseBackupV2.metadataBox] = {
-          'manifest': Map<String, dynamic>.from(manifest)
-        };
+        DatabaseBackupV2.validate(result, manifest,
+            allowLegacyDrafts: true, allowLegacyUpdatePreferences: true);
+        // Promote only validated, unambiguous portable flags from old V2 ZIPs.
+        final quarantinedSettings = result['quarantine_settings']!;
+        for (final key
+            in DatabaseBackupV2.legacyQuarantinedUpdatePreferenceKeys) {
+          if (quarantinedSettings.containsKey(key)) {
+            result['settings']![key] = quarantinedSettings.remove(key);
+          }
+        }
+        // Only a fully validated old eleven-store manifest may gain drafts.
+        // Partial manifests and unlisted/foreign physical stores failed above.
+        final accounts = Map<String, dynamic>.from(manifest['accounts'] as Map);
+        for (final uid in accounts.keys) {
+          final names = Map<String, dynamic>.from(accounts[uid] as Map);
+          if (!names.containsKey('drafts')) {
+            final name = AccountStorage.namespace(uid, 'drafts');
+            names['drafts'] = name;
+            result[name] = <dynamic, dynamic>{};
+          }
+          accounts[uid] = names;
+        }
+        final normalized = Map<String, dynamic>.from(manifest)
+          ..['accounts'] = accounts;
+        DatabaseBackupV2.validate(result, normalized);
+        result[DatabaseBackupV2.metadataBox] = {'manifest': normalized};
       }
       return result;
     } on FormatException {
@@ -146,14 +171,18 @@ class DatabaseBackupImporter {
   /// (and therefore with the destination's existing encryption key).
   Future<void> restoreAll(
     Map<String, Map<dynamic, dynamic>> snapshot,
-    Map<String, Box<dynamic>> boxes, {
+    Map<String, BoxBase<dynamic>> boxes, {
     required String settingsBoxName,
     required String catalogBoxName,
+    Map<String, Map<dynamic, dynamic>> historyOriginals = const {},
     void Function()? checkAuthority,
     void Function()? beforePublish,
   }) async {
     if (_restoring) throw StateError('A database restore is already running.');
     _restoring = true;
+    final checkpoints = <String, SegmentedHistoryCheckpoint>{};
+    final publishedSegments = <String>{};
+    var reclaimSegments = false;
     try {
       if (!boxes.containsKey(settingsBoxName) ||
           !boxes.containsKey(catalogBoxName) ||
@@ -166,9 +195,12 @@ class DatabaseBackupImporter {
         for (final entry in snapshot.entries)
           entry.key: _copyMap(entry.value, 0, hiveKeys: true)
       };
+      final history = HistorySnapshotBudget();
       final original = {
         for (final entry in boxes.entries)
-          entry.key: _copyMap(entry.value.toMap(), 0, hiveKeys: true)
+          entry.key: _copyMap(
+              historyOriginals[entry.key] ?? await history.read(entry.value), 0,
+              hiveKeys: true)
       };
       const equality = DeepCollectionEquality();
       Map<dynamic, dynamic> protected(
@@ -193,7 +225,9 @@ class DatabaseBackupImporter {
         }
         for (final entry in expected.entries) {
           if (!equality.equals(
-              entry.value, protected(entry.key, boxes[entry.key]!.toMap()))) {
+              entry.value,
+              protected(
+                  entry.key, (boxes[entry.key]! as Box<dynamic>).toMap()))) {
             throw const _RestoreOwnershipLost();
           }
         }
@@ -209,7 +243,8 @@ class DatabaseBackupImporter {
           await action();
         } catch (_) {
           if (expected.containsKey(name)) {
-            final actual = protected(name, boxes[name]!.toMap());
+            final actual =
+                protected(name, (boxes[name]! as Box<dynamic>).toMap());
             final allowed = protected(name, partial);
             if (!actual.entries.every((entry) =>
                 allowed.containsKey(entry.key) &&
@@ -230,11 +265,28 @@ class DatabaseBackupImporter {
         catalogBoxName,
         settingsBoxName,
       ];
+      bool ownsRestore() {
+        check();
+        return true;
+      }
+
       Future<void> replace(String name, Map<dynamic, dynamic> values) async {
-        final before = boxes[name]!.toMap();
-        await mutate(name, boxes[name]!.clear, {}, before);
-        await mutate(name, () => boxes[name]!.putAll(values), values, values);
-        await mutate(name, boxes[name]!.flush, values, values);
+        final box = boxes[name]!;
+        if (box is SegmentedHistoryBox) {
+          check();
+          checkpoints[name] = await box.captureRestoreRollback();
+          await box.publish(values, replace: true, isCurrent: ownsRestore);
+          publishedSegments.add(name);
+          check();
+          return;
+        }
+        final before = expected.containsKey(name)
+            ? (box as Box<dynamic>).toMap()
+            : const <dynamic, dynamic>{};
+        await mutate(name, box.clear, {}, before);
+        await mutate(name, () => HistorySnapshotBudget.putAll(box, values),
+            values, values);
+        await mutate(name, box.flush, values, values);
       }
 
       try {
@@ -244,6 +296,8 @@ class DatabaseBackupImporter {
         }
         check();
         beforePublish?.call();
+        check();
+        reclaimSegments = true;
       } on _RestoreOwnershipLost {
         throw StateError(
             'Account ownership changed during restore. Further writes '
@@ -253,7 +307,17 @@ class DatabaseBackupImporter {
         try {
           for (final name in order) {
             try {
-              await replace(name, original[name]!);
+              if (boxes[name] is SegmentedHistoryBox) {
+                // The prior banks already hold the rollback records. A failed
+                // atomic publication needs no rollback for that namespace.
+                if (publishedSegments.contains(name)) {
+                  check();
+                  await checkpoints[name]!.rollback(ownsRestore);
+                  check();
+                }
+              } else {
+                await replace(name, original[name]!);
+              }
             } on _RestoreOwnershipLost {
               rethrow;
             } catch (_) {
@@ -270,11 +334,19 @@ class DatabaseBackupImporter {
               'Account restore and rollback failed. Local data may be incomplete.',
               rolledBack: false);
         }
+        reclaimSegments = true;
         throw DatabaseRestoreFailure(
             'Account restore failed; original database data was restored.',
             rolledBack: true);
       }
     } finally {
+      for (final checkpoint in checkpoints.values) {
+        try {
+          await checkpoint.release(reclaim: reclaimSegments);
+        } catch (_) {
+          // Reclamation is optional after the restore has a known outcome.
+        }
+      }
       _restoring = false;
     }
   }

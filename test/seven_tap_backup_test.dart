@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
@@ -6,10 +7,32 @@ import 'package:webexlite/screens/login_page/login_page.dart';
 
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 
-const _enabled =
+const _enabled = kDebugMode &&
     bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true);
 
 void main() {
+  test('non-debug builds cannot enable the developer backup shortcut', () {
+    expect(
+      developerBackupShortcutEnabled(debugMode: false, featureEnabled: true),
+      isFalse,
+    );
+    expect(
+      developerBackupShortcutEnabled(debugMode: false, featureEnabled: false),
+      isFalse,
+    );
+  });
+
+  test('debug builds still respect the developer backup feature flag', () {
+    expect(
+      developerBackupShortcutEnabled(debugMode: true, featureEnabled: true),
+      isTrue,
+    );
+    expect(
+      developerBackupShortcutEnabled(debugMode: true, featureEnabled: false),
+      isFalse,
+    );
+  });
+
   for (final width in [390.0, 1200.0]) {
     testWidgets('seven wordmark taps open backup at ${width.toInt()}px',
         (tester) async {

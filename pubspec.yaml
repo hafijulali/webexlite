@@ -1,5 +1,5 @@
 name: webexlite
-version: 0.2.5+2009
+version: 0.2.6+2023
 publish_to: none
 environment:
   sdk: ">=3.1.3 <4.0.0"
@@ -40,7 +40,7 @@ dependencies:
   webexapis:
     git:
       url: https://gitlab.com/hafijulali/webexapis
-      ref: f200671d9cd085dc8befa4eb976bb9a08559ce98
+      ref: 240ecffc879240e3af8ddd861453e6c146a8da96
   intl: any
 
   app_links: ^7.0.0

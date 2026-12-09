@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:packer/widgets/app_bar.dart';
 import 'package:packer/widgets/card_list_view.dart';
-import 'package:webexapis/routes/rooms/model.dart';
 
+import '../../../core/services/room_inbox_cache.dart';
 import '../../../init.dart';
 
 class BlockedListPage extends StatefulWidget {
@@ -13,7 +13,16 @@ class BlockedListPage extends StatefulWidget {
 }
 
 class _BlockedListPageState extends State<BlockedListPage> {
-  List<Room>? _cachedRooms;
+  final _blocks = blockDatabase;
+  final _generation = currentAccountGeneration;
+  Map<String, String> _roomTitles = {};
+
+  bool get _ownsAccount =>
+      mounted &&
+      _generation == currentAccountGeneration &&
+      identical(_blocks, blockDatabase) &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery;
 
   @override
   void initState() {
@@ -22,23 +31,32 @@ class _BlockedListPageState extends State<BlockedListPage> {
   }
 
   Future<void> _loadCachedRooms() async {
-    final cachedRoomsJson = roomsDatabase?.get('rooms');
-    if (cachedRoomsJson != null) {
-      final rooms = (cachedRoomsJson as List)
-          .map((item) => Room.fromJson(item as Map<String, dynamic>))
-          .toList();
-      if (mounted) {
-        setState(() {
-          _cachedRooms = rooms;
-        });
+    final store = roomsStore;
+    final ids = _blocks?.keys.whereType<String>().toSet();
+    if (store == null || ids == null || ids.isEmpty) return;
+    final titles = <String, String>{};
+    try {
+      for (final id in ids) {
+        if (!_ownsAccount) return;
+        final row = await store.read(RoomInboxCache.fullRoomKey(id));
+        if (row is Map && row['id'] == id && row['title'] is String) {
+          titles[id] = row['title'] as String;
+        }
       }
-    }
-  }
-
-  String? _getRoomTitle(String roomId) {
-    if (_cachedRooms == null) return null;
-    final room = _cachedRooms!.where((r) => r.id == roomId).firstOrNull;
-    return room?.title;
+      if (_ownsAccount && titles.length < ids.length) {
+        final legacy = await store.read(RoomInboxCache.legacyRoomsKey);
+        if (legacy is List) {
+          for (final row in legacy.whereType<Map>()) {
+            final id = row['id'];
+            final title = row['title'];
+            if (id is String && title is String && ids.contains(id)) {
+              titles.putIfAbsent(id, () => title);
+            }
+          }
+        }
+      }
+    } catch (_) {/* Blocked IDs remain visible without cached titles. */}
+    if (_ownsAccount) setState(() => _roomTitles = titles);
   }
 
   @override
@@ -50,26 +68,33 @@ class _BlockedListPageState extends State<BlockedListPage> {
         center: const Text('Blocked List'),
       ),
       body: _BlockedListBody(
-        onUnblock: () => setState(() {}),
-        getRoomTitle: _getRoomTitle,
+        blockedIds: _ownsAccount
+            ? _blocks?.keys.whereType<String>().toList() ?? []
+            : [],
+        onUnblock: (id) {
+          if (!_ownsAccount) return;
+          _blocks?.delete(id);
+          setState(() {});
+        },
+        getRoomTitle: (id) => _roomTitles[id],
       ),
     );
   }
 }
 
 class _BlockedListBody extends StatelessWidget {
-  final VoidCallback onUnblock;
+  final List<String> blockedIds;
+  final ValueChanged<String> onUnblock;
   final String? Function(String roomId) getRoomTitle;
 
   const _BlockedListBody({
+    required this.blockedIds,
     required this.onUnblock,
     required this.getRoomTitle,
   });
 
   @override
   Widget build(BuildContext context) {
-    final blockedIds = (blockDatabase?.keys.toList() ?? []).cast<String>();
-
     if (blockedIds.isEmpty) {
       return const Center(
         child: Column(
@@ -144,10 +169,7 @@ class _BlockedListBody extends StatelessWidget {
             ),
             IconButton(
               icon: const Icon(Icons.delete_outline),
-              onPressed: () {
-                blockDatabase?.delete(roomId);
-                onUnblock();
-              },
+              onPressed: () => onUnblock(roomId),
             ),
           ],
         );

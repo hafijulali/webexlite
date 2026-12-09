@@ -11,6 +11,7 @@ import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 import 'package:webexlite/screens/search_page/bloc/search_state.dart';
+import 'package:webexlite/screens/search_page/search_session.dart';
 
 class _Logger implements PackerLogger {
   @override
@@ -361,6 +362,37 @@ void main() {
           }
         ]);
     expect((await search('Needle')).results, isEmpty);
+  });
+
+  test('late lazy history cannot resurrect an edit or overwrite REST',
+      () async {
+    await app.roomsDatabase!.put('rooms', [
+      {'id': 'r', 'title': 'Room'}
+    ]);
+    client.response = (url, _) async => page(url == '/messages'
+        ? [
+            {'id': 'removed', 'roomId': 'r', 'text': 'Edited'},
+            {'id': 'kept', 'roomId': 'r', 'text': 'Needle new'},
+          ]
+        : []);
+    final session = SearchSession(
+      WebexApis(logger: _Logger(), customApiClient: client),
+      'Needle',
+      isCurrent: () => true,
+      rooms: app.roomsDatabase,
+    );
+    final late = Completer<dynamic>();
+    final hydration =
+        session.loadCachedMessages(Stream.fromFuture(late.future), () {});
+    await session.refresh(() {});
+    late.complete([
+      {'id': 'removed', 'roomId': 'r', 'text': 'Needle stale'},
+      {'id': 'kept', 'roomId': 'r', 'text': 'Needle old'},
+      {'id': 'local', 'roomId': 'r', 'text': 'Needle local only'},
+    ]);
+    await hydration;
+    expect(session.results.map((row) => row.data['text']),
+        ['Needle new', 'Needle local only']);
   });
 
   test('stale query and account results cannot publish or persist', () async {
