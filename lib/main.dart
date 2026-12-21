@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'app_shell.dart';
+import 'core/services/android_message_alerts.dart' as android_alerts;
 import 'init.dart';
 import 'screens/login_page/login_page.dart';
 import 'screens/login_page/login_controller.dart';
@@ -57,6 +58,9 @@ Widget selectStartupAppForRoute(String route,
 Future<void> configureContextMenus() async {
   if (kIsWeb) await BrowserContextMenu.disableContextMenu();
 }
+
+@pragma("vm:entry-point")
+Future<void> messageAlertWorker() => android_alerts.runMessageAlertWorker();
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();

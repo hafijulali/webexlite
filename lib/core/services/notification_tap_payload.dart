@@ -68,10 +68,12 @@ class RoutedNotificationContent extends NotificationContent {
     required super.title,
     required super.body,
     required this.target,
+    this.deliveryKey,
     super.onClick,
   });
 
   final NotificationTapPayload target;
+  final String? deliveryKey;
 }
 
 abstract interface class NotificationIntentSource {

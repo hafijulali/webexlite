@@ -4,6 +4,7 @@ import 'package:awesome_notifications/awesome_notifications.dart' as awesome;
 import 'notification_platform.dart';
 import 'notification_platform_macos.dart';
 import 'notification_tap_payload.dart';
+import 'android_message_alerts.dart';
 
 NativeNotificationPlatform? _activePlatform;
 int _nextRoutedId = 1000000000;
@@ -97,6 +98,10 @@ class NativeNotificationPlatform
     _available = await _plugin.setListeners(
         onActionReceivedMethod: notificationActionReceived);
     if (!_available) return;
+    initializeAndroidAlerts((raw) {
+      final target = NotificationTapPayload.parse(raw);
+      if (target != null) _receive(target);
+    });
     // Consume startup explicitly; some native versions also deliver it through
     // the listener. The coordinator deduplicates both using the durable event ID.
     final initial = await _plugin.getInitialNotificationAction(
@@ -143,7 +148,13 @@ class NativeNotificationPlatform
       case NotificationPermission.notRequested:
         return NotificationDelivery.permissionRequired;
     }
-    final id = ++_nextRoutedId;
+    final deliveryKey =
+        content is RoutedNotificationContent ? content.deliveryKey : null;
+    final reserved = deliveryKey == null ? null : await reserveAndroidAlert(deliveryKey);
+    if (generation != _routeGeneration) return NotificationDelivery.failed;
+    if (reserved == 0) return NotificationDelivery.submitted;
+    if (reserved == -1) return NotificationDelivery.failed;
+    final id = reserved ?? ++_nextRoutedId;
     if (id > 2147483647) {
       return NotificationDelivery.failed;
     }

@@ -20,7 +20,7 @@ import 'webex_rest_transport_stub.dart'
     if (dart.library.io) 'webex_rest_transport_native.dart' as platform;
 
 /// One REST pool per signed-in API, never shared with OAuth or attachments.
-Dio createWebexRestDio({HttpClientAdapter? adapter}) {
+Dio createWebexRestDio({HttpClientAdapter? adapter, bool logResponses = true}) {
   final dio = Dio(BaseOptions(
     baseUrl: 'https://webexapis.com/v1',
     contentType: Headers.jsonContentType,
@@ -32,7 +32,7 @@ Dio createWebexRestDio({HttpClientAdapter? adapter}) {
     receiveTimeout: const Duration(seconds: 30),
   ));
   dio.httpClientAdapter = adapter ?? platform.createWebexRestAdapter();
-  attachWebexMessageResponseLog(dio);
+  if (logResponses) attachWebexMessageResponseLog(dio);
   return dio;
 }
 
@@ -61,7 +61,10 @@ typedef WebexSearchPage = ({List<Map<String, dynamic>> rows, Uri? next});
 
 abstract interface class WebexSearchReader {
   Future<WebexSearchPage> searchPage(String resource, String query,
-      {String? roomId, Uri? next, required CancelToken cancelToken});
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken});
 }
 
 class _OwnedRestApi extends WebexApis
@@ -140,87 +143,16 @@ class _OwnedRestApi extends WebexApis
     }
   }
 
+  late final _search = _WebexCollectionReader(_rest);
+
   @override
   Future<WebexSearchPage> searchPage(String resource, String query,
-      {String? roomId, Uri? next, required CancelToken cancelToken}) async {
-    final messaging =
-        WebexMessagingGenerated(dio: _rest, interceptors: const []);
-    final directoryFilter = query.contains('@') ? 'email' : 'displayName';
-    final expected = Uri.parse('https://webexapis.com/v1/$resource');
-    bool valid(Uri uri) =>
-        uri.origin == expected.origin &&
-        uri.path == expected.path &&
-        uri.userInfo.isEmpty &&
-        !uri.hasFragment &&
-        (resource != 'people' ||
-            uri.queryParametersAll[directoryFilter]?.singleOrNull == query) &&
-        (resource != 'messages' ||
-            uri.queryParametersAll['roomId']?.singleOrNull == roomId);
-    const extra = {_noRedirectRequest: true};
-    final response = next != null
-        ? await (() {
-            if (!valid(next)) throw const FormatException('Invalid next page');
-            return _rest.getUri<Object>(next,
-                options: Options(followRedirects: false),
-                cancelToken: cancelToken);
-          })()
-        : await (switch (resource) {
-            'rooms' => messaging.getRoomsApi().listRooms(
-                sortBy: ListRoomsSortByParameter.id,
-                max: 50,
-                cancelToken: cancelToken,
-                extra: extra),
-            'people' => messaging.getPeopleApi().listPeople(
-                email: directoryFilter == 'email' ? query : null,
-                displayName: directoryFilter == 'displayName' ? query : null,
-                max: 50,
-                cancelToken: cancelToken,
-                extra: extra),
-            'messages' => messaging.getMessagesApi().listMessages(
-                roomId: roomId!,
-                max: 50,
-                cancelToken: cancelToken,
-                extra: extra),
-            _ => throw ArgumentError.value(resource),
-          });
-    if (response.isRedirect) throw const FormatException('Redirected search');
-    final serializers = messaging.serializers;
-    final data = response.data;
-    final rows = switch (resource) {
-      'rooms' => (data is RoomCollectionResponse
-              ? data
-              : serializers.deserializeWith(
-                  RoomCollectionResponse.serializer, data))
-          ?.items
-          ?.map((Room row) => serializers.serializeWith(Room.serializer, row)),
-      'people' => (data is PersonCollectionResponse
-              ? data
-              : serializers.deserializeWith(
-                  PersonCollectionResponse.serializer, data))
-          ?.items
-          ?.map((Person row) =>
-              serializers.serializeWith(Person.serializer, row)),
-      'messages' => (data is ListMessageCollectionResponse
-              ? data
-              : serializers.deserializeWith(
-                  ListMessageCollectionResponse.serializer, data))
-          ?.items
-          ?.map((ListMessage row) =>
-              serializers.serializeWith(ListMessage.serializer, row)),
-      _ => null,
-    };
-    if (rows == null) throw const FormatException('Invalid search page');
-    final link = _nextLink(response.headers);
-    final continuation =
-        link == null ? null : response.requestOptions.uri.resolve(link);
-    if (continuation != null && !valid(continuation)) {
-      throw const FormatException('Invalid next page');
-    }
-    return (
-      rows: rows.map((row) => Map<String, dynamic>.from(row as Map)).toList(),
-      next: continuation,
-    );
-  }
+          {String? roomId,
+          Uri? next,
+          DateTime? before,
+          required CancelToken cancelToken}) =>
+      _search.searchPage(resource, query,
+          roomId: roomId, next: next, before: before, cancelToken: cancelToken);
 
   static String? _nextLink(Headers headers) {
     for (final field in headers['link'] ?? const <String>[]) {
@@ -272,5 +204,104 @@ class _OwnedRestApi extends WebexApis
     } finally {
       _rest.close(force: true);
     }
+  }
+}
+
+/// A generated read-only client for the worker's already authorized access
+/// token. It has no OAuth refresh, Mercury, file logger, or redirects.
+WebexSearchReader createWebexBackgroundPageReader(Dio dio, String token) {
+  dio.options.followRedirects = false;
+  dio.options.headers['Authorization'] = 'Bearer $token';
+  return _WebexCollectionReader(dio);
+}
+
+class _WebexCollectionReader implements WebexSearchReader {
+  _WebexCollectionReader(this._rest);
+  final Dio _rest;
+
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken}) async {
+    final messaging =
+        WebexMessagingGenerated(dio: _rest, interceptors: const []);
+    final directoryFilter = query.contains('@') ? 'email' : 'displayName';
+    final expected = Uri.parse('https://webexapis.com/v1/$resource');
+    bool valid(Uri uri) =>
+        uri.origin == expected.origin &&
+        uri.path == expected.path &&
+        uri.userInfo.isEmpty &&
+        !uri.hasFragment &&
+        (resource != 'people' ||
+            uri.queryParametersAll[directoryFilter]?.singleOrNull == query) &&
+        (resource != 'messages' ||
+            uri.queryParametersAll['roomId']?.singleOrNull == roomId);
+    const extra = {_OwnedRestApi._noRedirectRequest: true};
+    final response = next != null
+        ? await (() {
+            if (!valid(next)) throw const FormatException('Invalid next page');
+            return _rest.getUri<Object>(next,
+                options: Options(followRedirects: false),
+                cancelToken: cancelToken);
+          })()
+        : await (switch (resource) {
+            'rooms' => messaging.getRoomsApi().listRooms(
+                sortBy: ListRoomsSortByParameter.id,
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            'people' => messaging.getPeopleApi().listPeople(
+                email: directoryFilter == 'email' ? query : null,
+                displayName: directoryFilter == 'displayName' ? query : null,
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            'messages' => messaging.getMessagesApi().listMessages(
+                roomId: roomId!,
+                before: before?.toIso8601String(),
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            _ => throw ArgumentError.value(resource),
+          });
+    if (response.isRedirect) throw const FormatException('Redirected search');
+    final serializers = messaging.serializers;
+    final data = response.data;
+    final rows = switch (resource) {
+      'rooms' => (data is RoomCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  RoomCollectionResponse.serializer, data))
+          ?.items
+          ?.map((Room row) => serializers.serializeWith(Room.serializer, row)),
+      'people' => (data is PersonCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  PersonCollectionResponse.serializer, data))
+          ?.items
+          ?.map((Person row) =>
+              serializers.serializeWith(Person.serializer, row)),
+      'messages' => (data is ListMessageCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  ListMessageCollectionResponse.serializer, data))
+          ?.items
+          ?.map((ListMessage row) =>
+              serializers.serializeWith(ListMessage.serializer, row)),
+      _ => null,
+    };
+    if (rows == null) throw const FormatException('Invalid search page');
+    final link = _OwnedRestApi._nextLink(response.headers);
+    final continuation =
+        link == null ? null : response.requestOptions.uri.resolve(link);
+    if (continuation != null && !valid(continuation)) {
+      throw const FormatException('Invalid next page');
+    }
+    return (
+      rows: rows.map((row) => Map<String, dynamic>.from(row as Map)).toList(),
+      next: continuation,
+    );
   }
 }

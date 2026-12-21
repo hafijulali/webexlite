@@ -13,6 +13,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var alertChannel: MethodChannel? = null
     private var startupChannel: MethodChannel? = null
     private var updateChannel: MethodChannel? = null
     private var recoveryDocumentsChannel: MethodChannel? = null
@@ -20,6 +21,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        alertChannel = MessageAlertWork.uiChannel(this, flutterEngine)
         updateChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "webexlite/updates"
@@ -63,6 +65,7 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                         "enterReadOnlyRecovery", "enterDataRecovery" -> {
+                            runCatching { MessageAlertWork.invalidate(this) }
                             try {
                                 val handoff = Intent(
                                     this, StartupRecoveryHandoffActivity::class.java
@@ -138,7 +141,24 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        MessageAlertWork.foreground = true
+    }
+
+    override fun onPause() {
+        MessageAlertWork.foreground = false
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        MessageAlertWork.takeTap(this)?.let { alertChannel?.invokeMethod("tap", it) }
+    }
+
     override fun onDestroy() {
+        alertChannel?.setMethodCallHandler(null)
         recoveryDocuments.dispose()
         super.onDestroy()
     }

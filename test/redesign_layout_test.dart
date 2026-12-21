@@ -46,7 +46,7 @@ class _FixtureApi extends WebexApis implements WebexSearchReader {
   Future<Map<String, dynamic>>? _searchPage;
   @override
   Future<WebexSearchPage> searchPage(String resource, String query,
-      {String? roomId, Uri? next, required CancelToken cancelToken}) async {
+      {String? roomId, Uri? next, DateTime? before, required CancelToken cancelToken}) async {
     if (resource == 'people') _searchPage = search(query: query);
     if (resource == 'messages') {
       return (rows: <Map<String, dynamic>>[], next: null);

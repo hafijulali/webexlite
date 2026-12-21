@@ -43,6 +43,9 @@ class ChatNotificationPreferences extends ChangeNotifier {
     return result;
   }
 
+  Map<String, Object> accountSnapshot(String accountId) =>
+      _snapshot(_store(accountId))[accountId] ?? const {};
+
   bool globalEnabled(String accountId) =>
       _snapshot(_store(accountId))[accountId]?['enabled'] as bool? ?? true;
 

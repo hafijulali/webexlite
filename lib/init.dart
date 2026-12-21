@@ -22,6 +22,7 @@ import 'package:packer/logging/logging.dart';
 import 'core/constants/constants.dart';
 import 'core/accounts/accounts.dart';
 import 'core/services/chat_notification_preferences.dart';
+import 'core/services/android_message_alerts.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
 import 'core/services/legacy_account_migration.dart';
@@ -340,8 +341,19 @@ final chatNotificationPreferences = ChatNotificationPreferences(
   },
 );
 
+void syncAndroidMessageAlerts({bool restoring = false}) {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+  final context = accountCoordinator?.currentContext;
+  final account = restoring || databaseRestoreInProgress.value ||
+      databaseRestoreNeedsRecovery || !identical(context?.api, activeWebexApi.value)
+      ? null : context?.account;
+  publishAndroidAlertAccount(account, account == null
+      ? const {} : chatNotificationPreferences.accountSnapshot(account.userId));
+}
+
 final messageNotifications = MessageNotifications(
   platform: createNotificationPlatform(),
+  onPermissionGranted: syncAndroidMessageAlerts,
   preferences: chatNotificationPreferences,
   onDiagnostic: (message) => unawaited(
       logger?.warn(message, source: 'notifications').catchError((Object _) {})),
@@ -427,8 +439,13 @@ void _observeLegacyProfileAuthority() {
   if (_legacyProfileObserversAttached) return;
   _legacyProfileObserversAttached = true;
   activeWebexApi.addListener(_legacyProfiles.invalidate);
+  activeWebexApi.addListener(() {
+    if (activeWebexApi.value == null) syncAndroidMessageAlerts();
+  });
+  chatNotificationPreferences.addListener(syncAndroidMessageAlerts);
   databaseRestoreInProgress.addListener(() {
     if (databaseRestoreInProgress.value) _legacyProfiles.invalidate();
+    syncAndroidMessageAlerts();
   });
 }
 
@@ -1060,6 +1077,7 @@ void _publishAccountContext(AccountContext? context) {
         accountUid: context.uid,
         ownPersonId: context.account.userId,
         notificationEpoch: context.account.notificationEpoch);
+    syncAndroidMessageAlerts();
     return;
   }
   ++currentAccountGeneration;
@@ -1093,6 +1111,7 @@ void _publishAccountContext(AccountContext? context) {
     messageNotifications.endSession();
   }
   activeWebexApi.value = api;
+  syncAndroidMessageAlerts(restoring: context == null);
 }
 
 bool get _canonicalAccounts =>

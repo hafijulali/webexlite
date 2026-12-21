@@ -11,6 +11,7 @@ import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/core/services/message_notifications.dart';
 import 'package:webexlite/core/services/notification_platform.dart';
+import 'package:webexlite/core/services/notification_tap_payload.dart';
 
 String restId(String type, String value) =>
     base64.encode(utf8.encode('ciscospark://eu/$type/$value'));
@@ -515,6 +516,37 @@ void main() {
           await adapter
               .show(const NotificationContent(title: 'Test', body: 'Test')),
           NotificationDelivery.failed);
+    });
+    test('Android reserves before native creation and honors a shared reservation',
+        () async {
+      const bridge = MethodChannel('webexlite/message_alert_work');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var reservations = 0;
+      messenger.setMockMethodCallHandler(bridge, (call) async {
+        if (call.method == 'initialTap') return null;
+        expect(call.method, 'reserve');
+        expect(call.arguments, 'synthetic-delivery-key');
+        expect(calls.where((call) => call.method == 'createNewNotification'),
+            hasLength(reservations));
+        return reservations++ == 0 ? 123 : 0;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
+      final adapter = NativeNotificationPlatform();
+      final target = NotificationTapPayload(
+        roomId: roomId, accountUid: roomUuid, notificationEpoch: 1,
+        eventId: messageUuid,
+      );
+      final content = RoutedNotificationContent(
+        title: 'Test', body: 'Test', target: target,
+        deliveryKey: 'synthetic-delivery-key',
+      );
+      expect(await adapter.show(content), NotificationDelivery.submitted);
+      expect(await adapter.show(content), NotificationDelivery.submitted);
+      final args = calls.singleWhere((call) => call.method == 'createNewNotification')
+          .arguments as Map;
+      expect((args['content'] as Map)['id'], 123);
+      expect((args['content'] as Map)['payload'], target.toMap());
     });
     test('Android uses an explicit small icon instead of stripped ic_launcher',
         () async {

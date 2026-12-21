@@ -8,6 +8,7 @@ import '../accounts/account_model.dart' show validateAccountUid;
 import 'notification_platform.dart';
 import 'chat_notification_preferences.dart';
 import 'notification_tap_payload.dart';
+import 'android_message_alerts.dart';
 
 class NotificationIntent {
   const NotificationIntent._(this.roomId, this._session);
@@ -45,13 +46,14 @@ class _NotificationVerification {
 /// must be verified through REST and are scoped to this in-memory login session.
 class MessageNotifications extends ChangeNotifier {
   MessageNotifications(
-      {required this.platform, this.onDiagnostic, this.preferences}) {
+      {required this.platform, this.onDiagnostic, this.preferences, this.onPermissionGranted}) {
     final source = platform;
     if (source is NotificationIntentSource) {
       (source as NotificationIntentSource).setIntentHandler(_receiveIntent);
     }
   }
   final NotificationPlatform platform;
+  final VoidCallback? onPermissionGranted;
   final ChatNotificationPreferences? preferences;
   final void Function(String message)? onDiagnostic;
   static const _timeout = Duration(seconds: 8);
@@ -101,6 +103,11 @@ class MessageNotifications extends ChangeNotifier {
   Future<void> initialize() async {
     try {
       await platform.initialize().timeout(_timeout);
+      if (onPermissionGranted != null &&
+          await platform.getPermission().timeout(_timeout) ==
+              NotificationPermission.granted) {
+        onPermissionGranted?.call();
+      }
     } catch (_) {
       _diagnose('Notification initialization failed');
     }
@@ -463,11 +470,17 @@ class MessageNotifications extends ChangeNotifier {
       }
       final sender = _resource(message['personId'], 'PEOPLE');
       final own = _resource(ownId, 'PEOPLE')!;
+      final deliveryKey = session.accountUid == null
+          ? null
+          : '${session.accountUid}/${session.notificationEpoch}/$key';
       // An unverified/missing sender is not proof that the message is incoming.
-      if (sender == null ||
-          sender.uuid == own.uuid ||
-          _isVisible(canonicalRoom.id)) {
+      if (sender == null || sender.uuid == own.uuid) {
         handled = sender != null;
+        return;
+      }
+      if (_isVisible(canonicalRoom.id)) {
+        if (deliveryKey != null) await rememberVisibleAndroidAlert(deliveryKey);
+        handled = true;
         return;
       }
       final text = message['text'];
@@ -479,6 +492,7 @@ class MessageNotifications extends ChangeNotifier {
       final delivery = await _submit(
           session.accountUid != null && session.notificationEpoch != null
               ? RoutedNotificationContent(
+                  deliveryKey: deliveryKey,
                   title: _clip(room['title'], 120),
                   body: _clip(body, 240),
                   target: NotificationTapPayload(
@@ -493,6 +507,7 @@ class MessageNotifications extends ChangeNotifier {
                   body: _clip(body, 240),
                   onClick: () => _clicked(canonicalRoom.id, session)),
           session,
+          deliveryKey: deliveryKey,
           visibleRoom: canonicalRoom.id,
           accountId: ownId as String,
           onSuppressed: () => handled = true);
@@ -512,7 +527,7 @@ class MessageNotifications extends ChangeNotifier {
 
   Future<NotificationDelivery> _submit(
       NotificationContent content, _NotificationSession? session,
-      {String? visibleRoom, String? accountId, VoidCallback? onSuppressed}) {
+      {String? visibleRoom, String? accountId, String? deliveryKey, VoidCallback? onSuppressed}) {
     final result = _platformWork.then((_) async {
       if (!identical(_session, session) || session == null) {
         return NotificationDelivery.failed;
@@ -522,6 +537,9 @@ class MessageNotifications extends ChangeNotifier {
               (accountId != null &&
                   !(preferences?.effectiveEnabled(accountId, visibleRoom) ??
                       true)))) {
+        if (deliveryKey != null && _isVisible(visibleRoom)) {
+          await rememberVisibleAndroidAlert(deliveryKey);
+        }
         onSuppressed?.call();
         return NotificationDelivery.failed;
       }
@@ -544,7 +562,9 @@ class MessageNotifications extends ChangeNotifier {
   /// Called directly from the Settings gesture, without prior asynchronous work.
   Future<NotificationPermission> enable() async {
     try {
-      return await platform.requestPermission().timeout(_timeout);
+      final permission = await platform.requestPermission().timeout(_timeout);
+      if (permission == NotificationPermission.granted) onPermissionGranted?.call();
+      return permission;
     } catch (_) {
       _diagnose('Notification permission request failed');
       return NotificationPermission.unsupported;
