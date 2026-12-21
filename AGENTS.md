@@ -1,5 +1,25 @@
 # WebexLite agent guidance
 
+## UI mockup approval
+
+1. Before changing UI source, identify the affected screens, platforms, viewport
+   sizes, and states. Follow existing app patterns and consult the matching
+   reference captures in `meta/screenshot/`.
+2. Save the proposed mockup locally as `.mock/<feat-title>.png`, using a
+   kebab-case feature title. Add only the platform or state variants needed for
+   review. Use any suitable tool and share the local PNGs as review attachments.
+3. Present the mockup with a short summary and obtain explicit verification and
+   approval from the owner or their designated reviewer before editing UI
+   source. Revise and resubmit if requested. Passing tests and silence do not
+   constitute approval.
+4. Implement the approved design, then compare the rendered UI against it for
+   the affected states. Refresh the baseline captures when visual behavior changes.
+
+Use synthetic fixtures or mock sensitive UI content for reference captures.
+Redact any real messages, account details, notifications, business data,
+endpoints, device identifiers, or credentials before saving PNGs under
+`meta/screenshot/`. Check the finished PNG before adding it to the catalog.
+
 ## Version bumps for requested commits
 
 - When the user requests a commit in this app repository, include an app-version
