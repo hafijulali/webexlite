@@ -1466,6 +1466,8 @@ void main() {
     final key = MessageHistoryPages.headKey('room-a');
     final before = jsonEncode(app.messagesDatabase!.get(key));
     expect(before, isNot('null'));
+    const cachedAt = 1000;
+    await app.messagesDatabase!.put('room-a_cached_at', cachedAt);
     transport.failDelete = true;
     final failed = bloc.stream.firstWhere(
         (state) => state is MessagesLoaded && state.deleteError != null);
@@ -1473,6 +1475,7 @@ void main() {
     final loaded =
         await failed.timeout(const Duration(seconds: 3)) as MessagesLoaded;
     expect(jsonEncode(app.messagesDatabase!.get(key)), before);
+    expect(app.messagesDatabase!.get('room-a_cached_at'), cachedAt);
     expect(loaded.messages.any((m) => m.id == 'own'), isTrue);
   });
 
