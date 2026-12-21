@@ -696,8 +696,21 @@ void main() {
     expect(restored.refreshError, isNotNull);
   });
 
-  test('a previously empty meeting cache can save a new partial result',
-      () async {
+  test('a complete empty response replaces earlier saved meetings', () async {
+    bloc = MeetingsBloc(webexApis: api);
+    final refresh = dispatch(const LoadMeetings(forceRefresh: true));
+    await api.freshRequested.future.timeout(const Duration(seconds: 3));
+    api.freshResponse.complete({'items': []});
+    await refresh;
+    expect((bloc!.state as MeetingsLoaded).meetings, isEmpty);
+    final pages = HistorySnapshotPages(
+        HistoryCache(() async => box, isCurrent: () => true), 'meetings');
+    final index = (await pages.readIndex())!;
+    expect(index.metadata['next'], isNull);
+    expect(index.keys, isEmpty);
+  });
+
+  test('a complete empty snapshot survives an incomplete refresh', () async {
     final pages = HistorySnapshotPages(
         HistoryCache(() async => box, isCurrent: () => true), 'meetings');
     await pages.write([], {
@@ -714,8 +727,8 @@ void main() {
     });
     await first;
     final index = (await pages.readIndex())!;
-    expect(index.metadata['next'], 'remaining');
-    expect((await pages.readPage(index, 0))!.single['id'], 'new-prefix');
+    expect(index.metadata['next'], isNull);
+    expect(index.keys, isEmpty);
   });
 
   for (final complete in [true, false]) {

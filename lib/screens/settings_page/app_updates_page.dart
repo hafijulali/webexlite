@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:packer/widgets/app_bar.dart';
+import 'package:packer/utils/package_utils.dart';
+import 'package:url_launcher/url_launcher_string.dart';
+import '../../core/constants/constants.dart';
 
 import '../../core/services/app_update_contract.dart';
 import '../../core/services/app_update_controller.dart';
@@ -15,6 +18,7 @@ class AppUpdatesPage extends StatefulWidget {
 }
 
 class _AppUpdatesPageState extends State<AppUpdatesPage> {
+  late final _installed = Future.wait([getAppVersion(), getAppBuildNumber()]);
   bool _saving = false;
   bool _confirming = false;
 
@@ -135,11 +139,33 @@ class _AppUpdatesPageState extends State<AppUpdatesPage> {
             appBar: PackerAppBar(
               leading: const BackButton(),
               actions: const [],
-              center: const Text('App updates'),
+              center: const Text('About'),
             ),
             body: ListView(
               padding: const EdgeInsets.all(16),
               children: [
+                FutureBuilder<List<String>>(
+                  future: _installed,
+                  builder: (context, snapshot) {
+                    final version = snapshot.data;
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Installed version'),
+                      subtitle: Text(version == null
+                          ? (snapshot.hasError ? 'Unavailable' : 'Loading…')
+                          : '${version[0]} (build ${version[1]})'),
+                    );
+                  },
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Project website'),
+                  trailing: const Icon(Icons.open_in_new),
+                  onTap: () => _run(() async {
+                    await launchUrlString(Constants().appCodebase);
+                  }),
+                ),
+                const Divider(height: 32),
                 SwitchListTile(
                   key: const ValueKey('updates-auto-check'),
                   contentPadding: EdgeInsets.zero,

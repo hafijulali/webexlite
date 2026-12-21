@@ -1,3 +1,6 @@
+import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/settings_page/settings_page.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/app_update_contract.dart';
@@ -119,6 +122,44 @@ void main() {
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+      'About shows the installed version and build with update controls',
+      (tester) async {
+    PackageInfo.setMockInitialValues(
+        appName: 'WebexLite',
+        packageName: 'dev.hafijul.webexlite',
+        version: '0.2.9',
+        buildNumber: '4026',
+        buildSignature: '');
+    app.maxItems = 20;
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(1.4)),
+          child: child!),
+      home: SettingsPage(updates: updates),
+    ));
+    expect(tester.getSize(find.text('App theme')).width, greaterThan(150));
+    await tester.scrollUntilVisible(find.text('About'), 300,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(find.text('About'));
+
+    await tester.pumpAndSettle();
+    expect(find.text('About'), findsOneWidget);
+    expect(find.text('Installed version'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    expect(find.text('0.2.9 (build 4026)'), findsOneWidget);
+    await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('updates-check')), 300,
+        scrollable: find.byType(Scrollable).first);
+    await tap(tester, 'updates-check');
+    expect(updates.checks, 1);
+  });
 
   testWidgets('defaults on, forwards toggles, and checks only on request',
       (tester) async {

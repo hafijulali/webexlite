@@ -238,7 +238,11 @@ void main() {
       await open(tester, initialAction: action);
       await tester.pumpAndSettle();
       expect(find.text('Export ZIP'), findsNothing);
-      expect(find.text('Import ZIP'), findsOneWidget);
+      expect(
+          find.text('Import ZIP'),
+          action == DatabaseBackupAction.import
+              ? findsOneWidget
+              : findsNothing);
       expect(operations.exports, 0);
       expect(picker.saves, 0);
       expect(find.textContaining('credentials'), findsNothing);
@@ -287,10 +291,15 @@ void main() {
     await open(tester, initialAction: DatabaseBackupAction.import);
     await tester.pumpAndSettle();
     expect(picker.picks, 1);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Export ZIP'), findsNothing);
     expect(find.text('Replace data'), findsNothing);
     expect(find.textContaining('sign-in screen'), findsNothing);
     expect(find.textContaining('trust'), findsNothing);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(operations.imports, 1);
     expect(app.accessToken, 'synthetic-ui-test-account');
     expect(find.text('Database restored.'), findsOneWidget);
@@ -309,15 +318,20 @@ void main() {
     expect(find.textContaining('sign-in screen'), findsNothing);
   });
 
-  testWidgets('valid ZIP imports immediately without replacement confirmation',
+  testWidgets('valid ZIP only imports after one replacement confirmation',
       (tester) async {
     await open(tester);
     await tester.tap(find.text('Import ZIP'));
     await tester.pumpAndSettle();
     expect(picker.picks, 1);
     expect(operations.inspections, 1);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(operations.imports, 1);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace local data?'), findsNothing);
     expect(find.text('Replace data'), findsNothing);
     expect(find.text('Database restored.'), findsOneWidget);
   });
@@ -342,9 +356,40 @@ void main() {
     expect(picker.requestedReadStream, isTrue);
     expect(operations.inspectedBytes, [1, 2, 3]);
     expect(operations.inspections, 1);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(operations.imports, 1);
     expect(find.text('Replace data'), findsNothing);
     expect(find.text('Database restored.'), findsOneWidget);
+  });
+
+  testWidgets('canceling the replacement never writes local data',
+      (tester) async {
+    await open(tester, initialAction: DatabaseBackupAction.import);
+    await tester.pumpAndSettle();
+    expect(picker.picks, 1);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsNothing);
+    expect(find.text('Export ZIP'), findsNothing);
+  });
+
+  testWidgets('export choice mode contains only export actions',
+      (tester) async {
+    await open(tester, initialAction: DatabaseBackupAction.chooseExport);
+    await tester.pumpAndSettle();
+    expect(picker.saves, 0);
+    expect(find.text('Import ZIP'), findsNothing);
+    expect(find.text('Export JSON ZIP'), findsOneWidget);
+    await tester.tap(find.text('Export ZIP'));
+    await tester.pumpAndSettle();
+    expect(picker.saves, 1);
+    expect(operations.imports, 0);
   });
 
   testWidgets('picker cancellation does not import or claim success',
@@ -354,7 +399,7 @@ void main() {
     await tester.tap(find.text('Import ZIP'));
     await tester.pumpAndSettle();
     expect(operations.imports, 0);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace local data?'), findsNothing);
     expect(find.text('Database restored.'), findsNothing);
   });
 
@@ -432,7 +477,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(operations.inspections, 1);
     expect(operations.imports, 0);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace local data?'), findsNothing);
     expect(find.text('Database restored.'), findsNothing);
   });
 
@@ -446,8 +491,12 @@ void main() {
         .onPressed!;
     start();
     start();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(picker.picks, 1);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
     expect(operations.imports, 1);
     expect(
         tester
@@ -480,7 +529,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(operations.inspections, 0);
     expect(operations.imports, 0);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(find.text('Replace local data?'), findsNothing);
     expect(find.textContaining('Choose a valid WebexLite ZIP'), findsOneWidget);
   });
 
@@ -538,6 +587,11 @@ void main() {
     await open(tester, initialAction: DatabaseBackupAction.import);
     await tester.pumpAndSettle();
     expect(operations.inspections, 1);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(operations.imports, 1);
     expect(find.textContaining('Restore could not finish'), findsOneWidget);
     expect(find.textContaining('Choose a valid WebexLite ZIP'), findsNothing);
@@ -570,7 +624,11 @@ void main() {
     await tester.tap(find.text('Import ZIP'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('Replace local database?'), findsNothing);
+    expect(operations.imports, 0);
+    expect(find.text('Replace local data?'), findsOneWidget);
+    await tester.tap(find.text('Apply backup'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(operations.imports, 1);
     expect(find.text('Database restored.'), findsOneWidget);
   });

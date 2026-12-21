@@ -196,8 +196,13 @@ class AndroidStorageBudget {
                 if (candidate != null) candidates.add(candidate);
               } else if (store == 'webexlite') {
                 category = 'Downloaded media';
-              } else if (const {'rooms', 'messages', 'calls', 'meetings'}
-                  .contains(store)) {
+              } else if (const {
+                'rooms',
+                'messages',
+                'calls',
+                'meetings',
+                'teams'
+              }.contains(store)) {
                 category = 'Downloaded messages and history';
               } else if (store != null && store != 'local database') {
                 category = 'Database files';

@@ -383,8 +383,9 @@ void main() {
         };
     await mountMeetings(tester);
     expect(api.cursors, ['repeated-page']);
-    expect(find.text("Today's Meetings (2)"), findsOneWidget);
+    expect(find.text("Today's Meetings (1)"), findsOneWidget);
     expect(find.text('Continue loading meetings'), findsNothing);
+    expect(find.text('Retry loading meetings'), findsOneWidget);
   });
 
   testWidgets('Today bounds automatic paging and offers another explicit batch',

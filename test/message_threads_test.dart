@@ -230,7 +230,8 @@ void main() {
     expect(threads.thread('root').expanded, isTrue);
     threads.updateMessages(history, expandThreads: false);
     expect(threads.thread('root').expanded, isFalse,
-        reason: 'Disabling the preference collapses previously expanded threads');
+        reason:
+            'Disabling the preference collapses previously expanded threads');
   });
 
   Future<void> settle(WidgetTester tester) async {
@@ -453,14 +454,7 @@ void main() {
       final unread = NavigationUnread(api, [Message.fromJson(old)]);
       final bloc = MessagesBloc(webexApis: api);
       await showRoom(tester, bloc, unread: unread);
-      if (width < 600) {
-        expect(find.byTooltip('Unread messages'), findsNothing);
-        await tester.tap(find.byTooltip('Conversation options'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Unread messages'));
-      } else {
-        await tester.tap(find.byTooltip('Unread messages'));
-      }
+      await tester.tap(find.byTooltip('Unread messages'));
       await settle(tester);
       await tester.tap(find.text('Before edit'));
       await settle(tester);

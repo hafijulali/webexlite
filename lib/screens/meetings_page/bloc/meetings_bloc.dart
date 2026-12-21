@@ -184,7 +184,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
                 if (cachedMeetings != null && cachedAt != null && day != null) {
                   _snapshotFetchedAt = cachedAt;
                   _snapshotQueryDay = day;
-                  _hasSavedSnapshot = cachedMeetings.isNotEmpty || hasSavedPage;
+                  _hasSavedSnapshot = true;
                   previous = MeetingsLoaded(
                     meetings: cachedMeetings,
                     hasMore: hasSavedPage || next != null,
@@ -378,13 +378,15 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             ...currentState.meetings,
             ...filteredNewMeetings
           ];
-          _visitedPageLinks.add(currentState.nextLink!);
           final returnedLink = response['nextLink'] as String?;
-          final nextLink =
-              _visitedPageLinks.contains(returnedLink) ? null : returnedLink;
+          if (returnedLink == currentState.nextLink ||
+              _visitedPageLinks.contains(returnedLink)) {
+            throw const FormatException('Repeated meetings pagination link.');
+          }
+          _visitedPageLinks.add(currentState.nextLink!);
+          final nextLink = returnedLink;
           String? persistenceError;
           try {
-            // A repeated cursor ends the UI loop but does not verify coverage.
             if (!_replaceWhenComplete || returnedLink == null) {
               await _cacheMeetings(
                   _index == null ? allMeetings : filteredNewMeetings, nextLink,
@@ -518,7 +520,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
       if (!_active || generation != _generation) return;
       _index = written;
       _nextSavedPage = written.keys.length;
-      _hasSavedSnapshot = written.keys.isNotEmpty;
+      _hasSavedSnapshot = nextLink == null || written.keys.isNotEmpty;
       _replaceWhenComplete = false;
     });
     // A failed write still reaches its event handler, without blocking later IO.

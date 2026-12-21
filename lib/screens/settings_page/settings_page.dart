@@ -4,10 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:packer/logging/file_logger.dart';
 import 'log_viewer_page.dart';
 import 'package:flutter/material.dart';
-import 'package:packer/utils/package_utils.dart';
-import 'package:packer/widgets/app_bar.dart';
 import 'package:packer/widgets/snack_bar.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
@@ -17,6 +14,7 @@ import '../../core/services/chat_notification_preferences.dart';
 import '../../core/services/app_update_controller.dart';
 import '../../core/services/app_updates.dart';
 import 'app_updates_page.dart';
+import 'settings_choice_tile.dart';
 import 'app_theme/app_theme.dart';
 import 'chat_notification_settings.dart';
 import 'thread_expansion_settings.dart';
@@ -25,7 +23,6 @@ import '../accounts_page/account_action_errors.dart';
 
 import 'blocked_list/blocked_list.dart';
 import 'export_database/export_database.dart';
-import 'export_database/export_json.dart';
 
 import 'import_database/import_database.dart';
 import 'items_limit/items_limit.dart';
@@ -52,7 +49,7 @@ class _SettingsPageState extends State<SettingsPage> {
       widget.notifications ?? messageNotifications;
   int _cacheExpiryTime = 60; // Default to 60 minutes
 
-  ListTile _cacheExpiryTimeDropdown(BuildContext context) {
+  Widget _cacheExpiryTimeDropdown(BuildContext context) {
     final List<int> expiryOptions = [
       1, // 1 minute
       5, // 5 minutes
@@ -85,26 +82,23 @@ class _SettingsPageState extends State<SettingsPage> {
       return menuItems;
     }
 
-    return ListTile(
-      leading: const Icon(Icons.timer),
-      title: const Text('Cache Expiry Time'),
-      trailing: SizedBox(
-        width: Constants().settingsTileWidgetWidth,
-        child: DropdownMenu<int>(
-          hintText: _cacheExpiryTime.toString(),
-          dropdownMenuEntries: dropdownMenuEntries(),
-          onSelected: (value) {
-            if (value != null) {
-              logger?.debug("setting cache expiry time to $value minutes",
-                  source: 'SettingsPage');
-              setState(() {
-                _cacheExpiryTime = value;
-                settingsDatabase?.put(
-                    Constants().cacheExpiryTimeSettingsKey, value);
-              });
-            }
-          },
-        ),
+    return SettingsChoiceTile(
+      icon: Icons.timer_outlined,
+      title: 'Cache refresh interval',
+      control: DropdownMenu<int>(
+        initialSelection: _cacheExpiryTime,
+        dropdownMenuEntries: dropdownMenuEntries(),
+        onSelected: (value) {
+          if (value != null) {
+            logger?.debug("setting cache expiry time to $value minutes",
+                source: 'SettingsPage');
+            setState(() {
+              _cacheExpiryTime = value;
+              settingsDatabase?.put(
+                  Constants().cacheExpiryTimeSettingsKey, value);
+            });
+          }
+        },
       ),
     );
   }
@@ -141,7 +135,7 @@ class _SettingsPageState extends State<SettingsPage> {
   ListTile _signOut(BuildContext context) {
     return ListTile(
       leading: const Icon(Icons.logout),
-      title: const Text('Sign Out'),
+      title: const Text('Sign out'),
       onTap: () async {
         final accounts = accountCoordinator;
         final uid = accounts?.activeUid;
@@ -164,7 +158,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     TextButton(
                       onPressed: () => Navigator.of(context).pop(true),
-                      child: const Text('Sign Out'),
+                      child: const Text('Sign out'),
                     ),
                   ],
                 );
@@ -201,24 +195,10 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  ListTile _buildInfo(BuildContext context) {
-    return ListTile(
-      leading: const Icon(Icons.mobile_friendly_outlined),
-      title: Text('App Version : $appVersion'),
-      onTap: () async {
-        logger?.debug("opening app codebase url", source: 'SettingsPage');
-        await launchUrlString(Constants().appCodebase);
-      },
-    );
-  }
-
   @override
   void initState() {
     super.initState();
     logger?.debug("initState", source: 'SettingsPage');
-    getAppVersion().then((String version) {
-      if (mounted) setState(() => appVersion = version);
-    });
     _cacheExpiryTime =
         settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ??
             60; // Default to 60 minutes
@@ -305,6 +285,13 @@ class _SettingsPageState extends State<SettingsPage> {
         },
       );
 
+  Widget _section(BuildContext context, String title) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Semantics(
+            header: true,
+            child: Text(title, style: Theme.of(context).textTheme.titleSmall)),
+      );
+
   List<Widget> _widgetsTiles(BuildContext context) {
     return <Widget>[
       if (accountCoordinator != null) ...[
@@ -314,31 +301,24 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('Add, switch, or sign out of an account'),
             onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => const AccountsPage()))),
-        const SizedBox(height: 16),
       ],
+      _section(context, 'Preferences'),
       appTheme(context),
-      const SizedBox(height: 16),
+      landingPage(context),
       const ThreadExpansionSettings(),
-      const SizedBox(height: 16),
       ChatNotificationSettings(
         preferences:
             widget.notificationPreferences ?? chatNotificationPreferences,
         notifications: _notifications,
         accountId: widget.accountId,
       ),
-      const SizedBox(height: 16),
+      _enableNotifications(context),
+      _sendTestNotification(context),
+      _section(context, 'Local data'),
       maxItemsLimit(context),
-      const SizedBox(height: 16),
       _cacheExpiryTimeDropdown(context),
-      const SizedBox(height: 16),
       exportDatabase(context),
-      const SizedBox(height: 16),
-      exportToJson(context),
-      const SizedBox(height: 16),
       importDatabase(context),
-      const SizedBox(height: 16),
-      landingPage(context),
-      const SizedBox(height: 16),
       ListTile(
         leading: const Icon(Icons.block),
         title: const Text('Blocked List'),
@@ -351,35 +331,21 @@ class _SettingsPageState extends State<SettingsPage> {
           );
         },
       ),
-      const SizedBox(height: 16),
       const Divider(),
-      const SizedBox(height: 16),
-      const Text('Troubleshooting',
-          style: TextStyle(fontWeight: FontWeight.bold)),
-      const SizedBox(height: 16),
+      _section(context, 'Troubleshooting'),
       _enableDebugLogs(context),
-      const SizedBox(height: 16),
       _viewLogs(context),
-      const SizedBox(height: 16),
       _exportLogs(context),
-      const SizedBox(height: 16),
-      _enableNotifications(context),
-      const SizedBox(height: 16),
-      _sendTestNotification(context),
-      const SizedBox(height: 16),
       const Divider(),
-      const SizedBox(height: 16),
       _signOut(context),
-      const SizedBox(height: 16),
       ListTile(
         key: const ValueKey('settings-app-updates'),
-        leading: const Icon(Icons.system_update_outlined),
-        title: const Text('App updates'),
+        leading: const Icon(Icons.info_outline),
+        title: const Text('About'),
         onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-            builder: (_) => AppUpdatesPage(updates: widget.updates ?? appUpdates))),
+            builder: (_) =>
+                AppUpdatesPage(updates: widget.updates ?? appUpdates))),
       ),
-      const SizedBox(height: 16),
-      _buildInfo(context),
     ];
   }
 
@@ -388,11 +354,7 @@ class _SettingsPageState extends State<SettingsPage> {
     currentPath = Constants().settingsPageRoute;
     logger?.debug("Building", source: 'SettingsPage');
     return Scaffold(
-      appBar: PackerAppBar(
-        leading: const BackButton(),
-        actions: const [],
-        center: Text(Constants().settingsPageRoute.substring(1)),
-      ),
+      appBar: AppBar(title: const Text('Settings')),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: ListView(children: _widgetsTiles(context)),

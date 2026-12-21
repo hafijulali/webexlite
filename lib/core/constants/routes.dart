@@ -5,7 +5,6 @@ mixin RouteConstants on BaseRouteConstants {
   String roomsPageRoute = '/RoomsPage';
   String messagesPageRoute = '/MessagesPage';
   String callsPageRoute = '/CallsPage';
-  String favoritesPageRoute = '/FavoritesPage';
   String meetingsPageRoute = '/MeetingsPage';
   String editMessagePageRpute = '/EditMessagePage';
   @override

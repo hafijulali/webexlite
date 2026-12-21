@@ -24,6 +24,7 @@ String databaseStoreLabel(String name) {
     'messages',
     'calls',
     'meetings',
+    'teams',
     'webexlite',
     'rooms_inbox',
   }.contains(logical)

@@ -17,6 +17,7 @@ class AccountStorage {
   final Future<Box<dynamic>> Function(String) _openBox;
   final HistoryStorage? historyStorage;
   static const historyNames = {'messages', 'calls', 'meetings', 'webexlite'};
+  static const teamsCacheName = 'teams';
   static const roomsInboxName = 'rooms_inbox';
   static const legacyMetadataNames = {'people', 'search', 'rooms'};
   static const deferredNames = {...historyNames, ...legacyMetadataNames};
@@ -36,7 +37,9 @@ class AccountStorage {
   };
   static String namespace(String uid, String logicalName) {
     validateAccountUid(uid);
-    if (!logicalNames.contains(logicalName) && logicalName != roomsInboxName) {
+    if (!logicalNames.contains(logicalName) &&
+        logicalName != roomsInboxName &&
+        logicalName != teamsCacheName) {
       throw const FormatException('Unknown account store');
     }
     return 'acct_${uid.replaceAll('-', '')}_$logicalName';

@@ -1,3 +1,4 @@
+import '../custom/widgets/database_backup_dialog.dart';
 import 'package:flutter/material.dart';
 
 enum RecoveryDataAction { import, export }
@@ -54,8 +55,18 @@ class RecoveryDataPage extends StatefulWidget {
 
 class _RecoveryDataPageState extends State<RecoveryDataPage> {
   bool _busy = false;
+  bool _confirming = false;
   String? _message;
-  RecoveryImport? _preview;
+  @override
+  void initState() {
+    super.initState();
+    if (widget.action == RecoveryDataAction.import &&
+        widget.operations != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _run(_chooseImport);
+      });
+    }
+  }
 
   Future<String?> _password({required bool encrypting}) async {
     var password = '';
@@ -102,43 +113,27 @@ class _RecoveryDataPageState extends State<RecoveryDataPage> {
       if (mounted)
         setState(() => _message = RecoveryDataProblem.unavailable.message);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted)
+        setState(() {
+          _busy = false;
+          _confirming = false;
+        });
     }
   }
 
   Future<String> _chooseImport() async {
-    setState(() => _preview = null);
     final preview = await widget.operations!
         .chooseImport(() => _password(encrypting: false));
-    if (preview == null) return 'Import canceled.';
-    if (mounted) setState(() => _preview = preview);
-    return 'Backup verified. Review the preview before applying.';
-  }
-
-  Future<void> _apply(RecoveryImport preview) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Use this backup as the active profile?'),
-        content:
-            const Text('WebexLite will build and verify a separate profile. '
-                'Your current profile is retained as a rollback copy.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Apply backup')),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    await _run(() async {
-      await preview.apply();
-      if (mounted) setState(() => _preview = null);
-      return 'Backup installed. Close recovery and open WebexLite normally.';
-    });
+    if (preview == null || !mounted) return 'Import canceled.';
+    setState(() => _confirming = true);
+    final confirmed = await confirmBackupReplacement(context,
+        preview: preview.description,
+        description:
+            'WebexLite will verify a separate profile and keep your current profile as a rollback copy.');
+    if (!confirmed || !mounted) return 'Import canceled.';
+    setState(() => _confirming = false);
+    await preview.apply();
+    return 'Backup installed. Close recovery and open WebexLite normally.';
   }
 
   Future<String> _salvage() async {
@@ -187,30 +182,23 @@ class _RecoveryDataPageState extends State<RecoveryDataPage> {
   @override
   Widget build(BuildContext context) {
     final importing = widget.action == RecoveryDataAction.import;
-    final preview = _preview;
     return PopScope(
       canPop: !_busy,
-      child: Scaffold(
-        appBar: AppBar(title: Text(importing ? 'Import data' : 'Export data')),
-        body: ListView(
-          padding: const EdgeInsets.all(24),
+      child: AlertDialog(
+        title: Text(importing ? 'Import data' : 'Export data'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (widget.operations == null)
               const Text(
                   'Local recovery transfer is unavailable on this platform.')
             else if (importing) ...[
-              const Text(
-                  'Select a local WebexLite backup. Inspection leaves the '
-                  'active profile untouched. Applying a backup requires a second confirmation.'),
+              const Text('Choose a complete WebexLite backup.'),
               OutlinedButton(
                   onPressed: _busy ? null : () => _run(_chooseImport),
                   child: const Text('Choose local backup')),
-              if (preview != null) ...[
-                Text(preview.description),
-                FilledButton(
-                    onPressed: _busy ? null : () => _apply(preview),
-                    child: const Text('Review and apply')),
-              ],
             ] else ...[
               if (widget.operations!.supportsLogicalExport)
                 FilledButton(
@@ -229,10 +217,16 @@ class _RecoveryDataPageState extends State<RecoveryDataPage> {
                   onPressed: _busy ? null : () => _run(_protect),
                   child: const Text('Encrypt an existing backup ZIP')),
             ],
-            if (_busy) const LinearProgressIndicator(),
+            if (_busy && !_confirming) const LinearProgressIndicator(),
             if (_message != null) Text(_message!),
           ],
         ),
+        actions: [
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
       ),
     );
   }

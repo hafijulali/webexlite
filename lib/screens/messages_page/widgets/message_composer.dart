@@ -23,12 +23,14 @@ class MessageComposer extends StatefulWidget {
   final String? parentId;
   final VoidCallback? onSent;
   final VoidCallback? onCancelReply;
+  final Widget? leadingAction;
   const MessageComposer(
       {super.key,
       required this.roomId,
       this.roomTitle,
       this.parentId,
       this.onCancelReply,
+      this.leadingAction,
       this.onSent});
   @override
   State<MessageComposer> createState() => _MessageComposerState();
@@ -454,6 +456,7 @@ class _MessageComposerState extends State<MessageComposer> {
                       TextButton(onPressed: _send, child: const Text('Retry')),
                     ])),
               Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                if (widget.leadingAction case final action?) action,
                 Expanded(
                     child: TextField(
                   key: const ValueKey('message-draft'),

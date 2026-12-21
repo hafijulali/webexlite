@@ -10,7 +10,31 @@ import '../../core/services/database_backup_app.dart';
 import '../../core/services/database_backup_export.dart';
 import '../../init.dart' as app;
 
-enum DatabaseBackupAction { export, import, exportJson }
+enum DatabaseBackupAction { export, import, exportJson, chooseExport }
+
+Future<bool> confirmBackupReplacement(
+  BuildContext context, {
+  required String description,
+  String? preview,
+}) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('Replace local data?'),
+        content:
+            Text(preview == null ? description : '$preview\n\n$description'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Apply backup')),
+        ],
+      ),
+    ) ??
+    false;
 
 Future<void> showDatabaseBackupDialog(BuildContext context,
         {DatabaseBackupOperations? operations,
@@ -40,6 +64,7 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
   static const _importUnavailable =
       'Import is temporarily unavailable. Try again when the database is ready.';
   bool _busy = false;
+  bool _confirming = false;
   String? _message;
   FilePicker get _picker => widget.picker ?? FilePicker.platform;
   bool get _jsonExport =>
@@ -48,7 +73,8 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
   @override
   void initState() {
     super.initState();
-    if (widget.initialAction != null) {
+    if (widget.initialAction != null &&
+        widget.initialAction != DatabaseBackupAction.chooseExport) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _run(widget.initialAction!);
       });
@@ -88,10 +114,11 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
         final stamp =
             DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
         final path = await _picker.saveFile(
-            dialogTitle: _jsonExport
+            dialogTitle: action == DatabaseBackupAction.exportJson
                 ? 'Save WebexLite JSON export'
                 : 'Save WebexLite backup',
-            fileName: 'webexlite-${_jsonExport ? 'json' : 'backup'}-$stamp.zip',
+            fileName:
+                'webexlite-${action == DatabaseBackupAction.exportJson ? 'json' : 'backup'}-$stamp.zip',
             type: FileType.custom,
             allowedExtensions: ['zip'],
             bytes: bytes);
@@ -135,6 +162,12 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
         }
         final snapshot = widget.operations.inspectBackup(bytes);
         if (!mounted || !widget.operations.canImport) return;
+        setState(() => _confirming = true);
+        final confirmed = await confirmBackupReplacement(context,
+            description:
+                'This backup replaces local data, including account settings and drafts.');
+        if (!confirmed || !mounted || !widget.operations.canImport) return;
+        setState(() => _confirming = false);
         restoring = true;
         await widget.operations.restoreBackup(snapshot);
         if (mounted) setState(() => _message = 'Database restored.');
@@ -156,52 +189,68 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
                 : 'Could not read the selected file. Try selecting it again.');
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted)
+        setState(() {
+          _busy = false;
+          _confirming = false;
+        });
     }
   }
+
+  bool get _canShowImport =>
+      widget.initialAction == null ||
+      widget.initialAction == DatabaseBackupAction.import;
+  bool get _canShowExport =>
+      widget.initialAction != DatabaseBackupAction.import &&
+      !app.databaseRestoreNeedsRecovery;
 
   @override
   Widget build(BuildContext context) => PopScope(
       canPop: !_busy,
       child: AlertDialog(
-          title: Text(
-              _jsonExport ? 'Export databases to JSON' : 'Database backup'),
+          title: Text(switch (widget.initialAction) {
+            DatabaseBackupAction.import => 'Import database',
+            null => 'Database backup',
+            _ => 'Export database',
+          }),
           content: SizedBox(
               width: 400,
               child: SingleChildScrollView(
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Text(app.databaseRestoreNeedsRecovery
-                    ? 'Import a complete backup to recover the app.'
-                    : _jsonExport
-                        ? 'Save all app databases as JSON files in one ZIP.'
-                        : 'Export or restore your saved app databases.'),
-                const SizedBox(height: 20),
-                if (!app.databaseRestoreNeedsRecovery) ...[
+                if (_canShowExport && !_jsonExport) ...[
                   FilledButton.icon(
                       onPressed: _busy
                           ? null
-                          : () => _run(_jsonExport
-                              ? DatabaseBackupAction.exportJson
-                              : DatabaseBackupAction.export),
+                          : () => _run(DatabaseBackupAction.export),
                       icon: const Icon(Icons.upload_file_outlined),
-                      label:
-                          Text(_jsonExport ? 'Export JSON ZIP' : 'Export ZIP')),
+                      label: const Text('Export ZIP')),
                   const SizedBox(height: 12),
                 ],
-                if (!_jsonExport)
+                if (_canShowExport &&
+                    (_jsonExport ||
+                        widget.initialAction ==
+                            DatabaseBackupAction.chooseExport))
+                  OutlinedButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _run(DatabaseBackupAction.exportJson),
+                    icon: const Icon(Icons.data_object),
+                    label: const Text('Export JSON ZIP'),
+                  ),
+                if (_canShowImport)
                   OutlinedButton.icon(
                       onPressed: _busy || !widget.operations.canImport
                           ? null
                           : () => _run(DatabaseBackupAction.import),
                       icon: const Icon(Icons.file_download_outlined),
                       label: const Text('Import ZIP')),
-                if (!_jsonExport &&
+                if (_canShowImport &&
                     !widget.operations.canImport &&
                     _message != _importUnavailable)
                   const Padding(
                       padding: EdgeInsets.only(top: 12),
                       child: Text(_importUnavailable)),
-                if (_busy)
+                if (_busy && !_confirming)
                   const Padding(
                       padding: EdgeInsets.only(top: 16),
                       child: LinearProgressIndicator()),

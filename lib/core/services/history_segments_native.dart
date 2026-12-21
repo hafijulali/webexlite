@@ -55,7 +55,7 @@ class _NativeHistory implements SegmentedHistoryBox {
   static final _revisions = Random.secure();
   static final _validRevision = RegExp(r'^[A-Za-z0-9_-]{24}$');
   static final _allowedName = RegExp(
-      r'^(acct_[a-f0-9]{32}_)?(rooms|messages|people|calls|meetings|search|webexlite)$');
+      r'^(acct_[a-f0-9]{32}_)?(rooms|messages|people|calls|meetings|teams|search|webexlite)$');
 
   /// Hive's registry is keyed by box name, including across different paths.
   /// Serialize same-named namespaces even when an isolated fixture relocates it.

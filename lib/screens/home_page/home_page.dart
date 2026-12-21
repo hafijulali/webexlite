@@ -1,3 +1,5 @@
+import '../../custom/widgets/workspace_list.dart';
+import '../../core/services/teams_cache.dart';
 import '../../core/services/history_snapshot_pages.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -48,7 +50,7 @@ class _HomePageState extends State<HomePage> {
   Message? _initialMessage;
   int _messageSelection = 0;
   late int _index;
-  bool _favoritesOnly = false;
+  bool _favoritesOnly = true;
   bool _unreadOnly = false;
   String? _sectionId;
   int _sectionGeneration = currentAccountGeneration;
@@ -428,39 +430,23 @@ class _HomePageState extends State<HomePage> {
       _sectionStore = accountPreferencesDatabase;
       _sectionId = null;
       _unreadOnly = false;
-      _favoritesOnly = false;
+      _favoritesOnly = true;
     }
     final scheme = Theme.of(context).colorScheme;
     return ColoredBox(
       color: scheme.surfaceContainerLow,
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 8, 12),
-          child: Row(children: [
-            Expanded(
-                child: Text('Messages',
-                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -.6,
-                        ))),
+        WorkspaceListHeader(
+          title: 'Messages',
+          refreshLabel: 'Refresh spaces',
+          onRefresh: _refresh,
+          actions: [
             IconButton(
-                tooltip: 'Refresh spaces',
-                onPressed: _refresh,
-                icon: const Icon(Icons.refresh_rounded, size: 20)),
-            PopupMenuButton<String>(
-              tooltip: 'Workspace options',
-              icon: const Icon(Icons.more_horiz),
-              onSelected: _openWorkspaceRoute,
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                    value: Constants().favoritesPageRoute,
-                    child: const Text('Favorites')),
-                PopupMenuItem(
-                    value: Constants().settingsPageRoute,
-                    child: const Text('Settings')),
-              ],
-            ),
-          ]),
+                tooltip: 'Settings',
+                onPressed: () =>
+                    _openWorkspaceRoute(Constants().settingsPageRoute),
+                icon: const Icon(Icons.settings_outlined)),
+          ],
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -902,11 +888,21 @@ class _HomePageState extends State<HomePage> {
                         else
                           const SizedBox.shrink(),
                         if (_visited.contains(2))
-                          _secondary(
-                              'Meetings',
-                              MeetingsPage(
-                                  visible: _index == 2,
-                                  onGoToFirstPage: () => _navigate(0)))
+                          ColoredBox(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerLow,
+                            child: Column(children: [
+                              WorkspaceListHeader(
+                                  title: 'Meetings',
+                                  refreshLabel: 'Refresh meetings',
+                                  onRefresh: _refresh),
+                              Expanded(
+                                  child: MeetingsPage(
+                                      visible: _index == 2,
+                                      onGoToFirstPage: () => _navigate(0))),
+                            ]),
+                          )
                         else
                           const SizedBox.shrink(),
                         if (_visited.contains(3))
@@ -947,6 +943,11 @@ class _HomePageState extends State<HomePage> {
     final api = context.watch<WebexApis?>();
     return TeamsPage(
       key: ValueKey((api, currentAccountGeneration)),
+      cache: teamsHistory == null ? null : TeamsCache(teamsHistory!),
+      cacheTtl: Duration(
+          minutes: settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey,
+                  defaultValue: 60) as int? ??
+              60),
       reader: switch (api) {
         WebexTeamsReader reader => reader,
         _ => null,

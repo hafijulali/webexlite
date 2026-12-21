@@ -1,3 +1,4 @@
+import 'settings_choice_tile.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -95,12 +96,14 @@ class _ChatNotificationSettingsState extends State<ChatNotificationSettings> {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
         listenable: widget.preferences,
-        builder: (context, _) => ListTile(
-          leading: const Icon(Icons.notifications_outlined),
-          title: const Text('Chat notifications'),
-          subtitle: const Text(
-              'Default for this account. Room choices take precedence.'),
-          trailing: DropdownButton<bool>(
+        builder: (context, _) => SettingsChoiceTile(
+          icon: Icons.notifications_outlined,
+          title: 'Chat notifications',
+          description:
+              'Default for this account. Room choices take precedence.',
+          controlWidth: 200,
+          control: DropdownButton<bool>(
+            isExpanded: true,
             key: const ValueKey('chat-notifications-global'),
             value: _accountId == null
                 ? null

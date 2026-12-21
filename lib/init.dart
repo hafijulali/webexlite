@@ -55,7 +55,6 @@ import 'screens/messages_page/messages_page.dart';
 import 'screens/messages_page/send_messages_page.dart';
 import 'screens/rooms_page/rooms_page.dart';
 import 'screens/settings_page/settings_page.dart';
-import 'screens/favorites_page/favorites_page.dart';
 
 final ValueNotifier<String> appThemeNotifier =
     ValueNotifier<String>('System Theme');
@@ -218,6 +217,7 @@ UnreadRoomSnapshots? get accountUnreadSnapshots {
 
 HistoryCache? get messagesHistory => _historyFor('messages', messagesDatabase);
 HistoryCache? get callsHistory => _historyFor('calls', callsDatabase);
+HistoryCache? get teamsHistory => _historyCaches[AccountStorage.teamsCacheName];
 HistoryCache? get meetingsHistory => _historyFor('meetings', meetingsDatabase);
 HistoryCache? get deferredPeopleCache => _historyCaches['people'];
 HistoryCache? get deferredSearchCache => _historyCaches['search'];
@@ -295,6 +295,7 @@ void _bindHistory(HistoryStorage? storage, String? uid) {
           for (final logical in {
             ...AccountStorage.deferredNames,
             AccountStorage.roomsInboxName,
+            if (uid != null) AccountStorage.teamsCacheName,
           })
             logical: storage.scope(
                 uid == null ? logical : AccountStorage.namespace(uid, logical),
@@ -530,7 +531,6 @@ int currentPageIndex = settingsDatabase?.get(
   defaultValue: 0,
 );
 String currentPath = Constants().currentPageRoute;
-String appVersion = '';
 bool useMaterial3 = settingsDatabase?.get(
   Constants().material3SettingsKey,
   defaultValue: true,
@@ -552,7 +552,6 @@ Map<String, WidgetBuilder> routes = <String, WidgetBuilder>{
   Constants().homePageRoute: (_) => const HomePage(),
   Constants().settingsPageRoute: (_) => const SettingsPage(),
   Constants().loginPageRoute: (_) => LoginPage(),
-  Constants().favoritesPageRoute: (_) => const FavoritesPage(),
 };
 
 Map<String, WidgetBuilder> tabs = <String, WidgetBuilder>{

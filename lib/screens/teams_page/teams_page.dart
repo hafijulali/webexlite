@@ -1,3 +1,4 @@
+import '../../custom/widgets/workspace_list.dart';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
@@ -6,11 +7,18 @@ import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
     show Team;
 
 import '../../core/services/webex_rest_transport.dart';
+import '../../core/services/teams_cache.dart';
 
 class TeamsPage extends StatefulWidget {
-  const TeamsPage({super.key, required this.reader});
+  const TeamsPage(
+      {super.key,
+      required this.reader,
+      this.cache,
+      this.cacheTtl = const Duration(hours: 1)});
 
   final WebexTeamsReader? reader;
+  final TeamsCache? cache;
+  final Duration cacheTtl;
 
   @override
   State<TeamsPage> createState() => _TeamsPageState();
@@ -26,7 +34,7 @@ class _TeamsPageState extends State<TeamsPage> {
   @override
   void initState() {
     super.initState();
-    if (widget.reader != null) unawaited(_refresh());
+    if (widget.reader != null) unawaited(_refresh(initial: true));
   }
 
   @override
@@ -36,33 +44,56 @@ class _TeamsPageState extends State<TeamsPage> {
     super.dispose();
   }
 
-  Future<void> _refresh() => _pending ??= _load(widget.reader!);
+  Future<void> _refresh({bool initial = false}) => _pending ??=
+      Future.microtask(() => _load(widget.reader!, initial: initial));
 
-  Future<void> _load(WebexTeamsReader reader) async {
+  Future<void> _load(WebexTeamsReader reader, {required bool initial}) async {
+    if (!mounted) return;
     final cancel = CancelToken();
+    final cache = widget.cache;
+    bool current() =>
+        mounted &&
+        !cancel.isCancelled &&
+        identical(widget.reader, reader) &&
+        identical(widget.cache?.history, cache?.history);
     setState(() {
       _cancel = cancel;
       _failed = false;
     });
-    List<Team>? teams;
     try {
-      teams = await Future.sync(() => reader.listTeams(cancelToken: cancel));
+      if (!current()) return;
+      if (initial && cache != null) {
+        final saved = await cache.read().catchError((Object _) => null);
+        if (!current()) return;
+        if (saved != null) {
+          setState(() => _teams = saved.teams);
+          final age = DateTime.now().millisecondsSinceEpoch - saved.fetchedAt;
+          if (age >= 0 && age < widget.cacheTtl.inMilliseconds) return;
+        }
+      }
+      final teams = await reader.listTeams(cancelToken: cancel);
+      if (!current()) return;
+      setState(() => _teams = teams);
+      try {
+        await cache?.write(teams, isCurrent: current);
+      } catch (_) {
+        // A bounded cache can reject a write; the live result is still valid.
+      }
     } catch (_) {
-      // Retain the last complete list and let the user retry the request.
+      if (current()) setState(() => _failed = true);
+    } finally {
+      if (current()) {
+        setState(() {
+          _pending = null;
+          _cancel = null;
+        });
+      }
     }
-    if (!mounted) return;
-    setState(() {
-      if (teams != null) _teams = teams;
-      _failed = teams == null;
-      _pending = null;
-      _cancel = null;
-    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final scheme = Theme.of(context).colorScheme;
     final teams = _teams;
     final busy = _pending != null;
     return ColoredBox(
@@ -70,26 +101,10 @@ class _TeamsPageState extends State<TeamsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 8, 12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Teams',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -.6,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Refresh teams',
-                  onPressed: busy || widget.reader == null ? null : _refresh,
-                  icon: const Icon(Icons.refresh_rounded, size: 20),
-                ),
-              ],
-            ),
+          WorkspaceListHeader(
+            title: 'Teams',
+            refreshLabel: 'Refresh teams',
+            onRefresh: busy || widget.reader == null ? null : _refresh,
           ),
           if (teams != null && teams.isNotEmpty)
             Padding(
@@ -100,7 +115,7 @@ class _TeamsPageState extends State<TeamsPage> {
                   controller: _search,
                   onChanged: (_) => setState(() {}),
                   textAlignVertical: TextAlignVertical.center,
-                  style: theme.textTheme.bodyMedium,
+                  style: Theme.of(context).textTheme.bodyMedium,
                   decoration: InputDecoration(
                     hintText: 'Find a team',
                     prefixIcon: const Icon(Icons.search, size: 20),
@@ -197,60 +212,11 @@ class _TeamsPageState extends State<TeamsPage> {
     return name.isEmpty ? 'Unnamed team' : name;
   }
 
-  Widget _teamRow(BuildContext context, Team team) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final name = _name(team);
-    final description = team.description?.trim() ?? '';
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-      child: Row(
-        children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            alignment: Alignment.center,
-            child: Icon(Icons.groups_outlined, color: scheme.primary, size: 22),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Tooltip(
-              message: description.isEmpty ? name : '$name\n$description',
-              excludeFromSemantics: true,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (description.isNotEmpty) ...[
-                    const SizedBox(height: 5),
-                    Text(
-                      description,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget _teamRow(BuildContext context, Team team) => WorkspaceListRow(
+        icon: Icons.groups_outlined,
+        title: _name(team),
+        subtitle: team.description?.trim() ?? '',
+      );
 
   Widget _empty(String? message) => CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),

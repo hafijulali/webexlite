@@ -1,3 +1,4 @@
+import '../../custom/widgets/workspace_list.dart';
 import '../../core/services/history_snapshot_pages.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -130,67 +131,37 @@ class _MeetingsPageState extends State<MeetingsPage> {
       builder: (context, state) {
         if (state is MeetingsLoading || state is MeetingsInitial) {
           return const Center(
-            child: SizedBox(
-              width: 30,
-              height: 30,
-              child: CircularProgressIndicator(),
+            child: SizedBox.square(
+              dimension: 28,
+              child: CircularProgressIndicator(
+                  strokeWidth: 2, semanticsLabel: 'Loading meetings'),
             ),
           );
         } else if (state is MeetingsError) {
           return _scrollablePlaceholder(
-              child: Center(
-            child: Card(
-              margin: const EdgeInsets.all(32),
+            child: Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.error_outline,
-                        color: Colors.red,
-                        size: 32,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Error Loading Meetings',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      state.error,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurface
-                                .withValues(alpha: 0.7),
-                          ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                    ElevatedButton.icon(
-                      onPressed: _refresh,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Retry'),
-                    ),
-                  ],
-                ),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.error_outline,
+                      size: 32, color: Theme.of(context).colorScheme.error),
+                  const SizedBox(height: 14),
+                  Semantics(
+                      liveRegion: true,
+                      child: Text(state.error,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.titleMedium)),
+                  TextButton(onPressed: _refresh, child: const Text('Retry')),
+                ]),
               ),
             ),
-          ));
+          );
         } else if (state is MeetingsLoaded) {
           return LayoutBuilder(
               builder: (context, constraints) => Column(children: [
-                    if (state.isRefreshing) const LinearProgressIndicator(),
+                    if (state.isRefreshing)
+                      const LinearProgressIndicator(
+                          semanticsLabel: 'Refreshing meetings'),
                     if (state.isStale || state.refreshError != null)
                       ConstrainedBox(
                           constraints: BoxConstraints(
@@ -226,67 +197,25 @@ class _MeetingsPageState extends State<MeetingsPage> {
                           !state.hasMore &&
                           state.isCurrentQuery) {
                         return _scrollablePlaceholder(
-                            child: Stack(children: [
-                          Center(
-                            child: Card(
-                              margin: const EdgeInsets.all(32),
-                              child: InkWell(
-                                onTap: widget.onGoToFirstPage,
-                                borderRadius: BorderRadius.circular(12),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(32),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        padding: const EdgeInsets.all(12),
-                                        decoration: BoxDecoration(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .primary
-                                              .withValues(alpha: 0.1),
-                                          borderRadius:
-                                              BorderRadius.circular(12),
-                                        ),
-                                        child: Icon(
-                                          Icons.event_busy,
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .primary,
-                                          size: 32,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 16),
-                                      Text(
-                                        'No Meetings',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .titleMedium
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Text(
-                                        'No meetings found.\nClick here to open a room.',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodyMedium
-                                            ?.copyWith(
-                                              color: Theme.of(context)
-                                                  .colorScheme
-                                                  .onSurface
-                                                  .withValues(alpha: 0.7),
-                                            ),
-                                        textAlign: TextAlign.center,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ]));
+                          child: Center(
+                              child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.event_busy,
+                                  size: 32,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant),
+                              const SizedBox(height: 14),
+                              Text('No Meetings',
+                                  style:
+                                      Theme.of(context).textTheme.titleMedium),
+                              TextButton(
+                                  onPressed: widget.onGoToFirstPage,
+                                  child: const Text('Open Chats')),
+                            ],
+                          )),
+                        );
                       }
 
                       return Column(
@@ -401,11 +330,10 @@ class _MeetingsPageState extends State<MeetingsPage> {
                                       children: [
                                         Icon(
                                           Icons.event_available,
-                                          size: 48,
+                                          size: 32,
                                           color: Theme.of(context)
                                               .colorScheme
-                                              .onSurface
-                                              .withValues(alpha: 0.4),
+                                              .onSurfaceVariant,
                                         ),
                                         const SizedBox(height: 16),
                                         Text(
@@ -419,23 +347,6 @@ class _MeetingsPageState extends State<MeetingsPage> {
                                           style: Theme.of(context)
                                               .textTheme
                                               .titleMedium,
-                                        ),
-                                        const SizedBox(height: 8),
-                                        Text(
-                                          state.hasMore
-                                              ? 'More pages are available.'
-                                              : _showAllMeetings
-                                                  ? 'Click to open a room'
-                                                  : 'Tap "Show All" to see all meetings',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodyMedium
-                                              ?.copyWith(
-                                                color: Theme.of(context)
-                                                    .colorScheme
-                                                    .onSurface
-                                                    .withValues(alpha: 0.6),
-                                              ),
                                         ),
                                       ],
                                     ),
@@ -451,107 +362,35 @@ class _MeetingsPageState extends State<MeetingsPage> {
                                     isLoadingMore: state.isLoadingMore,
                                     onLoadMore:
                                         widget.visible ? _loadMore : null,
-                                    onTap: (meeting) {
-                                      Navigator.push(
+                                    padding:
+                                        const EdgeInsets.fromLTRB(8, 0, 8, 16),
+                                    itemBuilder: (meeting) => WorkspaceListRow(
+                                      icon: Icons.video_call,
+                                      title: meeting.title,
+                                      subtitle: formatDateRange(
+                                          meeting.start, meeting.end),
+                                      highlighted:
+                                          todayMeetings.contains(meeting),
+                                      onTap: () => Navigator.push(
                                         context,
                                         MaterialPageRoute(
-                                          builder: (context) => MeetingInfoPage(
+                                          builder: (_) => MeetingInfoPage(
                                               meetingId: meeting.id),
                                         ),
-                                      );
-                                    },
-                                    onLongPress: (meeting) async {
-                                      await Clipboard.setData(
-                                          ClipboardData(text: meeting.title));
-                                      if (context.mounted) {
-                                        ScaffoldMessenger.of(context)
-                                            .showSnackBar(
-                                          const SnackBar(
-                                              content:
-                                                  Text('Copied to clipboard')),
-                                        );
-                                      }
-                                    },
-                                    itemBuilder: (meeting) {
-                                      final timeString = formatDateRange(
-                                          meeting.start, meeting.end);
-                                      final isToday =
-                                          todayMeetings.contains(meeting);
-
-                                      return Row(
-                                        children: [
-                                          Container(
-                                            padding: const EdgeInsets.all(10),
-                                            decoration: BoxDecoration(
-                                              color: isToday
-                                                  ? Theme.of(context)
-                                                      .colorScheme
-                                                      .primary
-                                                      .withValues(alpha: 0.1)
-                                                  : Theme.of(context)
-                                                      .colorScheme
-                                                      .surfaceContainerHighest,
-                                              borderRadius:
-                                                  BorderRadius.circular(10),
-                                            ),
-                                            child: Icon(
-                                              Icons.video_call,
-                                              color: isToday
-                                                  ? Theme.of(context)
-                                                      .colorScheme
-                                                      .primary
-                                                  : Theme.of(context)
-                                                      .colorScheme
-                                                      .onSurfaceVariant,
-                                              size: 24,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 16),
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  meeting.title,
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .titleMedium
-                                                      ?.copyWith(
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                      ),
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                                const SizedBox(height: 4),
-                                                Text(
-                                                  timeString,
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .bodySmall
-                                                      ?.copyWith(
-                                                        color: Theme.of(context)
-                                                            .colorScheme
-                                                            .onSurface
-                                                            .withValues(
-                                                                alpha: 0.6),
-                                                      ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          Icon(
-                                            Icons.chevron_right,
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .onSurface
-                                                .withValues(alpha: 0.4),
-                                          ),
-                                        ],
-                                      );
-                                    },
+                                      ),
+                                      onLongPress: () async {
+                                        await Clipboard.setData(
+                                            ClipboardData(text: meeting.title));
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            const SnackBar(
+                                                content: Text(
+                                                    'Copied to clipboard')),
+                                          );
+                                        }
+                                      },
+                                    ),
                                   ),
                           ),
                           if (state.paginationError != null)
@@ -576,7 +415,10 @@ class _MeetingsPageState extends State<MeetingsPage> {
     );
     return TickerMode(
       enabled: widget.visible,
-      child: RefreshIndicator(onRefresh: _refresh, child: content),
+      child: ColoredBox(
+        color: Theme.of(context).colorScheme.surfaceContainerLow,
+        child: RefreshIndicator(onRefresh: _refresh, child: content),
+      ),
     );
   }
 

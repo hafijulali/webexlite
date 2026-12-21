@@ -3,6 +3,7 @@ import 'package:packer/packer.dart';
 
 import '../../../core/constants/constants.dart';
 import '../../../init.dart';
+import '../settings_choice_tile.dart';
 
 class _ThemeOption {
   final String name;
@@ -53,38 +54,36 @@ Widget _buildThemeTile(_ThemeOption option) {
   );
 }
 
-ListTile appTheme(BuildContext context) {
+Widget appTheme(BuildContext context) {
   final themeOptions = _getThemeOptions();
 
-  return ListTile(
-    leading: const Icon(Icons.font_download_outlined),
-    title: const Text('App Theme'),
-    subtitle: const Text('Follow your device or choose a color theme'),
-    trailing: SizedBox(
-      width: 160,
-      child: ValueListenableBuilder<String>(
-        valueListenable: appThemeNotifier,
-        builder: (context, currentTheme, _) {
-          return DropdownButton<dynamic>(
-            value: themeOptions.any((option) => option.name == currentTheme)
-                ? currentTheme
-                : Constants().systemTheme,
-            underline: const SizedBox(),
-            isExpanded: true,
-            items: themeOptions.map((option) {
-              return DropdownMenuItem<dynamic>(
-                value: option.name,
-                child: _buildThemeTile(option),
-              );
-            }).toList(),
-            onChanged: (value) {
-              logger?.debug("app theme changed to $value", source: 'AppTheme');
-              appThemeNotifier.value = value;
-              settingsDatabase?.put(Constants().appThemeSettingsKey, value);
-            },
-          );
-        },
-      ),
+  return SettingsChoiceTile(
+    icon: Icons.palette_outlined,
+    title: 'App theme',
+    description: 'Follow your device or choose a color theme',
+    controlWidth: 160,
+    control: ValueListenableBuilder<String>(
+      valueListenable: appThemeNotifier,
+      builder: (context, currentTheme, _) {
+        return DropdownButton<dynamic>(
+          value: themeOptions.any((option) => option.name == currentTheme)
+              ? currentTheme
+              : Constants().systemTheme,
+          underline: const SizedBox(),
+          isExpanded: true,
+          items: themeOptions.map((option) {
+            return DropdownMenuItem<dynamic>(
+              value: option.name,
+              child: _buildThemeTile(option),
+            );
+          }).toList(),
+          onChanged: (value) {
+            logger?.debug("app theme changed to $value", source: 'AppTheme');
+            appThemeNotifier.value = value;
+            settingsDatabase?.put(Constants().appThemeSettingsKey, value);
+          },
+        );
+      },
     ),
   );
 }

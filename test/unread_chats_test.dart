@@ -356,13 +356,7 @@ void main() {
       api.response = () async => throw StateError('offline');
       await conversation(tester);
       await tester.pumpAndSettle();
-      if (width < 600) {
-        await tester.tap(find.byTooltip('Conversation options'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Unread messages'));
-      } else {
-        await tester.tap(find.byTooltip('Unread messages'));
-      }
+      await tester.tap(find.byTooltip('Unread messages'));
       await tester.pumpAndSettle();
 
       final firstRow = find.widgetWithText(ListTile, 'Message 2');

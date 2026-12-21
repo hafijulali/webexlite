@@ -90,7 +90,7 @@ void main() {
   }
 
   testWidgets(
-      'mobile uses Teams as the fourth tab and keeps Settings in the menu',
+      'mobile uses Teams as the fourth tab and keeps direct access to Settings',
       (tester) async {
     await mount(tester, 390);
     final nav = tester.widget<NavigationBar>(find.byType(NavigationBar));
@@ -113,9 +113,14 @@ void main() {
 
     await tester.tap(find.text('Messages'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Workspace options'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Settings'));
+    expect(find.byTooltip('Workspace options'), findsNothing);
+    expect(app.routes.containsKey('/FavoritesPage'), isFalse);
+    expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Favorites'))
+            .selected,
+        isTrue);
+    await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('Settings destination'), findsOneWidget);
   });

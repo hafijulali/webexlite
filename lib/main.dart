@@ -205,9 +205,10 @@ class ReadOnlyStartupRecoveryApp extends StatelessWidget {
 
 void _openRecoveryData(BuildContext context, RecoveryDataAction action,
     RecoveryDataOperations? operations) {
-  Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) =>
-          RecoveryDataPage(action: action, operations: operations)));
+  showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => RecoveryDataPage(action: action, operations: operations));
 }
 
 Future<void> _enterDataRecovery(
@@ -404,25 +405,6 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
 Future<void> _showStartupBackup(BuildContext context,
     DatabaseBackupOperations operations, DatabaseBackupAction action) async {
-  if (action == DatabaseBackupAction.import) {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Import a WebexLite backup?'),
-        content: const Text('Import replaces local data with the selected '
-            'backup, including account settings and drafts.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Choose backup')),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted) return;
-  }
   await showDatabaseBackupDialog(context,
       operations: operations, initialAction: action);
 }
