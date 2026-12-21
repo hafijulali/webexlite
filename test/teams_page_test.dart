@@ -163,6 +163,32 @@ void main() {
     expect(api.requests, hasLength(3));
   });
 
+  testWidgets('Teams search filters membership locally and clears on demand',
+      (tester) async {
+    await mount(tester, 390);
+    await openTeams(tester);
+    api.requests.single.complete([
+      _team('eng', 'Engineering', description: 'Builds tools'),
+      _team('ops', 'Operations', description: 'Keeps systems running'),
+    ]);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), '  TOOLS ');
+    await tester.pumpAndSettle();
+    expect(find.text('Engineering'), findsOneWidget);
+    expect(find.text('Operations'), findsNothing);
+
+    await tester.enterText(find.byType(TextField), 'no match');
+    await tester.pumpAndSettle();
+    expect(find.text('No teams match your search.'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+    expect(find.text('Engineering'), findsOneWidget);
+    expect(find.text('Operations'), findsOneWidget);
+    expect(api.requests, hasLength(1));
+  });
+
   testWidgets('account change cancels old load and ignores a delayed response',
       (tester) async {
     await mount(tester, 390);
