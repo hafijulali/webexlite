@@ -1,7 +1,16 @@
 import 'package:dio/dio.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
-    show Team, TeamCollectionResponse;
+    show
+        ListMessage,
+        ListMessageCollectionResponse,
+        ListRoomsSortByParameter,
+        Person,
+        PersonCollectionResponse,
+        Room,
+        RoomCollectionResponse,
+        Team,
+        TeamCollectionResponse;
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
@@ -48,8 +57,16 @@ abstract interface class WebexTeamsReader {
   Future<List<Team>> listTeams({CancelToken? cancelToken});
 }
 
-class _OwnedRestApi extends WebexApis implements WebexTeamsReader {
-  static const _generatedTeamsRequest = 'webexlite.generatedTeamsRequest';
+typedef WebexSearchPage = ({List<Map<String, dynamic>> rows, Uri? next});
+
+abstract interface class WebexSearchReader {
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId, Uri? next, required CancelToken cancelToken});
+}
+
+class _OwnedRestApi extends WebexApis
+    implements WebexTeamsReader, WebexSearchReader {
+  static const _noRedirectRequest = 'webexlite.noRedirectRequest';
   static final _linkTarget = RegExp(r'[ \t,]*<([^>]*)>');
   static final _linkParameter = RegExp(
     r'[ \t]*;[ \t]*([^\s=;,"]+)'
@@ -73,7 +90,7 @@ class _OwnedRestApi extends WebexApis implements WebexTeamsReader {
       super.mercuryClientFactory})
       : super(customApiClient: DioApiClient(dio: _rest)) {
     _rest.interceptors.add(InterceptorsWrapper(onRequest: (request, handler) {
-      if (request.extra[_generatedTeamsRequest] == true) {
+      if (request.extra[_noRedirectRequest] == true) {
         request.followRedirects = false;
       }
       handler.next(request);
@@ -87,7 +104,7 @@ class _OwnedRestApi extends WebexApis implements WebexTeamsReader {
     final first = await messaging.getTeamsApi().listTeams(
       max: 100,
       cancelToken: cancelToken,
-      extra: const {_generatedTeamsRequest: true},
+      extra: const {_noRedirectRequest: true},
     );
     if (first.isRedirect) throw const FormatException('Redirected Teams page.');
 
@@ -100,7 +117,7 @@ class _OwnedRestApi extends WebexApis implements WebexTeamsReader {
       if (items == null) throw const FormatException('Invalid Teams response.');
       teams.addAll(items);
 
-      final url = _nextTeamLink(headers);
+      final url = _nextLink(headers);
       if (url == null) return List.unmodifiable(teams);
       final next = _teamsPageUrl.hasMatch(url) ? Uri.tryParse(url) : null;
       if (next == null || !visited.add(next)) {
@@ -123,7 +140,89 @@ class _OwnedRestApi extends WebexApis implements WebexTeamsReader {
     }
   }
 
-  static String? _nextTeamLink(Headers headers) {
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId, Uri? next, required CancelToken cancelToken}) async {
+    final messaging =
+        WebexMessagingGenerated(dio: _rest, interceptors: const []);
+    final directoryFilter = query.contains('@') ? 'email' : 'displayName';
+    final expected = Uri.parse('https://webexapis.com/v1/$resource');
+    bool valid(Uri uri) =>
+        uri.origin == expected.origin &&
+        uri.path == expected.path &&
+        uri.userInfo.isEmpty &&
+        !uri.hasFragment &&
+        (resource != 'people' ||
+            uri.queryParametersAll[directoryFilter]?.singleOrNull == query) &&
+        (resource != 'messages' ||
+            uri.queryParametersAll['roomId']?.singleOrNull == roomId);
+    const extra = {_noRedirectRequest: true};
+    final response = next != null
+        ? await (() {
+            if (!valid(next)) throw const FormatException('Invalid next page');
+            return _rest.getUri<Object>(next,
+                options: Options(followRedirects: false),
+                cancelToken: cancelToken);
+          })()
+        : await (switch (resource) {
+            'rooms' => messaging.getRoomsApi().listRooms(
+                sortBy: ListRoomsSortByParameter.id,
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            'people' => messaging.getPeopleApi().listPeople(
+                email: directoryFilter == 'email' ? query : null,
+                displayName: directoryFilter == 'displayName' ? query : null,
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            'messages' => messaging.getMessagesApi().listMessages(
+                roomId: roomId!,
+                max: 50,
+                cancelToken: cancelToken,
+                extra: extra),
+            _ => throw ArgumentError.value(resource),
+          });
+    if (response.isRedirect) throw const FormatException('Redirected search');
+    final serializers = messaging.serializers;
+    final data = response.data;
+    final rows = switch (resource) {
+      'rooms' => (data is RoomCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  RoomCollectionResponse.serializer, data))
+          ?.items
+          ?.map((Room row) => serializers.serializeWith(Room.serializer, row)),
+      'people' => (data is PersonCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  PersonCollectionResponse.serializer, data))
+          ?.items
+          ?.map((Person row) =>
+              serializers.serializeWith(Person.serializer, row)),
+      'messages' => (data is ListMessageCollectionResponse
+              ? data
+              : serializers.deserializeWith(
+                  ListMessageCollectionResponse.serializer, data))
+          ?.items
+          ?.map((ListMessage row) =>
+              serializers.serializeWith(ListMessage.serializer, row)),
+      _ => null,
+    };
+    if (rows == null) throw const FormatException('Invalid search page');
+    final link = _nextLink(response.headers);
+    final continuation =
+        link == null ? null : response.requestOptions.uri.resolve(link);
+    if (continuation != null && !valid(continuation)) {
+      throw const FormatException('Invalid next page');
+    }
+    return (
+      rows: rows.map((row) => Map<String, dynamic>.from(row as Map)).toList(),
+      next: continuation,
+    );
+  }
+
+  static String? _nextLink(Headers headers) {
     for (final field in headers['link'] ?? const <String>[]) {
       var offset = 0;
       while (offset < field.length) {

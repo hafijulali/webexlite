@@ -17,44 +17,53 @@ import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/ai_page/ai_page.dart';
+import 'package:webexlite/screens/calls_page/bloc/calls_bloc.dart';
+import 'package:webexlite/screens/calls_page/calls_page.dart';
 import 'package:webexlite/screens/home_page/home_page.dart';
 import 'package:webexlite/screens/login_page/login_gateway.dart';
+import 'package:webexlite/screens/meetings_page/bloc/meetings_bloc.dart';
+import 'package:webexlite/screens/meetings_page/meetings_page.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
 import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 import 'package:webexlite/screens/search_page/bloc/search_state.dart';
+import 'package:webexlite/screens/teams_page/teams_page.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 import 'package:webexlite/core/services/chat_sections.dart';
+import 'package:webexlite/core/services/room_inbox_cache.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
 
-class _FixtureApi extends WebexApis {
+class _FixtureApi extends WebexApis implements WebexSearchReader {
   _FixtureApi()
       : super(
             logger: _QuietFixtureLogger(),
-            customApiClient: _FixtureApiClient()) {
-    Future<Map<String, dynamic>>? response;
-    (apiClient as _FixtureApiClient).read = (url, params) async {
-      if (url == '/people') {
-        final query = (params['displayName'] ?? params['email']).toString();
-        response = search(query: query);
-        response!.ignore(); // Both concurrent fixture consumers attach below.
-      }
-      // Global search now refreshes source pages concurrently, not the SDK's
-      // blocking all-room aggregator. Keep existing navigation fixtures shared.
-      await Future<void>.delayed(Duration.zero);
-      final all =
-          url == '/messages' ? <String, dynamic>{'items': []} : await response!;
-      final type = url == '/rooms' ? 'room' : 'person';
-      return {
-        'items': (all['items'] as List)
-            .where((r) => r['type'] == type)
-            .map((r) => r['data'])
-            .toList()
-      };
-    };
+            customApiClient: _FixtureApiClient());
+
+  Future<Map<String, dynamic>>? _searchPage;
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId, Uri? next, required CancelToken cancelToken}) async {
+    if (resource == 'people') _searchPage = search(query: query);
+    if (resource == 'messages') {
+      return (rows: <Map<String, dynamic>>[], next: null);
+    }
+    await Future<void>.value();
+    final response = await _searchPage!;
+    final type = resource == 'rooms' ? 'room' : 'person';
+    return (
+      rows: (response['items'] as List)
+          .where((row) => row['type'] == type)
+          .map((row) => Map<String, dynamic>.from(row['data'] as Map))
+          .toList(),
+      next: null,
+    );
   }
+
+  bool offlineMessages = false;
   final requestedRooms = <String>[];
   final requestedMessageContexts = <String>[];
   final searchedQueries = <String>[];
@@ -106,6 +115,7 @@ class _FixtureApi extends WebexApis {
   Future<Map<String, dynamic>> getMessages(
       {int max = 10, String roomId = '', String? before, String? after}) async {
     requestedRooms.add(roomId);
+    if (offlineMessages) throw StateError('offline');
     return {
       'items': [
         {
@@ -253,6 +263,8 @@ class _MemoryCacheBox extends Fake implements Box<dynamic> {
   @override
   Iterable<dynamic> get values => _items.values;
   @override
+  bool containsKey(dynamic key) => _items.containsKey(key);
+  @override
   dynamic get(dynamic key, {dynamic defaultValue}) =>
       _items[key] ?? defaultValue;
   @override
@@ -332,6 +344,9 @@ void main() {
           providers: [
             BlocProvider<RoomsBloc>(create: (_) => _LoadedRoomsBloc(api)),
             BlocProvider<SearchBloc>(create: (_) => SearchBloc(webexApis: api)),
+            BlocProvider<CallsBloc>(create: (_) => CallsBloc(webexApis: api)),
+            BlocProvider<MeetingsBloc>(
+                create: (_) => MeetingsBloc(webexApis: api)),
           ],
           child: RepaintBoundary(
               key: const ValueKey('workspace-capture'),
@@ -343,6 +358,117 @@ void main() {
                   home: const HomePage()))),
     ));
     await tester.pump();
+  }
+
+  for (final width in [390.0, 1129.0]) {
+    testWidgets('static AI destination and tab navigation at width $width',
+        (tester) async {
+      await mount(tester, width);
+      final nav = find.byType(width < 1100 ? NavigationBar : NavigationRail);
+      Finder destination(String label) =>
+          find.descendant(of: nav, matching: find.text(label));
+      int? selectedIndex() => switch (tester.widget(nav)) {
+            NavigationBar bar => bar.selectedIndex,
+            NavigationRail rail => rail.selectedIndex,
+            _ => throw StateError('Expected workspace navigation'),
+          };
+      Future<void> select(String label, int index) async {
+        await tester.tap(destination(label));
+        await tester.pumpAndSettle();
+        expect(selectedIndex(), index);
+      }
+
+      expect(
+          find
+              .descendant(of: nav, matching: find.byType(Text))
+              .evaluate()
+              .map((element) => (element.widget as Text).data)
+              .where((label) => ['Messages', 'Calls', 'Meetings', 'Teams', 'AI']
+                  .contains(label)),
+          ['Messages', 'Calls', 'Meetings', 'Teams', 'AI']);
+      final search = find.byType(TextField).first;
+      await tester.enterText(search, 'AI navigation fixture');
+      await tester.pumpAndSettle();
+      await select('AI', 4);
+
+      final page = find.byType(AiPage);
+      Finder sampleText(String value) =>
+          find.descendant(of: page, matching: find.text(value));
+      expect(sampleText('AI'), findsOneWidget);
+      expect(sampleText('Conversation examples'), findsOneWidget);
+      expect(sampleText('Maya Design Review · Sample chat'), findsOneWidget);
+      final samples = [
+        'Catch-up',
+        'The team moved the design review to Friday.',
+        'Question',
+        'What did we decide about the launch?',
+        'Reply draft',
+        'Friday works. I’ll bring the revised draft.',
+        'Action item',
+        'Maya will share the revised draft on Thursday.',
+      ];
+      var previousY =
+          tester.getTopLeft(sampleText('Maya Design Review · Sample chat')).dy;
+      for (final sample in samples) {
+        final currentY = tester.getTopLeft(sampleText(sample)).dy;
+        expect(currentY, greaterThan(previousY));
+        previousY = currentY;
+      }
+      expect(find.descendant(of: page, matching: find.byType(InkWell)),
+          findsNothing);
+      expect(find.text('Load more'), findsNothing);
+      expect(api.searchedQueries, isEmpty);
+      expect(api.requestedRooms, isEmpty);
+
+      final folder = Platform.environment['WEBEXLITE_AI_CAPTURE_DIR'];
+      if (folder != null) {
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+            find.byKey(const ValueKey('workspace-capture')));
+        await tester.runAsync(() async {
+          final rendered = await boundary.toImage(pixelRatio: 1);
+          final bytes =
+              await rendered.toByteData(format: ui.ImageByteFormat.png);
+          await File('$folder/ai-${width.toInt()}.png')
+              .writeAsBytes(bytes!.buffer.asUint8List());
+          rendered.dispose();
+        });
+      }
+
+      await select('Teams', 3);
+      expect(find.byType(TeamsPage), findsOneWidget);
+      expect(page, findsNothing);
+      await select('AI', 4);
+      await select('Calls', 1);
+      expect(find.byType(CallsPage), findsOneWidget);
+      await select('AI', 4);
+      await select('Meetings', 2);
+      expect(find.byType(MeetingsPage), findsOneWidget);
+      await select('AI', 4);
+      await select('Messages', 0);
+      expect(page, findsNothing);
+      expect(tester.widget<TextField>(search).controller!.text,
+          'AI navigation fixture');
+
+      await tester.enterText(search, 'Search');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Load more'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Search result space'));
+      await tester.pumpAndSettle();
+      if (width < 1100) {
+        expect(nav, findsNothing);
+        await tester.tap(find.byTooltip('Back to messages'));
+        await tester.pumpAndSettle();
+        expect(selectedIndex(), 0);
+      } else {
+        await select('AI', 4);
+        await select('Messages', 0);
+        expect(tester.widget<MessagesPage>(find.byType(MessagesPage)).roomId,
+            'search-room');
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
   }
 
   for (final width in [390.0, 1200.0]) {
@@ -868,42 +994,14 @@ void main() {
     }
   });
 
-  for (final width in [390.0, 1200.0]) {
-    testWidgets('search loading panel matches field width at $width',
-        (tester) async {
-      final pending = Completer<Map<String, dynamic>>();
-      api.searchResponse = (_) => pending.future;
-      await mount(tester, width);
-      final field = find.byType(TextField).first;
-      await tester.enterText(field, 'Tess');
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      await tester.pump(const Duration(milliseconds: 200));
-      final spinner = find.byType(CircularProgressIndicator);
-      expect(spinner, findsOneWidget);
-      final list = find.byKey(const ValueKey('global-search-Tess'));
-      expect(find.descendant(of: list, matching: spinner), findsOneWidget);
-      expect(tester.getSize(list).height, 48);
-      expect(find.text('No spaces or people found'), findsNothing);
-      expect(find.text('Load more results'), findsNothing);
-      final panel =
-          find.ancestor(of: spinner, matching: find.byType(Material)).first;
-      final fieldRect = tester.getRect(field);
-      final panelRect = tester.getRect(panel);
-      expect(panelRect.width, closeTo(fieldRect.width, 1),
-          reason: 'Loading must span the complete search field width.');
-      expect(panelRect.left, closeTo(fieldRect.left, 1));
-      expect(tester.getCenter(spinner).dx, closeTo(fieldRect.center.dx, 1));
-      pending.complete({'items': <dynamic>[]});
-      await tester.pumpAndSettle();
-    });
-  }
-
   testWidgets('search still submits, selects results and clears the field',
       (tester) async {
     await mount(tester, 390);
     await tester.enterText(find.byType(TextField).first, 'Search');
     await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(api.searchedQueries, isEmpty);
+    await tester.tap(find.text('Load more'));
     await tester.pumpAndSettle();
     expect(api.searchedQueries, ['Search']);
     await tester.tap(find.text('Search result space'));
@@ -921,113 +1019,6 @@ void main() {
         isEmpty);
   });
 
-  testWidgets('global search shows local matches immediately while refreshing',
-      (tester) async {
-    await tester.runAsync(() async {
-      app.roomsDatabase = await Hive.openBox('rooms');
-      await app.roomsDatabase!.put(
-          'rooms',
-          List.generate(10,
-              (i) => {'id': 'cached-$i', 'title': 'Needle cached room $i'}));
-    });
-    final pending = Completer<Map<String, dynamic>>();
-    api.searchResponse = (_) => pending.future;
-    await mount(tester, 1440);
-    await tester.enterText(find.byType(TextField).first, 'Needle');
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    final cached = find.widgetWithText(MenuItemButton, 'Needle cached room 0');
-    final panel = find.byKey(const ValueKey('global-search-Needle'));
-    final list = find.descendant(of: panel, matching: find.byType(ListView));
-    final spinner = find.byType(CircularProgressIndicator);
-    expect(cached, findsOneWidget);
-    expect(spinner, findsOneWidget);
-    expect(find.descendant(of: panel, matching: spinner), findsOneWidget);
-    expect(spinner.hitTestable(), findsOneWidget);
-    expect(tester.getTopLeft(spinner).dy,
-        greaterThanOrEqualTo(tester.getBottomLeft(cached).dy));
-    final footerCenter = tester.getCenter(spinner);
-    final position = tester
-        .state<ScrollableState>(
-            find.descendant(of: list, matching: find.byType(Scrollable)))
-        .position;
-    final cachedRows = find.textContaining('Needle cached room');
-    await tester.drag(list, const Offset(0, -96));
-    await tester.pump();
-    expect(position.pixels, greaterThan(0));
-    expect(spinner.hitTestable(), findsOneWidget);
-    expect(tester.getCenter(spinner), footerCenter);
-    expect(find.text('Load more results'), findsNothing);
-    expect(api.searchedQueries, isEmpty);
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(cachedRows, findsWidgets);
-    expect(spinner, findsOneWidget);
-    pending.complete({'items': []});
-    await tester.pumpAndSettle();
-    expect(cachedRows, findsWidgets);
-    expect(spinner, findsNothing);
-  });
-
-  testWidgets('macOS mouse Load more keeps global search open and query intact',
-      (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    await tester.runAsync(() async {
-      app.roomsDatabase = await Hive.openBox('rooms');
-      await app.roomsDatabase!.put(
-          'rooms',
-          List.generate(
-              25, (i) => {'id': 'cached-$i', 'title': 'Needle cached $i'}));
-    });
-    await mount(tester, 1440);
-    final field = find.byType(TextField).first;
-    await tester.enterText(field, 'Needle');
-    await tester.pumpAndSettle();
-    final bloc = tester.element(find.byType(HomePage)).read<SearchBloc>();
-    expect((bloc.state as SearchLoaded).results, hasLength(10));
-    final list = find.byKey(const ValueKey('global-search-Needle'));
-    final position = tester
-        .state<ScrollableState>(
-            find.descendant(of: list, matching: find.byType(Scrollable)))
-        .position;
-    // Expose the footer without a ScrollUpdateNotification: the separate drag
-    // regression covers automatic paging; this one must exercise the button.
-    position.correctPixels(position.maxScrollExtent);
-    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
-    position.notifyListeners();
-    await tester.pump();
-    expect((bloc.state as SearchLoaded).results, hasLength(10),
-        reason: 'Revealing the button must not pre-load its next batch.');
-    final button = find.widgetWithText(TextButton, 'Load more results');
-    expect(button.hitTestable(), findsOneWidget);
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    addTearDown(mouse.removePointer);
-    await mouse.addPointer(location: tester.getCenter(button));
-    await mouse.down(tester.getCenter(button));
-    await mouse.up();
-    await tester.pumpAndSettle();
-    expect((bloc.state as SearchLoaded).results.length, greaterThan(10),
-        reason: 'The mouse click must reveal the next buffered results.');
-    expect(list, findsOneWidget,
-        reason: 'Pagination must not dismiss the search overlay.');
-    expect(tester.widget<TextField>(field).controller!.text, 'Needle');
-    expect(tester.widget<TextField>(field).focusNode!.hasFocus, isFalse,
-        reason: 'Publishing a page must not steal focus back from the menu.');
-    await mouse.down(tester.getCenter(find.text('Messages').first));
-    await mouse.up();
-    // A result publication queued during dismissal must not reopen the menu.
-    bloc.add(const LoadMoreSearchResults());
-    await tester.pumpAndSettle();
-    expect(list, findsNothing,
-        reason: 'Clicking outside must still dismiss the overlay.');
-    bloc.add(const LoadMoreSearchResults());
-    await tester.pumpAndSettle();
-    expect(list, findsNothing,
-        reason: 'A later result emission must not reopen a dismissed overlay.');
-    expect(tester.widget<TextField>(field).controller!.text, 'Needle');
-    expect(tester.takeException(), isNull);
-  });
-
   testWidgets('global search scroll reveals the next buffered local matches',
       (tester) async {
     await tester.runAsync(() async {
@@ -1042,91 +1033,103 @@ void main() {
     await tester.pumpAndSettle();
     final bloc = tester.element(find.byType(HomePage)).read<SearchBloc>();
     expect((bloc.state as SearchLoaded).results.length, 10);
-    await tester.drag(find.byKey(const ValueKey('global-search-Needle')),
+    await tester.drag(
+        find.descendant(
+            of: find.byKey(const ValueKey('global-search-Needle')),
+            matching: find.byType(ListView)),
         const Offset(0, -700));
     await tester.pumpAndSettle();
     expect(
         (bloc.state as SearchLoaded).results.length, greaterThanOrEqualTo(20));
+    expect(api.searchedQueries, isEmpty);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('global search shows page progress in the Load more footer',
-      (tester) async {
-    final pendingFirstPage = Completer<Response<dynamic>>();
-    final pendingPage = Completer<Response<dynamic>>();
-    Response<dynamic> page(List<Map<String, String>> items,
-            {bool more = false}) =>
-        Response(
-          requestOptions: RequestOptions(),
-          data: {'items': items},
-          headers: Headers.fromMap({
-            if (more) 'link': ['<?cursor=next>; rel="next"'],
-          }),
-        );
-
-    addTearDown(() {
-      if (!pendingFirstPage.isCompleted) pendingFirstPage.complete(page([]));
-      if (!pendingPage.isCompleted) pendingPage.complete(page([]));
-    });
-    var pageRequests = 0;
-    (api.apiClient as _FixtureApiClient).response = (path, params) async {
-      if (path != '/people') return page([]);
-      if (params['cursor'] == 'next') {
-        pageRequests++;
-        return pendingPage.future;
+  for (final width in [390.0, 1129.0]) {
+    testWidgets('cache-first search and offline direct navigation at $width',
+        (tester) async {
+      final cache = _MemoryCacheBox();
+      app.roomsDatabase = cache;
+      await cache.putAll({
+        RoomInboxCache.fullRoomKey('direct-maya'): {
+          'id': 'direct-maya',
+          'title': 'Maya Chen',
+          'type': 'direct',
+        },
+        RoomInboxCache.fullRoomKey('group-maya'): {
+          'id': 'group-maya',
+          'title': 'Maya Design Review',
+          'type': 'group',
+        },
+      });
+      app.messagesDatabase = _MemoryCacheBox();
+      await app.messagesDatabase!.put('direct-maya', [
+        {
+          'id': 'maya-message',
+          'roomId': 'direct-maya',
+          'roomType': 'direct',
+          'text': 'Maya, the revised draft is ready.',
+          'created': '2026-11-28T06:00:00Z'
+        }
+      ]);
+      await mount(tester, width);
+      final field = find.byType(TextField).first;
+      Future<void> capture(String state) async {
+        final folder = Platform.environment['WEBEXLITE_SEARCH_CAPTURE_DIR'];
+        if (folder == null) return;
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+            find.byKey(const ValueKey('workspace-capture')));
+        await tester.runAsync(() async {
+          final rendered = await boundary.toImage(pixelRatio: 1);
+          final bytes =
+              await rendered.toByteData(format: ui.ImageByteFormat.png);
+          await File('$folder/search-${width.toInt()}-$state.png')
+              .writeAsBytes(bytes!.buffer.asUint8List());
+          rendered.dispose();
+        });
       }
-      return pendingFirstPage.future;
-    };
 
-    await mount(tester, 1440);
-    final field = find.byType(TextField).first;
-    await tester.enterText(field, 'Needle');
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
-    final panel = find.byKey(const ValueKey('global-search-Needle'));
-    final list = find.descendant(of: panel, matching: find.byType(ListView));
-    final button = find.widgetWithText(TextButton, 'Load more results');
-    final spinner = find.byType(CircularProgressIndicator);
-    expect(find.descendant(of: panel, matching: spinner), findsOneWidget);
-    expect(button, findsNothing);
-    pendingFirstPage.complete(page([
-      {'id': 'first-person', 'displayName': 'Needle first result'},
-    ], more: true));
-    await tester.pumpAndSettle();
-    expect(spinner, findsNothing);
-    expect(button, findsOneWidget);
-    final footerCenter = tester.getCenter(button);
-    await tester.tap(button);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 200));
+      await tester.enterText(field, 'kepler');
+      await tester.pumpAndSettle();
+      expect(find.text('No matches on this device'), findsOneWidget);
+      await capture('empty');
+      await tester.enterText(field, 'maya');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(api.searchedQueries, isEmpty);
+      expect(find.text('Maya Chen'), findsOneWidget);
+      expect(find.text('Direct message'), findsOneWidget);
+      expect(find.text('Maya Design Review'), findsOneWidget);
+      expect(find.text('Maya, the revised draft is ready.'), findsOneWidget);
+      await capture('cached');
 
-    expect(pageRequests, 1);
-    expect(find.text('Needle first result'), findsOneWidget);
-    expect(list, findsOneWidget);
-    expect(find.descendant(of: list, matching: spinner), findsOneWidget);
-    expect(spinner, findsOneWidget);
-    expect(tester.getCenter(spinner), footerCenter);
-    expect(button, findsNothing);
-    expect(tester.widget<TextField>(field).controller!.text, 'Needle');
+      final pending = Completer<Map<String, dynamic>>();
+      api.searchResponse = (_) => pending.future;
+      await tester.tap(find.text('Load more'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(api.searchedQueries, ['maya']);
+      expect(find.text('Loading from Webex…'), findsOneWidget);
+      expect(find.text('Maya Chen'), findsOneWidget);
+      await capture('loading');
+      pending.completeError(StateError('internal network detail'));
+      await tester.pumpAndSettle();
+      expect(find.text('Try again'), findsOneWidget);
+      expect(find.text('Maya Chen'), findsOneWidget);
+      expect(find.textContaining('internal network detail'), findsNothing);
+      await capture('failed');
 
-    final bloc = tester.element(find.byType(HomePage)).read<SearchBloc>();
-    bloc.add(const LoadMoreSearchResults());
-    bloc.add(const LoadMoreSearchResults());
-    await tester.pump();
-    expect(pageRequests, 1);
-    expect(spinner, findsOneWidget);
-
-    pendingPage.complete(page([
-      {'id': 'next-person', 'displayName': 'Needle next result'},
-    ]));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Needle first result'), findsOneWidget);
-    expect(find.text('Needle next result'), findsOneWidget);
-    expect(list, findsOneWidget);
-    expect(spinner, findsNothing);
-    expect(button, findsNothing);
-  });
+      api.offlineMessages = true;
+      await tester.tap(find.text('Maya Chen'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<MessagesPage>(find.byType(MessagesPage)).roomId,
+          'direct-maya');
+      expect(find.text('Maya, the revised draft is ready.', findRichText: true),
+          findsOneWidget);
+      expect(api.resolvedPeople, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets(
       'global search labels markdown-only and HTML-only message matches',
@@ -1195,11 +1198,11 @@ void main() {
     await mount(tester, 1440);
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.pumpAndSettle();
-    expect(api.searchedQueries, ['Codex']);
-    expect(find.text('No spaces or people found'), findsOneWidget);
+    expect(api.searchedQueries, isEmpty);
+    expect(find.text('No matches on this device'), findsOneWidget);
     await tester.tap(find.byTooltip('Clear search'));
     await tester.pumpAndSettle();
-    expect(find.text('No spaces or people found'), findsNothing);
+    expect(find.text('No matches on this device'), findsNothing);
   });
 
   testWidgets('selecting a person opens only their verified direct room',
@@ -1218,6 +1221,8 @@ void main() {
         };
     await mount(tester, 1440);
     await tester.enterText(find.byType(TextField).first, 'Codex');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codex User'));
     await tester.pumpAndSettle();
@@ -1243,7 +1248,11 @@ void main() {
           ],
         };
     await mount(tester, 1440);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).first, 'Codex');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codex User'));
     await tester.pumpAndSettle();
@@ -1268,9 +1277,13 @@ void main() {
           ],
         };
     await mount(tester, 1440);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('room-room-a')));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).first, 'Codex');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codex User'));
     await tester.pumpAndSettle();
@@ -1291,7 +1304,10 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(find.text('Could not search. Please try again.'), findsOneWidget);
+    expect(api.searchedQueries, isEmpty);
+    await tester.tap(find.text('Load more'));
+    await tester.pumpAndSettle();
+    expect(find.text('Try again'), findsOneWidget);
     expect(find.textContaining('internal-detail'), findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -1305,7 +1321,9 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'old');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
+    await tester.pump();
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
@@ -1319,7 +1337,7 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('Stale old result'), findsNothing);
-    expect(find.text('No spaces or people found'), findsOneWidget);
+    expect(find.text('No matches on this device'), findsOneWidget);
   });
 
   testWidgets('rapid edits search only the final query', (tester) async {
@@ -1331,7 +1349,7 @@ void main() {
     }
     expect(api.searchedQueries, isEmpty);
     await tester.pumpAndSettle();
-    expect(api.searchedQueries, ['Codex']);
+    expect(api.searchedQueries, isEmpty);
   });
 
   testWidgets('clearing an in-flight search does not reopen stale results',
@@ -1341,16 +1359,18 @@ void main() {
     await mount(tester, 1440);
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
+    await tester.pump();
     expect(api.searchedQueries, ['Codex']);
     await tester.tap(find.byTooltip('Clear search'));
     await tester.pump();
     pending.complete({'items': <dynamic>[]});
     await tester.pumpAndSettle();
-    expect(find.text('No spaces or people found'), findsNothing);
+    expect(find.text('No matches on this device'), findsNothing);
   });
 
-  test('saved search content is filtered locally and refreshed in background',
+  test('saved search content is filtered locally without an implicit refresh',
       () async {
     api.searchResponse = (_) async => {
           'items': [
@@ -1377,14 +1397,14 @@ void main() {
       bloc.add(const PerformSearch('Codex'));
       var state =
           await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
-      expect(api.searchedQueries, ['Codex']);
-      expect(state.results.single.data['id'], 'search-room');
+      expect(api.searchedQueries, isEmpty);
+      expect(state.results, isEmpty);
       loaded = bloc.stream
           .firstWhere((state) => state is SearchLoaded && !state.isRefreshing);
       bloc.add(const PerformSearch('CODEX'));
       state = await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
-      expect(api.searchedQueries, ['Codex', 'CODEX']);
-      expect(state.results.single.data['id'], 'search-room');
+      expect(api.searchedQueries, isEmpty);
+      expect(state.results, isEmpty);
     } finally {
       await bloc.close();
     }

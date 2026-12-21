@@ -12,6 +12,7 @@ import 'package:webexlite/core/services/history_snapshot_pages.dart';
 import 'package:webexlite/core/services/message_history_pages.dart';
 import 'package:webexlite/core/services/person_cache.dart';
 import 'package:webexlite/core/services/room_inbox_cache.dart';
+import 'package:webexlite/core/services/room_participants.dart';
 
 import '../search_session.dart';
 import 'search_event.dart';
@@ -20,8 +21,11 @@ import 'search_state.dart';
 class SearchBloc extends Bloc<SearchEvent, SearchState> {
   final WebexApis webexApis;
   final Box<dynamic>? _search = searchDatabase;
-  final Box<dynamic>? _rooms = roomsDatabase;
-  final _roomsStore = roomsDatabase == null ? roomsStore : null;
+  final _roomsStore = roomsStore;
+  final _inbox = roomsInboxCache;
+  final _preferences = accountPreferencesDatabase;
+  final _self = accountCoordinator?.currentContext?.account.userId;
+  final _api = activeWebexApi.value;
   final Box<dynamic>? _people = peopleDatabase;
   final _eagerMessages = messagesDatabase != null;
   final _deferredSearch = searchDatabase == null ? deferredSearchCache : null;
@@ -31,12 +35,11 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   bool get _active =>
       !isClosed &&
       _accountGeneration == currentAccountGeneration &&
+      identical(_api, activeWebexApi.value) &&
       !databaseRestoreInProgress.value &&
       !databaseRestoreNeedsRecovery;
   int _generation = 0;
   int _limit = 10;
-  Timer? _debounce;
-  Completer<void>? _waiting;
   SearchSession? _session;
   _LocalSearch? _local;
   bool _paging = false;
@@ -93,10 +96,11 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   }
 
   SearchBloc({required this.webexApis}) : super(SearchInitial()) {
+    databaseRestoreInProgress.addListener(_invalidateForRestore);
     on<PerformSearch>((event, emit) async {
       if (!_active) return;
       final generation = ++_generation;
-      _cancelDebounce();
+      _session?.cancel();
       _session = null;
       _paging = false;
       _cancelLocal();
@@ -109,11 +113,7 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
         return;
       }
       _limit = 10;
-      final session = SearchSession(webexApis, query,
-          isCurrent: current,
-          rooms: _rooms,
-          people: _people,
-          searches: _search);
+      final session = SearchSession(webexApis, query, isCurrent: current);
       _session = session;
       void publish() {
         if (current() && !emit.isDone) {
@@ -121,42 +121,52 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
         }
       }
 
-      if (_eagerMessages) {
-        await session.loadCachedMessages(
-            _messagesHistory.searchValues(limit: null, eagerLegacy: true),
-            () {});
-        if (!current() || emit.isDone) return;
-      }
       publish();
-      final waiting = Completer<void>();
-      _waiting = waiting;
-      _debounce = Timer(const Duration(milliseconds: 300), () {
-        if (!waiting.isCompleted) waiting.complete();
-      });
-      await waiting.future;
-      if (!current()) return;
-      final rooms = _roomsStore;
-      final people = _deferredPeople;
-      final searches = _deferredSearch;
-      _local = _LocalSearch(
-          rooms: rooms == null ? null : _storedRooms(rooms, current),
-          people: people?.values(limit: null, include: PersonCache.isRowKey),
-          searches:
-              searches == null ? null : _savedResults(searches, query, current),
-          messages: _eagerMessages
-              ? null
-              : _messagesHistory.searchValues(limit: null));
-      await _local!.read(session, publish);
-      if (!current() || emit.isDone) return;
       if (event.beforeRequest case final frame?) await frame();
       if (!current() || emit.isDone) return;
-      await Future.wait([
-        if (searches != null) _loadRecentSearches(current),
-        session.refresh(publish),
-      ]);
+      final rooms = _roomsStore;
+      final people = _deferredPeople ??
+          (_people == null
+              ? null
+              : HistoryCache(() async => _people, isCurrent: current));
+      final searches = _deferredSearch;
+      final scan = _LocalSearch(
+          rooms: rooms == null ? null : _storedRooms(rooms, current),
+          people: people?.values(limit: 1024, include: PersonCache.isRowKey),
+          searches: searches == null
+              ? (_search == null
+                  ? null
+                  : HistoryCache(() async => _search, isCurrent: current)
+                      .values(limit: 64, include: _isSearchKey))
+              : _savedResults(searches, query, current).take(64),
+          messages: _messagesHistory.searchValues(
+              limit: 120, eagerLegacy: _eagerMessages));
+      _local = scan;
+      // Finish the bounded room scan first so People aliases and message
+      // metadata resolve against canonical room IDs.
+      await scan.readRooms(session, publish);
+      while (scan.hasMore && current() && !emit.isDone) {
+        await scan.read(session, publish);
+        if (scan.hasMore && current()) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+      if (!current() || emit.isDone) return;
+      if (searches != null) await _loadRecentSearches(current);
       if (!current() || emit.isDone) return;
       _publish(session, emit);
       await _cache(session, current);
+    });
+    on<RevealMoreLocalSearchResults>((event, emit) {
+      final session = _session;
+      if (!_active || session == null || session.results.length <= _limit) {
+        return;
+      }
+      _limit += 10;
+      _publish(session, emit,
+          refreshing:
+              state is SearchLoaded && (state as SearchLoaded).isRefreshing,
+          loadingMore: _paging);
     });
     on<LoadMoreSearchResults>((event, emit) async {
       final session = _session;
@@ -164,39 +174,26 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       if (!_active ||
           session == null ||
           previous is! SearchLoaded ||
-          !previous.hasMore ||
           previous.isRefreshing ||
-          previous.isLoadingMore ||
-          _paging) {
+          _paging ||
+          !session.hasMore) {
         return;
       }
       final generation = _generation;
       bool current() => _active && generation == _generation && !emit.isDone;
-      _limit = previous.results.length + 10;
-      // Buffered matches are revealed before another bounded network batch.
-      if (session.results.length >= _limit ||
-          (!session.hasMore && _local?.hasMore != true)) {
-        _publish(session, emit);
-        return;
-      }
       _paging = true;
+      _limit = previous.results.length + 10;
       _publish(session, emit, loadingMore: true);
       try {
-        await _local?.read(session, () {
+        await session.refresh(() {
           if (current()) _publish(session, emit, loadingMore: true);
         });
-        if (current() && session.results.length < _limit && session.hasMore) {
-          await session.refresh(() {
-            if (current()) _publish(session, emit, loadingMore: true);
-          });
-        }
+      } finally {
         if (current()) {
           _paging = false;
           _publish(session, emit);
           await _cache(session, current);
         }
-      } finally {
-        if (generation == _generation) _paging = false;
       }
     });
     on<LoadRecentSearches>((event, emit) async {
@@ -212,10 +209,10 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
     on<ClearRecentSearches>((event, emit) async {
       if (!_active) return;
       final generation = ++_generation;
+      _session?.cancel();
       _session = null;
       _paging = false;
       _cancelLocal();
-      _cancelDebounce();
       try {
         final store = _deferredSearch;
         if (store == null) {
@@ -278,10 +275,70 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
 
   Stream<dynamic> _storedRooms(
       HistoryCache store, bool Function() current) async* {
-    yield* store.values(
-        limit: null,
-        include: (key) => key.startsWith(RoomInboxCache.fullRoomPrefix));
-    if (current()) yield await store.read(RoomInboxCache.legacyRoomsKey);
+    final cache = RoomInboxCache(_inbox ?? store, store);
+    final seen = <String>{};
+    Map<String, dynamic>? rowFor(dynamic raw) {
+      if (raw is! Map ||
+          raw['id'] is! String ||
+          raw['title'] is! String ||
+          !seen.add(raw['id'] as String)) {
+        return null;
+      }
+      final row = Map<String, dynamic>.from(raw);
+      if (row['type'] == 'direct') {
+        final peer =
+            RoomParticipants.cachedPeer(_preferences, row['id'], _self);
+        if (peer != null) {
+          row.addAll({
+            'peerId': peer.personId,
+            'peerName': peer.name,
+            'peerEmail': peer.email
+          });
+        }
+      }
+      return row;
+    }
+
+    RoomInboxIndex? index;
+    try {
+      index = await cache.readIndex();
+    } catch (_) {/* Use the cold index if the projection is unavailable. */}
+    if (index == null && current()) {
+      try {
+        index = await cache.readColdIndex();
+      } catch (_) {/* Fall back to individual rows and the legacy snapshot. */}
+    }
+    var read = 0;
+    for (final entry in index?.order ?? const <InboxRoomReference>[]) {
+      if (!current()) return;
+      try {
+        final room = entry.indexed
+            ? await cache.readSummary(entry.id)
+            : await cache.readFull(entry.id);
+        if ((current() ? rowFor(room?.toJson()) : null) case final row?) {
+          yield row;
+        }
+      } catch (_) {/* A damaged row must not hide subsequent rooms. */}
+      if (++read % 12 == 0) await Future<void>.delayed(Duration.zero);
+    }
+    try {
+      await for (final raw in store.values(
+          limit: 4096,
+          include: (key) => key.startsWith(RoomInboxCache.fullRoomPrefix))) {
+        if (!current()) return;
+        if (rowFor(raw) case final row?) yield row;
+        if (++read % 12 == 0) await Future<void>.delayed(Duration.zero);
+      }
+    } catch (_) {/* Fall back to the older list if available. */}
+    if (!current()) return;
+    final legacy = await store.read(RoomInboxCache.legacyRoomsKey);
+    if (legacy is List) {
+      for (final raw in legacy.take(4096)) {
+        if (!current()) return;
+        if (rowFor(raw) case final row?) yield row;
+        if (++read % 12 == 0) await Future<void>.delayed(Duration.zero);
+      }
+    }
   }
 
   void _publish(SearchSession session, Emitter<SearchState> emit,
@@ -293,10 +350,9 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
         incomplete: session.incomplete,
         isRefreshing: refreshing,
         isLoadingMore: loadingMore,
-        hasMore: loadingMore ||
-            session.results.length > _limit ||
-            session.hasMore ||
-            _local?.hasMore == true));
+        hasMore: session.hasMore,
+        hasLocalOverflow: session.results.length > _limit,
+        hasWebexResults: session.hasWebexResults));
   }
 
   Future<void> _cache(SearchSession session, bool Function() current) async {
@@ -341,11 +397,13 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
     } catch (_) {/* Persistence must not hide usable results. */}
   }
 
-  void _cancelDebounce() {
-    _debounce?.cancel();
-    final waiting = _waiting;
-    if (waiting != null && !waiting.isCompleted) waiting.complete();
-    _waiting = null;
+  void _invalidateForRestore() {
+    if (!databaseRestoreInProgress.value) return;
+    ++_generation;
+    _session?.cancel();
+    _session = null;
+    _paging = false;
+    _cancelLocal();
   }
 
   void _cancelLocal() {
@@ -358,7 +416,8 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   Future<void> close() {
     ++_generation;
     _cancelLocal();
-    _cancelDebounce();
+    _session?.cancel();
+    databaseRestoreInProgress.removeListener(_invalidateForRestore);
     return super.close();
   }
 }
@@ -382,9 +441,16 @@ class _LocalSearch {
   bool get hasMore =>
       !_closed && [rooms, people, searches, messages].any((v) => v != null);
 
+  Future<void> readRooms(SearchSession session, void Function() publish) async {
+    while (rooms != null && session.isCurrent()) {
+      await session.loadCachedMatches(
+          rooms: _batch(rooms, () => rooms = null), publish: publish);
+      if (rooms != null) await Future<void>.delayed(Duration.zero);
+    }
+  }
+
   Future<void> read(SearchSession session, void Function() publish) async {
     await session.loadCachedMatches(
-        rooms: _batch(rooms, () => rooms = null),
         people: _batch(people, () => people = null),
         searches: _batch(searches, () => searches = null),
         publish: publish);

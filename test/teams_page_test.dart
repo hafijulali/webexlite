@@ -96,7 +96,7 @@ void main() {
     final nav = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(
         nav.destinations.cast<NavigationDestination>().map((tab) => tab.label),
-        ['Messages', 'Calls', 'Meetings', 'Teams']);
+        ['Messages', 'Calls', 'Meetings', 'Teams', 'AI']);
     expect(api.requests, isEmpty);
 
     await openTeams(tester);
@@ -137,7 +137,7 @@ void main() {
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.selectedIndex, 3);
     expect(rail.destinations.map((tab) => (tab.label as Text).data),
-        ['Messages', 'Calls', 'Meetings', 'Teams']);
+        ['Messages', 'Calls', 'Meetings', 'Teams', 'AI']);
     expect(find.text('Operations'), findsOneWidget);
     expect(api.requests, hasLength(1));
     await tester.tap(find.byTooltip('Settings'));

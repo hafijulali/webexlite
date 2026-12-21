@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
-import 'package:packer/logging/logging.dart';
-import 'package:packer/network/apiclient.dart';
+import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
+import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
@@ -13,34 +16,33 @@ import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 import 'package:webexlite/screens/search_page/bloc/search_state.dart';
 import 'package:webexlite/screens/search_page/search_session.dart';
 
-class _Logger implements PackerLogger {
-  @override
-  dynamic noSuchMethod(Invocation invocation) => Future<void>.value();
-}
-
-class _Client implements DioApiClient {
-  final dio = Dio(BaseOptions(baseUrl: 'https://webexapis.com/v1'));
+class _Client implements HttpClientAdapter {
   final calls = <String>[];
   Future<Response<dynamic>> Function(String, Map<String, dynamic>)? response;
+
   @override
-  BaseOptions get options => dio.options;
-  @override
-  Interceptors get interceptors => dio.interceptors;
-  @override
-  Future<Response<dynamic>> get(String url,
-      {Map<String, String>? headers,
-      Object? data,
-      Map<String, dynamic>? queryParams,
-      Options? options}) async {
-    calls.add('$url ${queryParams ?? {}}');
-    return response != null
-        ? await response!(url, queryParams ?? {})
-        : page([]);
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? body,
+      Future<void>? cancelFuture) async {
+    final path = options.uri.path.substring('/v1'.length);
+    calls.add('$path ${options.uri.queryParameters}');
+    final res = await (response?.call(path, options.uri.queryParameters) ??
+        Future.value(page([])));
+    return ResponseBody.fromString(jsonEncode(res.data), 200, headers: {
+      Headers.contentTypeHeader: [Headers.jsonContentType],
+      ...res.headers.map,
+    });
   }
 
   @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+  void close({bool force = false}) {}
 }
+
+WebexApis _fixtureApi(_Client client) => createWebexRestApi(
+    token: Token(
+        accessToken: 'synthetic',
+        refreshToken: '',
+        expiresIn: DateTime.now().add(const Duration(hours: 1))),
+    dio: createWebexRestDio(adapter: client));
 
 Response<dynamic> page(List<dynamic> items, {String? next}) => Response(
     requestOptions: RequestOptions(),
@@ -57,13 +59,16 @@ void main() {
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('global-search-');
     Hive.init(temp.path);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async => temp.path);
     app.roomsDatabase = await Hive.openBox('rooms');
     app.peopleDatabase = await Hive.openBox('people');
     app.messagesDatabase = await Hive.openBox('messages');
     app.searchDatabase = await Hive.openBox('search');
     client = _Client();
-    bloc = SearchBloc(
-        webexApis: WebexApis(logger: _Logger(), customApiClient: client));
+    bloc = SearchBloc(webexApis: _fixtureApi(client));
   });
   tearDown(() async {
     await bloc.close();
@@ -81,9 +86,10 @@ void main() {
   }
 
   Future<SearchLoaded> more() async {
+    final settled =
+        bloc.stream.firstWhere((s) => s is SearchLoaded && !s.isLoadingMore);
     bloc.add(const LoadMoreSearchResults());
-    await Future<void>.delayed(const Duration(milliseconds: 30));
-    return bloc.state as SearchLoaded;
+    return await settled.timeout(const Duration(seconds: 3)) as SearchLoaded;
   }
 
   for (final cached in [true, false]) {
@@ -122,9 +128,15 @@ void main() {
             '/messages' => cached ? [] : messages,
             _ => [],
           });
-      final result = await search('Needle');
-      expect(result.results.map((r) => r.data['id']),
-          ['good-person', 'bad-attachment', 'good-message']);
+      final local = await search('Needle');
+      if (cached) {
+        expect(local.results.map((r) => r.data['id']),
+            ['good-person', 'bad-attachment', 'good-message']);
+      } else {
+        final remote = await more();
+        expect(remote.results, isEmpty);
+        expect(remote.incomplete, isTrue);
+      }
     });
   }
 
@@ -174,7 +186,8 @@ void main() {
     ]);
     final pending = Completer<Response<dynamic>>();
     client.response = (_, __) => pending.future;
-    final loaded = bloc.stream.firstWhere((s) => s is SearchLoaded);
+    final loaded = bloc.stream
+        .firstWhere((s) => s is SearchLoaded && s.results.isNotEmpty);
     bloc.add(const PerformSearch('needle'));
     final state =
         await loaded.timeout(const Duration(milliseconds: 150)) as SearchLoaded;
@@ -194,14 +207,13 @@ void main() {
       {'id': 'm', 'roomId': 'r', 'text': 'Needle message'}
     ]);
     client.response = (_, __) async => throw StateError('offline');
-    final loaded = bloc.stream.firstWhere((s) => s is SearchLoaded);
-    bloc.add(const PerformSearch('needle'));
-    final state =
-        await loaded.timeout(const Duration(milliseconds: 150)) as SearchLoaded;
+    final state = await search('needle');
     expect(state.results.map((r) => r.type), ['person', 'message']);
     await Future<void>.delayed(const Duration(milliseconds: 400));
     expect((bloc.state as SearchLoaded).results.length, 2);
-    expect((bloc.state as SearchLoaded).incomplete, isTrue);
+    expect((bloc.state as SearchLoaded).incomplete, isFalse);
+    expect(client.calls, isEmpty);
+    expect((await more()).incomplete, isTrue);
   });
 
   test(
@@ -221,7 +233,7 @@ void main() {
             : page([]);
     final first = await search('Needle');
     expect(first.results.length, 10);
-    expect(first.results.first.data['title'], 'Needle refreshed');
+    expect(first.results.first.data['title'], 'Needle local 0');
     final next = await more();
     expect(next.results.length, 17);
     expect(next.results.map((r) => '${r.type}:${r.data['id']}').toSet().length,
@@ -251,9 +263,10 @@ void main() {
           : <dynamic>[];
       return page(rows,
           next:
-              'https://webexapis.com/v1$url?cursor=${cursor == null ? '1' : '2'}');
+              'https://webexapis.com/v1$url?cursor=${cursor == null ? '1' : '2'}${url == '/people' ? '&displayName=Needle' : ''}');
     };
-    expect((await search('Needle')).results.length, 2);
+    expect((await search('Needle')).results, isEmpty);
+    expect((await more()).results.length, 2);
     final middle = await more();
     expect(middle.results.length, 2);
     expect(middle.hasMore, isTrue);
@@ -272,6 +285,7 @@ void main() {
           List.generate(25, (i) => {'id': 'r$i', 'title': 'Needle $i'}));
     };
     expect((await search('Needle')).results, isEmpty);
+    expect((await more()).results, isEmpty);
     expect((await more()).results.length, 10);
   });
 
@@ -291,7 +305,8 @@ void main() {
         {'id': 'miss', 'roomId': 'r', 'text': 'unrelated'}
       ], next: 'https://webexapis.com/v1/messages?roomId=r&cursor=old');
     };
-    final first = await search('Needle');
+    await search('Needle');
+    final first = await more();
     expect(first.results, isEmpty);
     expect(first.hasMore, isTrue);
     expect(client.calls.where((c) => c.startsWith('/messages')).length, 1);
@@ -311,11 +326,12 @@ void main() {
           ]);
     final loaded = bloc.stream
         .firstWhere((s) => s is SearchLoaded && s.results.isNotEmpty);
-    bloc.add(const PerformSearch('Needle'));
+    await search('Needle');
+    bloc.add(const LoadMoreSearchResults());
     final first =
         await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
     expect(first.results.single.data['id'], 'r');
-    expect(first.isRefreshing, isTrue);
+    expect(first.isLoadingMore, isTrue);
     pending.complete(page([]));
   });
 
@@ -330,9 +346,61 @@ void main() {
             ]),
           _ => page([]),
         };
-    final state = await search('Needle');
+    await search('Needle');
+    final state = await more();
     expect(state.results.single.data['id'], 'm');
     expect(client.calls.where((c) => c.startsWith('/messages')).length, 1);
+  });
+
+  test('indexed eager direct and group rooms are available with zero requests',
+      () async {
+    await app.roomsDatabase!.putAll({
+      RoomInboxCache.fullRoomKey('direct'): {
+        'id': 'direct',
+        'type': 'direct',
+        'title': 'Maya',
+      },
+      RoomInboxCache.fullRoomKey('space'): {
+        'id': 'space',
+        'type': 'group',
+        'title': 'Maya',
+      },
+    });
+    await app.messagesDatabase!.put('direct', [
+      {'id': 'message', 'roomId': 'direct', 'text': 'Maya wrote this'}
+    ]);
+    final state = await search('maya');
+    expect(
+        state.results.map((r) => r.data['id']), ['direct', 'space', 'message']);
+    expect(state.results.last.data['roomType'], 'direct');
+    expect(client.calls, isEmpty);
+  });
+
+  test('retry fetches only the failed source and preserves local results',
+      () async {
+    await app.roomsDatabase!.put('rooms', [
+      {'id': 'local', 'type': 'direct', 'title': 'Maya'}
+    ]);
+    var failed = false;
+    client.response = (url, _) async {
+      if (url == '/people' && !failed) {
+        failed = true;
+        throw StateError('offline');
+      }
+      return url == '/people'
+          ? page([
+              {'id': 'person', 'displayName': 'Maya'}
+            ])
+          : page([]);
+    };
+    await search('Maya');
+    expect((await more()).results.single.data['id'], 'local');
+    expect((bloc.state as SearchLoaded).incomplete, isTrue);
+    client.calls.clear();
+    final result = await more();
+    expect(result.results.map((r) => r.data['id']), ['local', 'person']);
+    expect(result.incomplete, isFalse);
+    expect(client.calls.single, startsWith('/people'));
   });
 
   test('malformed cached emails do not break otherwise usable local results',
@@ -344,8 +412,7 @@ void main() {
     expect(state.results.single.data['id'], 'good');
   });
 
-  test('refreshed known IDs that no longer match remove their stale cached hit',
-      () async {
+  test('remote pages preserve the cached prefix', () async {
     await app.roomsDatabase!.put('rooms', [
       {'id': 'r', 'title': 'Needle old room'}
     ]);
@@ -361,7 +428,8 @@ void main() {
             _ => {'id': 'm', 'roomId': 'r', 'text': 'Edited'},
           }
         ]);
-    expect((await search('Needle')).results, isEmpty);
+    expect((await search('Needle')).results, hasLength(3));
+    expect((await more()).results, hasLength(3));
   });
 
   test('late lazy history cannot resurrect an edit or overwrite REST',
@@ -376,7 +444,7 @@ void main() {
           ]
         : []);
     final session = SearchSession(
-      WebexApis(logger: _Logger(), customApiClient: client),
+      _fixtureApi(client),
       'Needle',
       isCurrent: () => true,
       rooms: app.roomsDatabase,
@@ -403,15 +471,16 @@ void main() {
       }
       return page([]);
     };
-    bloc.add(const PerformSearch('old'));
-    await Future<void>.delayed(const Duration(milliseconds: 350));
+    await search('old');
+    bloc.add(const LoadMoreSearchResults());
+    await Future<void>.delayed(const Duration(milliseconds: 40));
     await search('new');
     pending.complete(page([
       {'id': 'stale', 'displayName': 'old'}
     ]));
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect((bloc.state as SearchLoaded).query, 'new');
-    expect(app.searchDatabase!.get('old'), isNull);
+    expect(app.searchDatabase!.get('old'), isEmpty);
     final account = app.currentAccountGeneration;
     app.currentAccountGeneration++;
     bloc.add(const PerformSearch('blocked'));
@@ -419,6 +488,40 @@ void main() {
     expect((bloc.state as SearchLoaded).query, 'new');
     app.currentAccountGeneration = account;
   });
+
+  for (final restore in [false, true]) {
+    test(
+        'a pending page is ignored after ${restore ? 'restore' : 'account switch'}',
+        () async {
+      final requestStarted = Completer<void>();
+      final pending = Completer<Response<dynamic>>();
+      client.response = (path, _) async {
+        if (path != '/people') return page([]);
+        requestStarted.complete();
+        return pending.future;
+      };
+      await search('Maya');
+      bloc.add(const LoadMoreSearchResults());
+      await requestStarted.future.timeout(const Duration(seconds: 3));
+      final account = app.currentAccountGeneration;
+      if (restore) {
+        app.databaseRestoreInProgress.value = true;
+        app.databaseRestoreInProgress.value = false;
+      } else {
+        app.currentAccountGeneration++;
+      }
+      try {
+        pending.complete(page([
+          {'id': 'obsolete', 'displayName': 'Maya'}
+        ]));
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect((bloc.state as SearchLoaded).results, isEmpty);
+        expect(app.searchDatabase!.get('maya'), isEmpty);
+      } finally {
+        app.currentAccountGeneration = account;
+      }
+    });
+  }
 
   test('rejects foreign pagination links without issuing a request', () async {
     client.response = (url, _) async => url == '/rooms'
@@ -428,6 +531,7 @@ void main() {
     final calls = client.calls.length;
     final state = await more();
     expect(state.incomplete, isTrue);
-    expect(client.calls.length, calls);
+    expect(client.calls.length, calls + 2);
+    expect(client.calls.every((call) => !call.contains('secret')), isTrue);
   });
 }

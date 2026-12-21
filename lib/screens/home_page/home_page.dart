@@ -15,6 +15,7 @@ import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_sections.dart';
 import '../../core/services/webex_rest_transport.dart';
 import '../../init.dart';
+import '../ai_page/ai_page.dart';
 import '../calls_page/calls_page.dart';
 import '../calls_page/bloc/calls_bloc.dart';
 import '../calls_page/bloc/calls_event.dart';
@@ -41,6 +42,8 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  static const _aiIndex = 4;
+
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _searchMenuController = MenuController();
@@ -62,7 +65,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _index = currentPageIndex.clamp(0, 3);
+    _index = currentPageIndex.clamp(0, _aiIndex);
     _visited.add(_index);
     _notifications = widget.notifications ?? messageNotifications;
     _notifications.addListener(_notificationClicked);
@@ -476,6 +479,10 @@ class _HomePageState extends State<HomePage> {
                 childFocusNode: _searchFocusNode,
                 crossAxisUnconstrained: false,
                 style: MenuStyle(
+                  shape: WidgetStatePropertyAll(RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10))),
+                  side: WidgetStatePropertyAll(BorderSide(
+                      color: Theme.of(context).colorScheme.outlineVariant)),
                   minimumSize:
                       WidgetStatePropertyAll(Size(constraints.maxWidth, 0)),
                   maximumSize:
@@ -486,121 +493,161 @@ class _HomePageState extends State<HomePage> {
                     Padding(
                         padding: const EdgeInsets.all(16),
                         child: Text(state.error)),
-                  if (state is SearchLoaded &&
-                      state.results.isEmpty &&
-                      !state.isRefreshing &&
-                      !state.isLoadingMore &&
-                      !state.incomplete)
-                    const Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Text('No spaces or people found')),
-                  if (state is SearchLoaded && state.incomplete)
-                    Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(state.results.isEmpty
-                            ? 'Could not search. Please try again.'
-                            : 'Some results are unavailable. Try again.')),
-                  if (state
-                      case SearchLoaded(:final query) ||
-                          SearchLoading(:final query))
+                  if (state case final SearchLoaded loaded)
                     Builder(builder: (context) {
-                      final loaded = state is SearchLoaded ? state : null;
-                      final results = loaded?.results ?? const <SearchResult>[];
-                      final loadingMore = loaded?.isLoadingMore ?? false;
-                      final refreshing = state is SearchLoading ||
-                          loaded?.isRefreshing == true;
-                      final hasMore = loaded?.hasMore ?? false;
-                      final hasPageFooter =
-                          !refreshing && (loadingMore || hasMore);
-                      final itemCount =
-                          results.length + (hasPageFooter ? 1 : 0);
-                      const rowHeight = 48.0;
-                      Widget progressFooter(String label) => SizedBox(
-                            height: rowHeight,
-                            child: Center(
-                              child: SizedBox.square(
-                                dimension: 24,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  semanticsLabel: label,
-                                ),
-                              ),
-                            ),
-                          );
-
-                      final resultList =
-                          NotificationListener<ScrollUpdateNotification>(
-                        onNotification: (notification) {
-                          if (hasMore &&
-                              !refreshing &&
-                              !loadingMore &&
-                              loaded?.incomplete == false &&
-                              notification.metrics.extentAfter < 60) {
-                            context
-                                .read<SearchBloc>()
-                                .add(const LoadMoreSearchResults());
-                          }
-                          return false;
-                        },
-                        child: ListView.builder(
-                          primary: false,
-                          padding: EdgeInsets.zero,
-                          itemCount: itemCount,
-                          itemBuilder: (context, index) {
-                            if (index == results.length) {
-                              if (loadingMore) {
-                                return progressFooter('Loading more results');
-                              }
-                              return SizedBox(
-                                height: rowHeight,
-                                child: TextButton(
-                                  onPressed: () => context
-                                      .read<SearchBloc>()
-                                      .add(const LoadMoreSearchResults()),
-                                  child: const Text('Load more results'),
-                                ),
-                              );
-                            }
-                            final result = results[index];
-                            return MenuItemButton(
-                              leadingIcon: Icon(result.type == 'person'
-                                  ? Icons.person_outline
-                                  : result.type == 'message'
-                                      ? Icons.message_outlined
-                                      : Icons.chat_bubble_outline),
-                              onPressed: () {
-                                _clearSearch();
-                                _openSearchResult(result);
-                              },
-                              child: Text(
-                                result.type == 'message'
-                                    ? MessageBody.plainText(
-                                        text: result.data['text'] as String?,
-                                        markdown:
-                                            result.data['markdown'] as String?,
-                                        html: result.data['html'] as String?)
-                                    : (result.data['title'] ??
-                                            result.data['displayName'] ??
-                                            result.data['text'] ??
-                                            'Result')
-                                        .toString(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            );
-                          },
-                        ),
-                      );
+                      final query = loaded.query;
+                      final theme = Theme.of(context);
+                      final colors = theme.colorScheme;
+                      final results = loaded.results;
+                      const rowHeight = 53.0;
+                      final loading =
+                          loaded.isRefreshing || loaded.isLoadingMore;
                       return SizedBox(
                         key: ValueKey('global-search-$query'),
                         width: constraints.maxWidth,
-                        height: ((itemCount + (refreshing ? 1 : 0)) * rowHeight)
-                            .clamp(0, 200),
                         child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Expanded(child: resultList),
-                            // Keep progress visible while cached matches scroll.
-                            if (refreshing) progressFooter('Searching'),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+                              child: Text(
+                                  loaded.hasWebexResults
+                                      ? 'Search results'
+                                      : 'On this device',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                      color: colors.onSurfaceVariant)),
+                            ),
+                            if (results.isEmpty && !loaded.isRefreshing)
+                              const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Text('No matches on this device'),
+                              ),
+                            if (results.isNotEmpty)
+                              SizedBox(
+                                height: (results.length * rowHeight)
+                                    .clamp(0, 159)
+                                    .toDouble(),
+                                child: NotificationListener<
+                                    ScrollUpdateNotification>(
+                                  onNotification: (notification) {
+                                    if (loaded.hasLocalOverflow &&
+                                        notification.metrics.extentAfter < 60) {
+                                      context.read<SearchBloc>().add(
+                                          const RevealMoreLocalSearchResults());
+                                    }
+                                    return false;
+                                  },
+                                  child: ListView.builder(
+                                    primary: false,
+                                    padding: EdgeInsets.zero,
+                                    itemExtent: rowHeight,
+                                    itemCount: results.length,
+                                    itemBuilder: (context, index) {
+                                      final result = results[index];
+                                      final data = result.data;
+                                      final message = result.type == 'message';
+                                      final direct = data['type'] == 'direct';
+                                      final person = result.type == 'person';
+                                      final title = message
+                                          ? '${data['roomTitle'] ?? 'Conversation'} · Message'
+                                          : (data['title'] ??
+                                                  data['displayName'] ??
+                                                  'Conversation')
+                                              .toString();
+                                      final detail = message
+                                          ? MessageBody.plainText(
+                                              text: data['text'] as String?,
+                                              markdown:
+                                                  data['markdown'] as String?,
+                                              html: data['html'] as String?)
+                                          : direct
+                                              ? 'Direct message'
+                                              : person
+                                                  ? 'Person'
+                                                  : 'Space';
+                                      return MenuItemButton(
+                                        leadingIcon: Container(
+                                          width: 36,
+                                          height: 36,
+                                          decoration: BoxDecoration(
+                                              color: colors.primaryContainer,
+                                              borderRadius:
+                                                  BorderRadius.circular(12)),
+                                          child: Icon(
+                                              message
+                                                  ? Icons.message_outlined
+                                                  : direct || person
+                                                      ? Icons.person_outline
+                                                      : Icons.group_outlined,
+                                              color: colors.primary,
+                                              size: 20),
+                                        ),
+                                        onPressed: () {
+                                          _clearSearch();
+                                          _openSearchResult(result);
+                                        },
+                                        child: Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme
+                                                    .textTheme.bodyMedium
+                                                    ?.copyWith(
+                                                        fontWeight:
+                                                            FontWeight.w600)),
+                                            Text(detail,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme.textTheme.bodySmall
+                                                    ?.copyWith(
+                                                        color: colors
+                                                            .onSurfaceVariant)),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ),
+                            if (loading)
+                              SizedBox(
+                                height: 42,
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const SizedBox.square(
+                                      dimension: 16,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Flexible(
+                                      child: Text(
+                                        loaded.isLoadingMore
+                                            ? 'Loading from Webex…'
+                                            : 'Searching on this device…',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else if (loaded.hasMore)
+                              TextButton(
+                                onPressed: () => context
+                                    .read<SearchBloc>()
+                                    .add(const LoadMoreSearchResults()),
+                                child: Text(loaded.incomplete
+                                    ? 'Try again'
+                                    : 'Load more'),
+                              ),
                           ],
                         ),
                       );
@@ -866,6 +913,9 @@ class _HomePageState extends State<HomePage> {
                           icon: Icon(Icons.groups_outlined),
                           selectedIcon: Icon(Icons.groups),
                           label: Text('Teams')),
+                      NavigationRailDestination(
+                          icon: Icon(Icons.smart_toy_outlined),
+                          label: Text('AI')),
                     ],
                   ),
                   const VerticalDivider(width: 1),
@@ -909,6 +959,7 @@ class _HomePageState extends State<HomePage> {
                           _teamsTab(context)
                         else
                           const SizedBox.shrink(),
+                        AiPage(wide: desktop),
                       ]),
                     )),
               ])),
@@ -917,23 +968,28 @@ class _HomePageState extends State<HomePage> {
                   : NavigationBar(
                       selectedIndex: _index,
                       onDestinationSelected: _navigate,
-                      destinations: const [
-                        NavigationDestination(
+                      destinations: [
+                        const NavigationDestination(
                             icon: Icon(Icons.chat_bubble_outline_rounded),
                             selectedIcon: Icon(Icons.chat_bubble_rounded),
                             label: 'Messages'),
-                        NavigationDestination(
+                        const NavigationDestination(
                             icon: Icon(Icons.call_outlined),
                             selectedIcon: Icon(Icons.call),
                             label: 'Calls'),
-                        NavigationDestination(
+                        const NavigationDestination(
                             icon: Icon(Icons.calendar_month_outlined),
                             selectedIcon: Icon(Icons.calendar_month),
                             label: 'Meetings'),
-                        NavigationDestination(
+                        const NavigationDestination(
                             icon: Icon(Icons.groups_outlined),
                             selectedIcon: Icon(Icons.groups),
                             label: 'Teams'),
+                        NavigationDestination(
+                            icon: const Icon(Icons.smart_toy_outlined),
+                            selectedIcon: Icon(Icons.smart_toy_outlined,
+                                color: scheme.primary),
+                            label: 'AI'),
                       ],
                     ),
             ));

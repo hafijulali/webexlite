@@ -17,6 +17,7 @@ import 'package:webexlite/core/accounts/accounts.dart';
 import 'package:webexlite/core/services/history_storage.dart';
 import 'package:webexlite/core/services/history_snapshot_pages.dart';
 import 'package:webexlite/core/services/person_cache.dart';
+import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/rooms_page/rooms_page.dart';
@@ -677,7 +678,8 @@ void main() {
         coordinator.repository.accounts.map((record) => record.userId), ['B']);
   });
 
-  test('display names read one summary and explicit search resumes by batch',
+  test(
+      'display names read one summary and local search completes bounded batches',
       () async {
     final observed = _ObservedPeopleStorage(directory.path);
     storage = AccountStorage(historyStorage: observed);
@@ -717,24 +719,57 @@ void main() {
             state is SearchLoaded &&
             !state.isRefreshing &&
             !state.isLoadingMore) as SearchLoaded;
-    var completion = settled();
+    final completion = settled();
     bloc.add(const PerformSearch('needle'));
-    var state = await completion;
-    expect(observed.reads, hasLength(12));
-    expect(state.results, isEmpty);
-    expect(state.hasMore, isTrue);
-
-    completion = settled();
-    bloc.add(const LoadMoreSearchResults());
-    state = await completion;
-    expect(observed.reads, hasLength(24));
-    expect(state.results, isEmpty);
-
-    completion = settled();
-    bloc.add(const LoadMoreSearchResults());
-    state = await completion;
+    final state = await completion;
     expect(observed.reads, hasLength(25));
     expect(state.results.single.data['id'], 'p24');
+  });
+
+  test('native room search reaches a direct chat past the first twelve rows',
+      () async {
+    final history = HistoryStorage(directory.path);
+    storage = AccountStorage(historyStorage: history);
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('A'));
+    expect(app.roomsDatabase, isNull);
+    await app.roomsStore!.putAll({
+      for (var i = 0; i < 13; i++)
+        RoomInboxCache.fullRoomKey('r$i'): {
+          'id': 'r$i',
+          'title': i == 12 ? 'Maya Chen' : 'Other room',
+          'type': i == 12 ? 'direct' : 'group',
+        }
+    });
+    final bloc = SearchBloc(webexApis: coordinator.currentContext!.api);
+    addTearDown(bloc.close);
+    final result = bloc.stream
+        .firstWhere((state) => state is SearchLoaded && !state.isRefreshing);
+    bloc.add(const PerformSearch('maya'));
+    final loaded =
+        await result.timeout(const Duration(seconds: 5)) as SearchLoaded;
+    expect(loaded.results.single.data['id'], 'r12');
+    final context = coordinator.currentContext!;
+    await context.storage.preferences.put('roomParticipants.v1', {
+      'r12': {
+        'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+        'people': [
+          {'personId': context.account.userId, 'name': 'Self', 'email': ''},
+          {
+            'personId': 'maya',
+            'name': 'Maya Chen',
+            'email': 'maya@example.invalid'
+          },
+        ],
+      }
+    });
+    final alias = bloc.stream
+        .firstWhere((state) => state is SearchLoaded && !state.isRefreshing);
+    bloc.add(const PerformSearch('maya@example.invalid'));
+    final byAlias =
+        await alias.timeout(const Duration(seconds: 5)) as SearchLoaded;
+    expect(byAlias.results.single.data['id'], 'r12');
   });
 
   test('native recent search metadata avoids opening its legacy journal',

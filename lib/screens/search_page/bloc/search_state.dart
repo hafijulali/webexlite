@@ -25,6 +25,8 @@ class SearchLoaded extends SearchState {
   final bool isRefreshing;
   final bool isLoadingMore;
   final bool hasMore;
+  final bool hasLocalOverflow;
+  final bool hasWebexResults;
 
   const SearchLoaded(
       {this.results = const [],
@@ -33,7 +35,9 @@ class SearchLoaded extends SearchState {
       this.incomplete = false,
       this.isRefreshing = false,
       this.isLoadingMore = false,
-      this.hasMore = false});
+      this.hasMore = false,
+      this.hasLocalOverflow = false,
+      this.hasWebexResults = false});
 
   @override
   List<Object> get props => [
@@ -44,6 +48,8 @@ class SearchLoaded extends SearchState {
         isRefreshing,
         isLoadingMore,
         hasMore,
+        hasLocalOverflow,
+        hasWebexResults,
       ];
 }
 

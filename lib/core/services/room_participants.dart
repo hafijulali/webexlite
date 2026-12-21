@@ -70,7 +70,29 @@ class RoomParticipants {
     }
   }
 
-  ({DateTime at, List<RoomParticipant> people})? _decode(dynamic value) {
+  static RoomParticipant? cachedPeer(
+      Box<dynamic>? box, String roomId, String? selfId) {
+    if (box == null || selfId == null || selfId.isEmpty || !box.isOpen) {
+      return null;
+    }
+    try {
+      final stored = box.get(_cacheKey);
+      final people =
+          _decode(stored is Map ? stored[roomId] : null, DateTime.now())
+              ?.people;
+      if (people == null ||
+          people.length != 2 ||
+          !people.any((person) => person.personId == selfId)) {
+        return null;
+      }
+      return people.singleWhere((person) => person.personId != selfId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static ({DateTime at, List<RoomParticipant> people})? _decode(
+      dynamic value, DateTime now) {
     if (value is! Map ||
         value['fetchedAt'] is! int ||
         value['people'] is! List) {
@@ -83,7 +105,7 @@ class RoomParticipants {
     } on RangeError {
       return null;
     }
-    final age = now().millisecondsSinceEpoch - milliseconds;
+    final age = now.millisecondsSinceEpoch - milliseconds;
     if (age < 0) return null;
     final people = <RoomParticipant>[];
     final ids = <String>{};
@@ -131,7 +153,7 @@ class RoomParticipants {
     try {
       if (box != null && box.isOpen) stored = box.get(_cacheKey);
     } catch (_) {/* A missing cache must not disable mentions. */}
-    final cached = _decode(stored is Map ? stored[roomId] : null);
+    final cached = _decode(stored is Map ? stored[roomId] : null, now());
     if (cached != null) {
       if (!current()) throw StateError('Participants unavailable');
       fetchedAt = cached.at;
@@ -225,7 +247,7 @@ class RoomParticipants {
             final entries = <String, dynamic>{};
             if (latest is Map) {
               for (final entry in latest.entries) {
-                final record = _decode(entry.value);
+                final record = _decode(entry.value, now());
                 if (entry.key is String && record != null) {
                   entries[entry.key as String] = entry.value;
                 }

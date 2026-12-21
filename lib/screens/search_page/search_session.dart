@@ -1,5 +1,8 @@
 import 'dart:collection';
 
+import 'package:dio/dio.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
+
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/routes/search/model.dart';
 import 'package:webexapis/webexapis.dart';
@@ -41,13 +44,20 @@ class SearchSession {
   final _roomPage = _Page('/rooms');
   final _peoplePage = _Page('/people');
   final _errors = <String>{};
+  final _cancel = CancelToken();
+  void cancel() => _cancel.cancel();
+  WebexSearchReader? get _reader =>
+      api is WebexSearchReader ? api as WebexSearchReader : null;
   final _restMessageIds = <String>{};
   final _remoteMatches = <String>{};
+  final _directPeers = <String>{};
   bool loading = false;
   Iterable<SearchResult> get results => _results.values;
+  bool get hasWebexResults => _results.keys.any(_remoteMatches.contains);
   bool get incomplete => _errors.isNotEmpty;
   bool get hasMore =>
-      !_roomPage.done || !_peoplePage.done || _messagePages.isNotEmpty;
+      _reader != null &&
+      (!_roomPage.done || !_peoplePage.done || _messagePages.isNotEmpty);
 
   Future<void> loadCachedMessages(
       Stream<dynamic> values, void Function() publish) async {
@@ -163,6 +173,7 @@ class SearchSession {
     final id = row['id'];
     if (id is! String || id.isEmpty) return;
     final key = '$type:$id';
+    if (type == 'person' && _directPeers.contains(id)) return;
     if (keepExisting &&
         (_results.containsKey(key) || _remoteMatches.contains(key))) {
       return;
@@ -194,9 +205,10 @@ class SearchSession {
       }
     }
     final fields = switch (type) {
-      'room' => [row['title']],
+      'room' => [row['title'], row['peerName'], row['peerEmail']],
       'person' => [
           row['displayName'],
+          row['email'],
           if (row['emails'] is List) ...row['emails'] as List
         ],
       'message' => [row['text'], row['markdown'], row['html']],
@@ -208,6 +220,10 @@ class SearchSession {
       return;
     }
     final data = Map<String, dynamic>.from(row);
+    if ((type == 'room' ? row['peerId'] : null) case final String peer) {
+      _directPeers.add(peer);
+      _results.remove('person:$peer');
+    }
     if (type == 'message') {
       final room = _rooms[row['roomId']];
       data['roomType'] ??= room?.type ?? 'group';
@@ -219,17 +235,30 @@ class SearchSession {
 
   /// At most one rooms page, one people page, and two room-message pages.
   Future<void> refresh(void Function() changed) async {
-    if (loading || !isCurrent()) return;
+    if (loading || !isCurrent() || _reader == null) return;
     loading = true;
     changed();
+    final retry = _errors.toSet();
     final pages = <_Page>[];
-    for (var i = 0; i < 2 && _messagePages.isNotEmpty; i++) {
-      pages.add(_messagePages.removeFirst());
+    if (retry.isEmpty) {
+      for (var i = 0; i < 2 && _messagePages.isNotEmpty; i++) {
+        pages.add(_messagePages.removeFirst());
+      }
+    } else {
+      for (final page in _messagePages.toList()) {
+        if (retry.contains('message:${page.roomId}')) {
+          _messagePages.remove(page);
+          pages.add(page);
+        }
+      }
     }
-    final rooms = _fetch(_roomPage, 'room', changed).then((_) async {
+    final rooms = (retry.isEmpty || retry.contains('room:')
+            ? _fetch(_roomPage, 'room', changed)
+            : Future<void>.value())
+        .then((_) async {
       // With no local rooms, discover at most two message pages after the
       // first room page. People still refresh independently in parallel.
-      if (pages.isNotEmpty || !isCurrent()) return;
+      if (retry.isNotEmpty || pages.isNotEmpty || !isCurrent()) return;
       final discovered = <_Page>[];
       for (var i = 0; i < 2 && _messagePages.isNotEmpty; i++) {
         discovered.add(_messagePages.removeFirst());
@@ -239,7 +268,8 @@ class SearchSession {
     });
     await Future.wait([
       rooms,
-      _fetch(_peoplePage, 'person', changed),
+      if (retry.isEmpty || retry.contains('person:'))
+        _fetch(_peoplePage, 'person', changed),
       ...pages.map((page) => _fetch(page, 'message', changed)),
     ]);
     if (!isCurrent()) return;
@@ -251,43 +281,22 @@ class SearchSession {
     if (page.done || !isCurrent()) return;
     final errorKey = '$type:${page.roomId ?? ''}';
     try {
-      final endpoint = Uri.parse(
-          '${api.apiClient.options.baseUrl.replaceFirst(RegExp(r'/+$'), '')}${page.path}');
-      final next = page.next == null ? null : endpoint.resolve(page.next!);
-      if (next != null &&
-          (next.origin != endpoint.origin ||
-              next.path != endpoint.path ||
-              next.userInfo.isNotEmpty ||
-              next.hasFragment ||
-              (page.roomId != null &&
-                  next.queryParameters['roomId'] != page.roomId))) {
-        throw const FormatException('Invalid search continuation');
-      }
-      final params = next?.queryParameters ??
-          {
-            'max': '50',
-            if (type == 'room') 'sortBy': 'id',
-            if (type == 'person')
-              (query.contains('@') ? 'email' : 'displayName'): query,
-            if (page.roomId != null) 'roomId': page.roomId!,
-          };
-      final response = await api.apiClient.get(page.path, queryParams: params);
+      final response = await _reader!.searchPage(page.path.substring(1), query,
+          roomId: page.roomId, next: page.next, cancelToken: _cancel);
       if (!isCurrent()) return;
-      final raw = response.data;
-      if (raw is! Map || raw['items'] is! List) {
-        throw const FormatException('Invalid search page');
+      if (response.next != null &&
+          (response.next == page.next ||
+              page.visited.contains(response.next))) {
+        throw const FormatException('Repeated search continuation');
       }
-      for (final row in _rows(raw['items'])) {
+      for (final row in response.rows) {
         if (type == 'room') _rememberRoom(row);
-        _add(type, row, refreshed: true);
+        if (page.roomId != null && row['roomId'] != page.roomId) continue;
+        _add(type, row, refreshed: true, keepExisting: true);
       }
-      final link = response.headers.value('link');
-      final continuation = link == null
-          ? null
-          : RegExp(r'<([^>]+)>;\s*rel="next"').firstMatch(link)?.group(1);
       if (page.next != null) page.visited.add(page.next!);
-      page.next = continuation;
-      page.done = continuation == null || page.visited.contains(continuation);
+      page.next = response.next;
+      page.done = response.next == null;
       _errors.remove(errorKey);
     } catch (_) {
       if (!isCurrent()) return;
@@ -306,7 +315,7 @@ class _Page {
   _Page(this.path, {this.roomId});
   final String path;
   final String? roomId;
-  String? next;
+  Uri? next;
   bool done = false;
-  final visited = <String>{};
+  final visited = <Uri>{};
 }
