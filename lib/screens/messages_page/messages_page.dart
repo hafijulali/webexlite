@@ -17,6 +17,7 @@ import '../../core/services/history_snapshot_pages.dart';
 import '../../core/services/message_notifications.dart';
 import '../../custom/widgets/overlay.dart';
 import '../../custom/widgets/anchored_context_menu.dart';
+import '../../custom/widgets/room_favorite_menu_item.dart';
 import '../../init.dart';
 import '../profile_page/profile_page.dart';
 import 'bloc/messages_bloc.dart';
@@ -98,6 +99,7 @@ class _MessagesPageState extends State<MessagesPage>
   final _viewportKey = GlobalKey();
   bool _unreadPickerOpen = false;
   Route<dynamic>? _unreadRoute;
+  PopupRoute<dynamic>? _conversationMenuRoute;
   WebexApis? _boundApi;
   int _jumpRevision = 0;
   bool _jumpLoading = false;
@@ -152,6 +154,7 @@ class _MessagesPageState extends State<MessagesPage>
     super.didChangeDependencies();
     final api = context.read<WebexApis>();
     if (!identical(api, _boundApi)) {
+      _dismissConversationMenu();
       _boundApi = api;
       _clearTargetContext();
       _renderedMessages.clear();
@@ -574,9 +577,11 @@ class _MessagesPageState extends State<MessagesPage>
   void didUpdateWidget(covariant MessagesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isActive && !widget.isActive) {
+      _dismissConversationMenu();
       _clearTargetContext();
     }
     if (oldWidget.roomId != widget.roomId) {
+      _dismissConversationMenu();
       _clearTargetContext();
       _replyThreadId = null;
       _renderMarkdown = _readMarkdownPreference();
@@ -872,8 +877,36 @@ class _MessagesPageState extends State<MessagesPage>
     }
   }
 
+  void _dismissConversationMenu() {
+    final route = _conversationMenuRoute;
+    _conversationMenuRoute = null;
+    if (route == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    });
+  }
+
+  PopupMenuItem<String> _favoriteMenuItem() {
+    final roomId = widget.roomId;
+    final room = widget.room;
+    return roomFavoriteMenuItem<String>(
+      context,
+      room?.id == roomId
+          ? room!
+          : Room(
+              id: roomId,
+              title: widget.roomTitle,
+              type: widget.roomType,
+              creatorId: '',
+              created: ''),
+      isCurrent: () => widget.isActive && widget.roomId == roomId,
+      onMenuRoute: (route) => _conversationMenuRoute = route,
+    );
+  }
+
   AppBar _header() {
     final colors = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 600;
     final showBack = !widget.embedded || widget.onBack != null;
     final unread = _unread;
     final roomId = widget.roomId;
@@ -888,43 +921,37 @@ class _MessagesPageState extends State<MessagesPage>
               icon: const BackButtonIcon())
           : null,
       titleSpacing: showBack ? 0 : 20,
-      title: InkWell(
-          onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute<void>(
-                  builder: (_) => ProfilePage(roomId: widget.roomId))),
-          child: Row(children: [
-            Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                    color: colors.primaryContainer,
-                    borderRadius: BorderRadius.circular(12)),
-                child: Icon(
-                    widget.roomType == 'direct'
-                        ? Icons.person_outline
-                        : Icons.group_outlined,
-                    size: 20,
-                    color: colors.onPrimaryContainer)),
-            const SizedBox(width: 10),
-            Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                  Text(widget.roomTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w600)),
-                  Text('Conversation',
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: colors.onSurfaceVariant)),
-                ])),
-          ])),
+      title: Row(children: [
+        Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+                color: colors.primaryContainer,
+                borderRadius: BorderRadius.circular(12)),
+            child: Icon(
+                widget.roomType == 'direct'
+                    ? Icons.person_outline
+                    : Icons.group_outlined,
+                size: 20,
+                color: colors.onPrimaryContainer)),
+        const SizedBox(width: 10),
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(widget.roomTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w600)),
+          Text('Conversation',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant)),
+        ])),
+      ]),
       actions: [
         if (unreadWarning != null && unread != null)
           IconButton(
@@ -939,7 +966,7 @@ class _MessagesPageState extends State<MessagesPage>
               ),
             )),
           ),
-        if (hasUnread)
+        if (!compact)
           IconButton(
               tooltip: 'Unread messages',
               icon: const Icon(Icons.mark_chat_unread_outlined),
@@ -948,15 +975,66 @@ class _MessagesPageState extends State<MessagesPage>
             tooltip: 'Search conversation',
             icon: const Icon(Icons.search),
             onPressed: () => setState(() => _searching = !_searching)),
-        IconButton(
-            tooltip: 'Refresh conversation',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _refresh),
-        IconButton(
-            tooltip: 'Settings',
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: () =>
-                safePushNamed(context, Constants().settingsPageRoute)),
+        PopupMenuButton<String>(
+            tooltip: 'Conversation options',
+            onSelected: (action) {
+              if (action == 'unread') _showUnread();
+              if (action == 'refresh') _refresh();
+              if (action == 'markdown') _toggleMarkdown();
+              if (action == 'profile') {
+                Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                        builder: (_) => ProfilePage(roomId: widget.roomId)));
+              }
+              if (action == 'settings') {
+                safePushNamed(context, Constants().settingsPageRoute);
+              }
+            },
+            itemBuilder: (_) => [
+                  if (compact)
+                    PopupMenuItem(
+                        value: 'unread',
+                        enabled: hasUnread,
+                        child: const Row(children: [
+                          Icon(Icons.mark_chat_unread_outlined, size: 20),
+                          SizedBox(width: 12),
+                          Text('Unread messages'),
+                        ])),
+                  const PopupMenuItem(
+                      value: 'refresh',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.refresh, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Refresh')),
+                      ])),
+                  PopupMenuItem(
+                      value: 'markdown',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(_renderMarkdown ? Icons.code_off : Icons.code,
+                            size: 20),
+                        const SizedBox(width: 12),
+                        Flexible(
+                            child: Text(_renderMarkdown
+                                ? 'Disable Markdown'
+                                : 'Enable Markdown')),
+                      ])),
+                  const PopupMenuItem(
+                      value: 'profile',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.info_outline, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Room details')),
+                      ])),
+                  if (widget.roomId.isNotEmpty) _favoriteMenuItem(),
+                  const PopupMenuItem(
+                      value: 'settings',
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.settings_outlined, size: 20),
+                        SizedBox(width: 12),
+                        Flexible(child: Text('Settings')),
+                      ])),
+                ]),
       ],
       bottom: PreferredSize(
           preferredSize: Size.fromHeight(_searching ? 65 : 1),
@@ -996,6 +1074,7 @@ class _MessagesPageState extends State<MessagesPage>
   @override
   Widget build(BuildContext context) {
     if (_renderingGeneration != currentAccountGeneration) {
+      _dismissConversationMenu();
       _clearTargetContext();
       _renderedMessages.clear();
       _messageAnchors.clear();
@@ -1139,12 +1218,6 @@ class _MessagesPageState extends State<MessagesPage>
               roomId: widget.roomId,
               roomTitle: widget.roomTitle,
               parentId: _replyThreadId,
-              leadingAction: IconButton(
-                tooltip:
-                    _renderMarkdown ? 'Disable Markdown' : 'Enable Markdown',
-                icon: Icon(_renderMarkdown ? Icons.code_off : Icons.code),
-                onPressed: _toggleMarkdown,
-              ),
               onCancelReply: () => setState(() => _replyThreadId = null),
               onSent: _refresh),
         ]));

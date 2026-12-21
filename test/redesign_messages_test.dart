@@ -443,11 +443,14 @@ void main() {
       widget.text.toPlainText() == 'Markdown message' &&
       _hasBoldSpan(widget.text));
 
+  Finder markdownSetting() => find.ancestor(
+      of: find.textContaining(RegExp(r'^(Enable|Disable) Markdown$')),
+      matching: find.byType(PopupMenuItem<String>));
+
   Future<void> toggleMarkdown(WidgetTester tester) async {
-    await tester.tap(find.byWidgetPredicate((widget) =>
-        widget is Tooltip &&
-        (widget.message == 'Enable Markdown' ||
-            widget.message == 'Disable Markdown')));
+    await tester.tap(find.byTooltip('Conversation options'));
+    await settle(tester);
+    await tester.tap(markdownSetting());
     await settle(tester);
     await drainDatabases(tester);
   }
@@ -459,7 +462,7 @@ void main() {
     expect(find.text('Incoming in room-a'), findsOneWidget);
   });
 
-  testWidgets('compact header keeps search and direct Settings',
+  testWidgets('compact header keeps search and moves unread into overflow',
       (tester) async {
     tester.view.physicalSize = const Size(390, 800);
     tester.view.devicePixelRatio = 1;
@@ -468,8 +471,12 @@ void main() {
     await showRoom(tester);
     expect(find.byTooltip('Search conversation'), findsOneWidget);
     expect(find.byTooltip('Unread messages'), findsNothing);
-    expect(find.byTooltip('Conversation options'), findsNothing);
-    expect(find.byTooltip('Settings'), findsOneWidget);
+    expect(find.byTooltip('Conversation options'), findsOneWidget);
+    await tester.tap(find.byTooltip('Conversation options'));
+    await tester.pumpAndSettle();
+    final unreadItem =
+        find.widgetWithText(PopupMenuItem<String>, 'Unread messages');
+    expect(tester.widget<PopupMenuItem<String>>(unreadItem).enabled, isFalse);
     expect(tester.takeException(), isNull);
   });
 
@@ -725,16 +732,68 @@ void main() {
     expect(copied?.trim(), 'HTML & readable');
   });
 
-  testWidgets('conversation Markdown toggle preserves rendered messages',
+  testWidgets('conversation Refresh reloads history from the menu',
       (tester) async {
     await showRoom(tester);
-    expect(find.byTooltip('Disable Markdown'), findsOneWidget);
-    await toggleMarkdown(tester);
+    int historyRequests() => transport.requests
+        .where((request) =>
+            request.method == 'GET' &&
+            request.queryParameters['roomId'] == 'room-a')
+        .length;
+    final before = historyRequests();
+    expect(before, greaterThan(0));
+    expect(find.byTooltip('Refresh conversation'), findsNothing);
+    expect(find.byTooltip('Settings'), findsNothing);
+    expect(find.byTooltip('Disable Markdown'), findsNothing);
+    await tester.tap(find.byTooltip('Conversation options'));
+    await settle(tester);
+    await tester.tap(find.text('Refresh'));
+    await settle(tester);
+    expect(historyRequests(), greaterThan(before));
+  });
+
+  testWidgets(
+      'conversation menu shows icon actions and toggles Markdown off and on',
+      (tester) async {
+    await showRoom(tester);
+    await tester.tap(find.byTooltip('Conversation options'));
+    await tester.pumpAndSettle();
+    final setting = markdownSetting();
+    expect(find.text('Disable Markdown'), findsOneWidget);
+    expect(find.byType(CheckedPopupMenuItem<String>), findsNothing);
+    for (final action in {
+      'Refresh': Icons.refresh,
+      'Disable Markdown': Icons.code_off,
+      'Room details': Icons.info_outline,
+      'Add to Favorites': Icons.star_border,
+      'Settings': Icons.settings_outlined,
+    }.entries) {
+      final item = find.ancestor(
+          of: find.text(action.key),
+          matching: find.byType(PopupMenuItem<String>));
+      final icon =
+          find.descendant(of: item, matching: find.byIcon(action.value));
+      expect(icon, findsOneWidget);
+      expect(tester.widget<Icon>(icon).size, 20);
+      expect(
+          find.descendant(
+              of: item,
+              matching: find.byWidgetPredicate(
+                  (widget) => widget is SizedBox && widget.width == 12)),
+          findsOneWidget);
+    }
+    await tester.tap(setting);
+    await settle(tester);
     expect(find.text('**Markdown message**'), findsOneWidget);
     expect(renderedMarkdown(), findsNothing);
-    expect(find.byTooltip('Enable Markdown'), findsOneWidget);
-    await toggleMarkdown(tester);
+    await tester.tap(find.byTooltip('Conversation options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Enable Markdown'), findsOneWidget);
+    expect(find.byIcon(Icons.code), findsOneWidget);
+    await tester.tap(setting);
+    await settle(tester);
     expect(renderedMarkdown(), findsOneWidget);
+    expect(find.text('**Markdown message**'), findsNothing);
   });
 
   testWidgets('Markdown preference persists after closing and reopening chat',
@@ -777,7 +836,9 @@ void main() {
       await tester.pumpAndSettle();
       await showRoom(tester);
       expect(find.text('Start the conversation'), findsOneWidget);
-      expect(find.byTooltip('Enable Markdown'), findsOneWidget);
+      await tester.tap(find.byTooltip('Conversation options'));
+      await tester.pumpAndSettle();
+      expect(find.text('Enable Markdown'), findsOneWidget);
     });
   });
 
@@ -849,7 +910,7 @@ void main() {
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
     expect(find.text('Disable Markdown'), findsOneWidget);
-    expect(find.byIcon(Icons.code_off), findsWidgets);
+    expect(find.byIcon(Icons.code_off), findsOneWidget);
     await tester.tap(find.text('Disable Markdown'));
     await settle(tester);
     expect(find.text('**Markdown message**'), findsOneWidget);
@@ -860,7 +921,7 @@ void main() {
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
     expect(find.text('Enable Markdown'), findsOneWidget);
-    expect(find.byIcon(Icons.code), findsWidgets);
+    expect(find.byIcon(Icons.code), findsOneWidget);
     await tester.tap(find.text('Enable Markdown'));
     await settle(tester);
     expect(renderedMarkdown(), findsOneWidget);
