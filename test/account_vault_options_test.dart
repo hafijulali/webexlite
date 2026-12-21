@@ -42,6 +42,26 @@ void main() {
         accountCredentialVault.aOptions.toMap()['migrateWithBackup'], 'true');
   });
 
+  test('path discovery failure is typed as unavailable, not another writer',
+      () async {
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      throw PlatformException(code: 'synthetic-path-unavailable');
+    });
+    addTearDown(() async {
+      await releaseStorageOwnership();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await expectLater(
+        acquireStorageOwnership(),
+        throwsA(predicate<Object>((error) =>
+            error.runtimeType.toString() == 'StorageOwnershipFailure' &&
+            error is StateError &&
+            !error.toString().contains('already open'))));
+  });
+
   test('macOS vault uses certificate-free Keychain only in debug mode', () {
     expect(
         accountCredentialVault.mOptions.toMap()['usesDataProtectionKeychain'],

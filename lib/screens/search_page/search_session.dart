@@ -49,11 +49,34 @@ class SearchSession {
   final _roomPage = _Page('/rooms');
   final _peoplePage = _Page('/people');
   final _errors = <String>{};
+  final _restMessageIds = <String>{};
+  bool _hydratingHistory = false;
   bool loading = false;
-  List<SearchResult> get results => _results.values.toList();
+  Iterable<SearchResult> get results => _results.values;
   bool get incomplete => _errors.isNotEmpty;
   bool get hasMore =>
       !_roomPage.done || !_peoplePage.done || _messagePages.isNotEmpty;
+
+  Future<void> loadCachedMessages(
+      Stream<dynamic> values, void Function() publish) async {
+    _hydratingHistory = true;
+    try {
+      await for (final value in values) {
+        if (!isCurrent()) return;
+        for (final row in _rows(value)) {
+          if (_results.length >= 100) break;
+          _add('message', row);
+        }
+        if (_results.length >= 100) break;
+      }
+    } catch (_) {
+      // Unavailable local history must not prevent a normal Webex search.
+    } finally {
+      _hydratingHistory = false;
+      _restMessageIds.clear();
+    }
+    if (isCurrent()) publish();
+  }
 
   static dynamic _read(Box<dynamic>? box, dynamic key) {
     try {
@@ -112,6 +135,13 @@ class SearchSession {
       ],
     ]) {
       if (data[key] != null && data[key] is! String) return;
+    }
+    if (type == 'message' && _hydratingHistory) {
+      if (refreshed) {
+        _restMessageIds.add(id);
+      } else if (_restMessageIds.contains(id)) {
+        return;
+      }
     }
     final fields = switch (type) {
       'room' => [row['title']],

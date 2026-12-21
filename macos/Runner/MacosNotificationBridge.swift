@@ -7,6 +7,8 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
   private let channel: FlutterMethodChannel
   private let center = UNUserNotificationCenter.current()
   private var generation = 0
+  private var dartReady = false
+  private var pendingActions: [[String: Any]] = []
 
   init(messenger: FlutterBinaryMessenger) {
     channel = FlutterMethodChannel(
@@ -25,12 +27,14 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "initialize":
-      // Do not prompt at startup. Discard stale notifications from prior runs;
-      // their in-memory account-bound click handlers no longer exist.
-      generation += 1
-      center.removeAllPendingNotificationRequests()
-      center.removeAllDeliveredNotifications()
+      // Dart installs its handler before this handshake. Existing notifications
+      // carry durable targets and must survive initialization after cold launch.
+      dartReady = true
       result(true)
+    case "takePendingActions":
+      let captured = pendingActions
+      pendingActions.removeAll()
+      result(captured)
     case "permission":
       center.getNotificationSettings { settings in
         let status: String
@@ -65,6 +69,13 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
       content.body = body
       content.sound = .default
       content.userInfo = ["token": id]
+      if let rawTarget = arguments["target"] {
+        guard let target = targetPayload(rawTarget) else {
+          result(FlutterError(code: "invalid", message: "Invalid notification target", details: nil))
+          return
+        }
+        content.userInfo["target"] = target
+      }
       center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
         DispatchQueue.main.async {
           guard let self = self else { result(false); return }
@@ -81,6 +92,7 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
       result(nil)
     case "clear":
       generation += 1
+      pendingActions.removeAll()
       center.removeAllPendingNotificationRequests()
       center.removeAllDeliveredNotifications()
       result(nil)
@@ -92,6 +104,21 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
   private func valid(_ id: String) -> Bool {
     return id.hasPrefix("webexlite.") && id.count <= 128 &&
       id.range(of: "^[a-zA-Z0-9.-]+$", options: .regularExpression) != nil
+  }
+
+  // Bound transport data here; Dart performs canonical room/UID/epoch parsing
+  // and the account coordinator remains the only navigation authority.
+  private func targetPayload(_ value: Any) -> [String: String]? {
+    guard let target = value as? [String: String],
+      Set(target.keys) == Set(["version", "roomId", "accountUid", "notificationEpoch", "eventId"]),
+      target["version"] == "1",
+      target["roomId"]?.isEmpty == false,
+      target["roomId"]!.count <= 512,
+      target["accountUid"]?.count == 36,
+      target["eventId"]?.count == 36,
+      let epoch = target["notificationEpoch"], !epoch.isEmpty, epoch.count <= 20,
+      epoch.range(of: "^[0-9]+$", options: .regularExpression) != nil else { return nil }
+    return target
   }
 
   private func cancel(_ id: String) {
@@ -106,11 +133,24 @@ final class MacosNotificationBridge: NSObject, UNUserNotificationCenterDelegate 
       let token = response.notification.request.content.userInfo["token"] as? String,
       valid(token) else { completionHandler(); return }
     DispatchQueue.main.async { [weak self] in
+      guard let self = self else { completionHandler(); return }
       NSApp.activate(ignoringOtherApps: true)
       NSApp.windows.first(where: { $0.contentViewController is FlutterViewController })?
         .makeKeyAndOrderFront(nil)
-      self?.cancel(token)
-      self?.channel.invokeMethod("clicked", arguments: token)
+      self.cancel(token)
+      if let rawTarget = response.notification.request.content.userInfo["target"],
+        let target = self.targetPayload(rawTarget) {
+        let action: [String: Any] = ["id": token, "target": target]
+        if self.dartReady {
+          self.channel.invokeMethod("clicked", arguments: action)
+        } else {
+          if self.pendingActions.count == 16 { self.pendingActions.removeFirst() }
+          self.pendingActions.append(action)
+        }
+      } else if response.notification.request.content.userInfo["target"] == nil {
+        // Legacy callbacks are meaningful only in the current Dart process.
+        if self.dartReady { self.channel.invokeMethod("clicked", arguments: token) }
+      }
       completionHandler()
     }
   }

@@ -29,6 +29,17 @@ String _date(DateTime value) =>
 String _time(DateTime value) =>
     '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
 
+class _VerifiedSessionIdentity {
+  const _VerifiedSessionIdentity(this.generation, this.box, this.account);
+  final int generation;
+  final Object? box;
+  final Map<String, dynamic> account;
+}
+
+// Successful /me responses belong to this exact runtime, never an imported
+// legacy `me` row. Expando keys do not keep retired API sessions alive.
+final _verifiedSessionIdentities = Expando<_VerifiedSessionIdentity>();
+
 class MessagesPage extends StatefulWidget {
   final String roomId;
   final String roomTitle;
@@ -67,7 +78,6 @@ class _MessagesPageState extends State<MessagesPage>
   // deliberately not a claim that /people/me has been freshly verified.
   int? _identityAccountGeneration;
   bool _accountRequested = false;
-  Future<void>? _accountLoading;
   bool _accountError = false;
   bool _renderMarkdown = true;
   int _renderingGeneration = currentAccountGeneration;
@@ -175,11 +185,13 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   void _scheduleRead() {
-    if (!mounted || _readScheduled || _unread == null) return;
+    if (!mounted || !_identityKnown || _readScheduled || _unread == null)
+      return;
     _readScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _readScheduled = false;
       if (!mounted ||
+          !_identityKnown ||
           !widget.isActive ||
           _unreadPickerOpen ||
           _jumpLoading ||
@@ -243,6 +255,17 @@ class _MessagesPageState extends State<MessagesPage>
   Future<void> _loadAccount() async {
     final generation = currentAccountGeneration;
     final api = context.read<WebexApis>();
+    final identityBox = currentUserDatabase;
+    var remembered = _verifiedSessionIdentities[api];
+    if (remembered != null &&
+        (remembered.generation != generation ||
+            !identical(remembered.box, identityBox) ||
+            (identityBox != null && !identityBox.isOpen) ||
+            databaseRestoreInProgress.value ||
+            databaseRestoreNeedsRecovery)) {
+      _verifiedSessionIdentities[api] = null;
+      remembered = null;
+    }
     final coordinator = accountCoordinator;
     final canonical = coordinator?.currentContext;
     final localOwner = canonical != null &&
@@ -265,17 +288,25 @@ class _MessagesPageState extends State<MessagesPage>
       };
       _identityAccountGeneration = generation;
       _renderMarkdown = _readMarkdownPreference();
+    } else if (remembered != null) {
+      _account = Map<String, dynamic>.of(remembered.account);
+      _identityAccountGeneration = generation;
+      _renderMarkdown = _readMarkdownPreference();
     }
+    final expectedId = localOwner?.account.userId ?? remembered?.account['id'];
     bool isCurrent() =>
         mounted &&
         generation == currentAccountGeneration &&
         identical(api, context.read<WebexApis>()) &&
+        identical(identityBox, currentUserDatabase) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery &&
         (localOwner == null ||
             (accountCoordinator?.activeUid == localOwner.uid &&
                 accountCoordinator?.currentContext?.uid == localOwner.uid &&
                 identical(accountCoordinator?.currentContext?.api, api)));
-    // Unknown/legacy identity still needs /me; a canonical identity does not
-    // block cache rendering on this optional background metadata refresh.
+    // Unknown identity needs /me only for ownership classification, not for
+    // displaying messages or sending with the already-authenticated API.
     try {
       final account = await (localOwner == null
               ? api.getMe()
@@ -286,7 +317,14 @@ class _MessagesPageState extends State<MessagesPage>
       if (id is! String || id.trim().isEmpty) {
         throw const FormatException('Missing account identity');
       }
-      if (localOwner != null && id != localOwner.account.userId) {
+      // Another mounted conversation can establish this session's identity
+      // while our /me is in flight. The first verified owner remains binding.
+      final verifiedNow = _verifiedSessionIdentities[api];
+      final currentProof = verifiedNow != null &&
+          verifiedNow.generation == generation &&
+          identical(verifiedNow.box, identityBox);
+      if ((expectedId != null && id != expectedId) ||
+          (currentProof && id != verifiedNow.account['id'])) {
         throw const FormatException(
             'Account identity does not match its owner');
       }
@@ -307,6 +345,17 @@ class _MessagesPageState extends State<MessagesPage>
         _identityAccountGeneration = generation;
         _accountError = false;
         _renderMarkdown = _readMarkdownPreference();
+        if (localOwner == null) {
+          _verifiedSessionIdentities[api] = _VerifiedSessionIdentity(
+              generation,
+              identityBox,
+              Map<String, dynamic>.unmodifiable({
+                'id': id,
+                'emails': List<String>.unmodifiable(emails),
+                if (_account?['displayName'] is String)
+                  'displayName': _account!['displayName'],
+              }));
+        }
       });
     } catch (_) {
       if (isCurrent()) setState(() => _accountError = true);
@@ -350,8 +399,15 @@ class _MessagesPageState extends State<MessagesPage>
     }
   }
 
+  bool get _identityKnown =>
+      _identityAccountGeneration == currentAccountGeneration &&
+      _account?['id'] is String &&
+      (_account!['id'] as String).trim().isNotEmpty &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery;
+
   bool _isOwn(Message message) {
-    if (_identityAccountGeneration != currentAccountGeneration) return false;
+    if (!_identityKnown) return false;
     final id = _account?['id'];
     if (id is String && id.isNotEmpty && message.personId == id) return true;
     final email = message.personEmail?.trim().toLowerCase();
@@ -630,15 +686,22 @@ class _MessagesPageState extends State<MessagesPage>
         for (final group in _threads.groups) {
           if (group.id == parentId) parent = group.original;
         }
-        parent ??= Message.fromJson(await api
-            .getMessage(parentId, roomId: room)
-            .timeout(const Duration(seconds: 15)));
-        if (!current()) return;
-        if (parent.id != parentId ||
-            parent.roomId != room ||
-            parent.parentId?.isNotEmpty == true) {
-          throw StateError('Original unavailable');
+        if (parent == null) {
+          try {
+            final candidate = Message.fromJson(await api
+                .getMessage(parentId, roomId: room)
+                .timeout(const Duration(seconds: 15)));
+            if (candidate.id == parentId &&
+                candidate.roomId == room &&
+                candidate.parentId?.isNotEmpty != true) {
+              parent = candidate;
+            }
+          } catch (_) {
+            // The reply itself was verified. A deleted or temporarily
+            // inaccessible parent must not make that unread reply unreachable.
+          }
         }
+        if (!current()) return;
       }
       if (!mounted || !current()) return;
       final anchor = _messageAnchors[target.id]?.currentContext ??
@@ -660,7 +723,9 @@ class _MessagesPageState extends State<MessagesPage>
           ..addListener(_threadChanged);
         _contextMessages = [if (parent != null) parent, target];
         _contextThreads!.updateMessages(_contextMessages!);
-        if (parent != null) _contextThreads!.thread(parent.id).expanded = true;
+        if (parentId != null && parentId.isNotEmpty) {
+          _contextThreads!.thread(parentId).expanded = true;
+        }
       } else if (parent != null) {
         _threads.thread(parent.id).expanded = true;
       }
@@ -674,9 +739,6 @@ class _MessagesPageState extends State<MessagesPage>
           _searching = false;
         }
       });
-      if (_identityAccountGeneration != currentAccountGeneration) {
-        await _accountLoading;
-      }
       if (!current()) return;
       await WidgetsBinding.instance.endOfFrame;
       if (!current()) return;
@@ -874,7 +936,7 @@ class _MessagesPageState extends State<MessagesPage>
     }
     if (!_accountRequested) {
       _accountRequested = true;
-      _accountLoading = _loadAccount();
+      unawaited(_loadAccount());
     }
     // Depend on route visibility, including a covering route being popped.
     ModalRoute.isCurrentOf(context);
@@ -922,40 +984,35 @@ class _MessagesPageState extends State<MessagesPage>
               return _searchResults(state);
             }
             if (state is MessagesLoaded) {
-              // Unknown identity must not paint provisional incoming bubbles.
-              // A matching canonical account is already enough to classify.
-              if (_identityAccountGeneration != currentAccountGeneration) {
-                return Center(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  if (_accountError) ...[
-                    const Icon(Icons.error_outline),
-                    const SizedBox(height: 12),
-                    const Text('Unable to identify your account'),
-                    TextButton.icon(
-                        onPressed: () => setState(() {
-                              _accountError = false;
-                              _accountRequested = false;
-                            }),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Retry account')),
-                  ] else ...[
-                    const CircularProgressIndicator(),
-                    const SizedBox(height: 16),
-                    const Text('Preparing conversation…'),
-                  ],
-                ]));
+              if (databaseRestoreInProgress.value ||
+                  databaseRestoreNeedsRecovery) {
+                return const Center(
+                    child: Text('Conversation unavailable during restore.'));
               }
               _renderedState = networkState;
               _scheduleRead();
               WidgetsBinding.instance
                   .addPostFrameCallback((_) => _loadOlderIfNeeded());
               return Column(children: [
+                if (!_identityKnown && _accountError)
+                  MaterialBanner(
+                      forceActionsBelow: true,
+                      content: const Text(
+                          'Account details unavailable. Message ownership is not yet verified.'),
+                      actions: [
+                        TextButton(
+                            onPressed: () => setState(() {
+                                  _accountError = false;
+                                  _accountRequested = false;
+                                }),
+                            child: const Text('Retry account')),
+                      ]),
                 if (state.isRefreshing) const LinearProgressIndicator(),
                 if (state.refreshError != null)
                   MaterialBanner(content: Text(state.refreshError!), actions: [
                     TextButton(onPressed: _refresh, child: const Text('Retry')),
                   ]),
-                if (state.deleteError != null)
+                if (_identityKnown && state.deleteError != null)
                   MaterialBanner(
                     content: Text(state.deleteError!),
                     actions: [
@@ -1076,9 +1133,22 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   Widget _thread(MessagesLoaded state) {
+    final preferences = accountPreferencesDatabase ?? settingsDatabase;
+    if (preferences == null || !preferences.isOpen) {
+      return _threadContents(state, expandThreads: false);
+    }
+    final key = Constants().expandMessageThreadsSettingsKey;
+    return StreamBuilder(
+      stream: preferences.watch(key: key),
+      builder: (context, _) => _threadContents(state,
+          expandThreads: preferences.isOpen && preferences.get(key) == true),
+    );
+  }
+
+  Widget _threadContents(MessagesLoaded state, {required bool expandThreads}) {
     final threads = _displayThreads;
     threads.updateMessages(_contextMessages ?? state.messages,
-        deletedIds: state.deletedMessageIds);
+        deletedIds: state.deletedMessageIds, expandThreads: expandThreads);
     final groups = threads.groups;
     if (groups.isEmpty) {
       return Center(
@@ -1175,6 +1245,7 @@ class _MessagesPageState extends State<MessagesPage>
                 message: message,
                 renderMarkdown: _renderMarkdown,
                 isOwn: own,
+                ownershipKnown: _identityKnown,
                 metadataAction: metadataAction,
                 senderName: own && _account?['displayName'] is String
                     ? Future.value(_account!['displayName'] as String)
@@ -1307,6 +1378,7 @@ void showImages(BuildContext context, List<String> urls,
 class _MessageBubble extends StatelessWidget {
   final Message message;
   final bool isOwn;
+  final bool ownershipKnown;
   final bool renderMarkdown;
   final Future<String> senderName;
   final ValueChanged<LongPressStartDetails> onMenu;
@@ -1314,6 +1386,7 @@ class _MessageBubble extends StatelessWidget {
   const _MessageBubble(
       {required this.message,
       required this.isOwn,
+      required this.ownershipKnown,
       required this.renderMarkdown,
       required this.senderName,
       this.metadataAction,
@@ -1325,101 +1398,121 @@ class _MessageBubble extends StatelessWidget {
     final body = MessageBody.plainText(
         text: message.text, markdown: message.markdown, html: message.html);
     final files = message.files ?? const <String>[];
-    return Align(
-      key: ValueKey('${isOwn ? 'own' : 'incoming'}-message-${message.id}'),
-      alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
-      child: FractionallySizedBox(
-        widthFactor: .9,
-        alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
+    final alignment = !ownershipKnown
+        ? Alignment.center
+        : isOwn
+            ? Alignment.centerRight
+            : Alignment.centerLeft;
+    return Semantics(
+        label: ownershipKnown ? null : 'Message ownership unverified',
         child: Align(
-          alignment: isOwn ? Alignment.centerRight : Alignment.centerLeft,
-          child: Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: GestureDetector(
-                onLongPressStart: onMenu,
-                onSecondaryTapDown: (details) => onMenu(LongPressStartDetails(
-                    globalPosition: details.globalPosition,
-                    localPosition: details.localPosition)),
-                child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: isOwn
-                        ? CrossAxisAlignment.end
-                        : CrossAxisAlignment.start,
-                    children: [
-                      FutureBuilder<String>(
-                          future: senderName,
-                          builder: (context, snapshot) => Padding(
-                              padding:
-                                  const EdgeInsets.only(left: 2, bottom: 6),
-                              child: Text(
-                                  snapshot.data ??
-                                      message.personEmail ??
-                                      'Unknown sender',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .labelMedium
-                                      ?.copyWith(
-                                          fontWeight: FontWeight.w600,
-                                          color: colors.onSurfaceVariant)))),
-                      Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                              color: isOwn
-                                  ? colors.primaryContainer
-                                  : colors.surfaceContainerHigh,
-                              borderRadius: BorderRadius.only(
-                                  topLeft: Radius.circular(isOwn ? 14 : 4),
-                                  topRight: Radius.circular(isOwn ? 4 : 14),
-                                  bottomLeft: const Radius.circular(14),
-                                  bottomRight: const Radius.circular(14))),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (body.isNotEmpty)
-                                  MessageBody(
-                                      text: message.text,
-                                      markdown: message.markdown,
-                                      html: message.html,
-                                      enabled: renderMarkdown,
-                                      style: (Theme.of(context)
-                                                  .textTheme
-                                                  .bodyMedium ??
-                                              const TextStyle())
-                                          .copyWith(
-                                              height: 1.55,
-                                              color: isOwn
-                                                  ? colors.onPrimaryContainer
-                                                  : colors.onSurface)),
-                                if (files.isNotEmpty)
-                                  Padding(
-                                      padding: EdgeInsets.only(
-                                          top: body.isEmpty ? 0 : 10),
-                                      child: MessageAttachments(files: files)),
-                              ])),
-                      if (message.created != null || metadataAction != null)
-                        Padding(
-                            padding: const EdgeInsets.only(
-                                top: 6, left: 2, right: 2),
-                            child:
-                                Row(mainAxisSize: MainAxisSize.min, children: [
-                              if (message.created != null)
-                                Text(_time(message.created!.toLocal()),
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(
-                                            color: colors.onSurfaceVariant)),
-                              if (metadataAction != null) ...[
-                                if (message.created != null)
-                                  const SizedBox(width: 4),
-                                metadataAction!,
-                              ],
-                            ])),
-                    ]),
-              )),
-        ),
-      ),
-    );
+          key: ValueKey(
+              '${!ownershipKnown ? 'neutral' : isOwn ? 'own' : 'incoming'}-message-${message.id}'),
+          alignment: alignment,
+          child: FractionallySizedBox(
+            widthFactor: .9,
+            alignment: alignment,
+            child: Align(
+              alignment: alignment,
+              child: Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: GestureDetector(
+                    onLongPressStart: onMenu,
+                    onSecondaryTapDown: (details) => onMenu(
+                        LongPressStartDetails(
+                            globalPosition: details.globalPosition,
+                            localPosition: details.localPosition)),
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: !ownershipKnown
+                            ? CrossAxisAlignment.center
+                            : isOwn
+                                ? CrossAxisAlignment.end
+                                : CrossAxisAlignment.start,
+                        children: [
+                          FutureBuilder<String>(
+                              future: senderName,
+                              builder: (context, snapshot) => Padding(
+                                  padding:
+                                      const EdgeInsets.only(left: 2, bottom: 6),
+                                  child: Text(
+                                      snapshot.data ??
+                                          message.personEmail ??
+                                          'Unknown sender',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelMedium
+                                          ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                              color:
+                                                  colors.onSurfaceVariant)))),
+                          Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                  color: !ownershipKnown
+                                      ? colors.surfaceContainer
+                                      : isOwn
+                                          ? colors.primaryContainer
+                                          : colors.surfaceContainerHigh,
+                                  borderRadius: BorderRadius.only(
+                                      topLeft: Radius.circular(
+                                          !ownershipKnown || isOwn ? 14 : 4),
+                                      topRight: Radius.circular(
+                                          !ownershipKnown || !isOwn ? 14 : 4),
+                                      bottomLeft: const Radius.circular(14),
+                                      bottomRight: const Radius.circular(14))),
+                              child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (body.isNotEmpty)
+                                      MessageBody(
+                                          text: message.text,
+                                          markdown: message.markdown,
+                                          html: message.html,
+                                          enabled: renderMarkdown,
+                                          style: (Theme.of(context)
+                                                      .textTheme
+                                                      .bodyMedium ??
+                                                  const TextStyle())
+                                              .copyWith(
+                                                  height: 1.55,
+                                                  color: isOwn
+                                                      ? colors
+                                                          .onPrimaryContainer
+                                                      : colors.onSurface)),
+                                    if (files.isNotEmpty)
+                                      Padding(
+                                          padding: EdgeInsets.only(
+                                              top: body.isEmpty ? 0 : 10),
+                                          child:
+                                              MessageAttachments(files: files)),
+                                  ])),
+                          if (message.created != null || metadataAction != null)
+                            Padding(
+                                padding: const EdgeInsets.only(
+                                    top: 6, left: 2, right: 2),
+                                child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (message.created != null)
+                                        Text(_time(message.created!.toLocal()),
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .labelSmall
+                                                ?.copyWith(
+                                                    color: colors
+                                                        .onSurfaceVariant)),
+                                      if (metadataAction != null) ...[
+                                        if (message.created != null)
+                                          const SizedBox(width: 4),
+                                        metadataAction!,
+                                      ],
+                                    ])),
+                        ]),
+                  )),
+            ),
+          ),
+        ));
   }
 }

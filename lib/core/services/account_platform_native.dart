@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:path_provider/path_provider.dart';
 import 'account_catalog_key.dart';
+import 'startup_failure.dart';
 
 RandomAccessFile? _ownership;
 Future<void>? _acquiring;
@@ -17,20 +18,36 @@ const accountCredentialVault = FlutterSecureStorage(
 Future<void> acquireStorageOwnership() => _acquiring ??= _acquire();
 
 Future<void> _acquire() async {
-  final directory = kReleaseMode
-      ? await getApplicationDocumentsDirectory()
-      : await getTemporaryDirectory();
-  await directory.create(recursive: true);
-  final file = File('${directory.path}/.webexlite-storage-writer.lock');
-  final handle = await file.open(mode: FileMode.append);
   try {
-    // Nonblocking OS lock: process exit releases it even after a crash.
-    await handle.lock(FileLock.exclusive);
-    _ownership = handle;
-  } catch (_) {
-    await handle.close();
-    throw StateError('WebexLite is already open for this storage profile. '
-        'Close its other window or process and try again.');
+    final directory = kReleaseMode
+        ? await getApplicationDocumentsDirectory()
+        : await getTemporaryDirectory();
+    await directory.create(recursive: true);
+    final file = File('${directory.path}/.webexlite-storage-writer.lock');
+    final handle = await file.open(mode: FileMode.append);
+    try {
+      // Nonblocking OS lock: process exit releases it even after a crash.
+      await handle.lock(FileLock.exclusive);
+      _ownership = handle;
+    } catch (error) {
+      await handle.close();
+      // Only known lock-conflict codes establish another writer. Permission,
+      // unsupported filesystem and other failures must not make that claim.
+      final conflictCode = Platform.isWindows
+          ? 33
+          : Platform.isMacOS
+              ? 35
+              : 11;
+      final conflict = error is FileSystemException &&
+          error.osError?.errorCode == conflictCode;
+      throw StorageOwnershipFailure(
+          conflict: conflict, sourceType: error.runtimeType.toString());
+    }
+  } on StorageOwnershipFailure {
+    rethrow;
+  } catch (error) {
+    throw StorageOwnershipFailure(
+        conflict: false, sourceType: error.runtimeType.toString());
   }
 }
 
@@ -57,7 +74,8 @@ Future<Box<dynamic>> openAccountCatalog() async {
 
 Future<Box<dynamic>> _openEncryptedCatalog() async {
   if (Hive.isBoxOpen('accounts')) {
-    throw StateError('Account catalog was opened outside its credential vault.');
+    throw StateError(
+        'Account catalog was opened outside its credential vault.');
   }
   final name = 'webexlite.account-catalog.key.v1.'
       '${kReleaseMode ? 'release' : 'debug'}';

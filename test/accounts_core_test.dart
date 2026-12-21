@@ -73,6 +73,32 @@ void main() {
     expect(repository.state.catalogRevision, 2);
   });
 
+  test('notification login epoch survives refresh and changes on logout/login',
+      () async {
+    final first = await repository.upsertVerified(identity('A'));
+    final epoch = first.toMap()['notificationEpoch'];
+    expect(epoch, isA<int>());
+    await repository.persistRefresh(
+        first.uid, first.credentialRevision, token('A-refreshed'));
+    expect(repository.get(first.uid)!.toMap()['notificationEpoch'], epoch);
+    await repository.signOut(first.uid);
+    expect(repository.get(first.uid)!.toMap()['notificationEpoch'],
+        greaterThan(epoch as int));
+    final next = await repository.upsertVerified(identity('A'));
+    expect(next.toMap()['notificationEpoch'], greaterThan(epoch));
+  });
+
+  test('old account maps default notification epoch and reject invalid epoch',
+      () async {
+    final first = await repository.upsertVerified(identity('A'));
+    final old = first.toMap()..remove('notificationEpoch');
+    expect(AccountRecord.fromMap(old).toMap()['notificationEpoch'], 0);
+    expect(() => AccountRecord.fromMap({...old, 'notificationEpoch': -1}),
+        throwsFormatException);
+    expect(() => AccountRecord.fromMap({...old, 'notificationEpoch': '1'}),
+        throwsFormatException);
+  });
+
   test('namespaces and preferences are isolated per immutable UID', () async {
     final a = await repository.upsertVerified(identity('A'));
     final b = await repository.upsertVerified(identity('B'));

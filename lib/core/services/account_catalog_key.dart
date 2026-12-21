@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:hive_ce/hive.dart';
+import 'startup_failure.dart';
 
 /// Coalesces first-open callers before they can generate different vault keys.
 class AccountCatalogLoader {
@@ -49,8 +50,7 @@ Future<List<int>> loadAccountCatalogKey({
     final key = base64Decode(encoded);
     if (key.length != 32) throw StateError('Invalid stored key.');
     return List<int>.unmodifiable(key);
-  } catch (_) {
-    throw StateError('The account credential vault is unavailable. '
-        'No account database was replaced.');
+  } catch (error) {
+    throw CredentialVaultFailure(sourceType: error.runtimeType.toString());
   }
 }

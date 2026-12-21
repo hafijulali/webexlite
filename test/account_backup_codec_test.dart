@@ -73,6 +73,37 @@ Uint8List archiveEnvelope(Map<String, dynamic> data) {
 
 void main() {
   const exporter = DatabaseBackupExporter();
+  test('old eleven-store account backups gain empty canonical drafts stores',
+      () {
+    final data = envelope(exporter.encode(accountSnapshot()));
+    final accounts = (data['manifest'] as Map)['accounts'] as Map;
+    for (final uid in [uidA, uidB]) {
+      final names = accounts[uid] as Map;
+      final draftName = names.remove('drafts');
+      if (draftName != null) (data['boxes'] as Map).remove(draftName);
+    }
+    final decoded = DatabaseBackupImporter().decode(archiveEnvelope(data));
+    for (final uid in [uidA, uidB]) {
+      expect(decoded[AccountStorage.namespace(uid, 'drafts')], isEmpty);
+      expect(
+          ((decoded[backupMetadata]!['manifest'] as Map)['accounts']
+              as Map)[uid],
+          AccountStorage.namesFor(uid));
+    }
+  });
+
+  test('draft stores round trip while partial manifests remain rejected', () {
+    final source = accountSnapshot();
+    final name = AccountStorage.namespace(uidA, 'drafts');
+    source[name]!['synthetic-room'] = {'version': 1, 'text': 'Unsent fixture'};
+    expect(DatabaseBackupImporter().decode(exporter.encode(source)), source);
+    final data = envelope(exporter.encode(source));
+    final names = ((data['manifest'] as Map)['accounts'] as Map)[uidA] as Map;
+    (data['boxes'] as Map).remove(names.remove('messages'));
+    expect(() => DatabaseBackupImporter().decode(archiveEnvelope(data)),
+        throwsFormatException);
+  });
+
   test('v2 moves reserved metadata into strict versioned manifest envelope',
       () {
     final data = envelope(exporter.encode(accountSnapshot()));
@@ -95,6 +126,30 @@ void main() {
     expect(decoded['quarantine_webexlite']!['unbound-draft'], isA<Uint8List>());
   });
 
+  test(
+      'account epoch is optional in older backups but unknown keys stay invalid',
+      () {
+    final importer = DatabaseBackupImporter();
+    final old = accountSnapshot();
+    for (final row in old['accounts']!.values) {
+      (row as Map).remove('notificationEpoch');
+    }
+    final decoded = importer.decode(exporter.encode(old));
+    expect(
+        AccountRecord.fromMap(decoded['accounts']![uidA] as Map)
+            .notificationEpoch,
+        0);
+    final current = accountSnapshot();
+    (current['accounts']![uidA] as Map)['notificationEpoch'] = 5;
+    expect(
+        AccountRecord.fromMap(importer
+                .decode(exporter.encode(current))['accounts']![uidA] as Map)
+            .notificationEpoch,
+        5);
+    (current['accounts']![uidA] as Map)['unknownAccountField'] = true;
+    expect(() => exporter.encode(current), throwsFormatException);
+  });
+
   test('v2 retains retired device preference keys for archive compatibility',
       () {
     final source = accountSnapshot();
@@ -107,6 +162,74 @@ void main() {
     expect(decoded['settings'], source['settings']);
     expect(decoded['settings']!['Subtitle'], isTrue);
     expect(decoded['settings']!['MessageOverlay'], isFalse);
+  });
+
+  Map<String, dynamic> oldUpdatePreferenceEnvelope() {
+    final data = envelope(exporter.encode(accountSnapshot()));
+    final quarantine = (data['boxes'] as Map)['quarantine_settings'] as List;
+    for (final key in [
+      'app_update_automatic_checks',
+      'app_update_automatic_downloads'
+    ]) {
+      quarantine.add([
+        ['string', key],
+        ['bool', false]
+      ]);
+    }
+    quarantine.add([
+      ['string', 'retained-note'],
+      ['string', 'Synthetic retained note']
+    ]);
+    return data;
+  }
+
+  test(
+      'old v2 quarantined update flags become active preferences without data loss',
+      () {
+    final data = oldUpdatePreferenceEnvelope();
+    final decoded = DatabaseBackupImporter().decode(archiveEnvelope(data));
+    expect(decoded['settings']!['app_update_automatic_checks'], isFalse);
+    expect(decoded['settings']!['app_update_automatic_downloads'], isFalse);
+    expect(decoded['quarantine_settings'],
+        {'retained-note': 'Synthetic retained note'});
+    expect(DatabaseBackupImporter().decode(exporter.encode(decoded)), decoded);
+  });
+
+  test('old v2 update-flag compatibility rejects nonboolean values', () {
+    final data = oldUpdatePreferenceEnvelope();
+    final quarantine = (data['boxes'] as Map)['quarantine_settings'] as List;
+    (quarantine.first as List)[1] = ['string', 'false'];
+    expect(() => DatabaseBackupImporter().decode(archiveEnvelope(data)),
+        throwsFormatException);
+  });
+
+  for (final value in [false, true]) {
+    test(
+        'old v2 update-flag compatibility rejects duplicate active value $value',
+        () {
+      final data = oldUpdatePreferenceEnvelope();
+      ((data['boxes'] as Map)['settings'] as List).add([
+        ['string', 'app_update_automatic_checks'],
+        ['bool', value]
+      ]);
+      expect(() => DatabaseBackupImporter().decode(archiveEnvelope(data)),
+          throwsFormatException);
+    });
+  }
+
+  test(
+      'old v2 update-flag compatibility does not relax other quarantine restrictions',
+      () {
+    final data = oldUpdatePreferenceEnvelope();
+    ((data['boxes'] as Map)['quarantine_settings'] as List).add([
+      ['string', 'AppTheme'],
+      ['string', 'Dark']
+    ]);
+    expect(() => DatabaseBackupImporter().decode(archiveEnvelope(data)),
+        throwsFormatException);
+    final source = accountSnapshot();
+    source['quarantine_settings']!['app_update_automatic_checks'] = false;
+    expect(() => exporter.encode(source), throwsFormatException);
   });
 
   final invalid = <String, void Function(Map<String, Map<dynamic, dynamic>>)>{

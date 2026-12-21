@@ -4,6 +4,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
+import 'package:webexlite/core/services/history_storage.dart';
 
 import '../search_session.dart';
 import 'search_event.dart';
@@ -15,6 +16,7 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   final Box<dynamic>? _rooms = roomsDatabase;
   final Box<dynamic>? _people = peopleDatabase;
   final Box<dynamic>? _messages = messagesDatabase;
+  final _messagesHistory = messagesHistory;
   final int _accountGeneration = currentAccountGeneration;
   bool get _active =>
       !isClosed && _accountGeneration == currentAccountGeneration;
@@ -71,7 +73,12 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       });
       await waiting.future;
       if (!current()) return;
-      await session.refresh(publish);
+      final history = _messagesHistory;
+      await Future.wait([
+        session.refresh(publish),
+        if (_messages == null && history != null)
+          session.loadCachedMessages(history.values(), publish),
+      ]);
       if (!current() || emit.isDone) return;
       _publish(session, emit);
       await _cache(session, current);
@@ -129,9 +136,12 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   Future<void> _cache(SearchSession session, bool Function() current) async {
     if (!current() || session.incomplete) return;
     try {
-      await _search?.putAll({
-        session.query.toLowerCase():
-            session.results.map((r) => r.toJson()).toList(),
+      final cache = _search;
+      if (cache == null) return;
+      await HistoryCache(() async => cache, isCurrent: current).putRows(
+          session.query.toLowerCase(),
+          session.results.take(100),
+          (result) => result.toJson(), {
         '${session.query.toLowerCase()}_schema': 3,
         '${session.query.toLowerCase()}_cached_at':
             DateTime.now().millisecondsSinceEpoch,

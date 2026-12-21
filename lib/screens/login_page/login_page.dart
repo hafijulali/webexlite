@@ -8,13 +8,19 @@ import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/custom/widgets/staged_session_transfer.dart';
 import 'package:webexlite/custom/widgets/database_backup_dialog.dart';
 
+import 'callback_uri.dart';
 import 'login_controller.dart';
 import 'login_gateway.dart';
 import 'account_oauth_scope.dart';
 import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
 
-const _backupShortcutEnabled =
-    bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true);
+@visibleForTesting
+bool developerBackupShortcutEnabled({
+  bool debugMode = kDebugMode,
+  bool featureEnabled =
+      const bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true),
+}) =>
+    debugMode && featureEnabled;
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key, this.controller});
@@ -62,8 +68,7 @@ class _LoginPageState extends State<LoginPage> {
           final uri = WebHelper.getCurrentUri();
           // Do not leave even a stale/unverified authorization code in browser
           // history. Validation still uses this captured URI and persisted state.
-          if (uri.queryParameters.containsKey('code') ||
-              uri.queryParameters.containsKey('error')) {
+          if (hasOAuthResponse(uri)) {
             WebHelper.clearOAuthCallback();
           }
           unawaited(_receiveCallback(uri));
@@ -93,7 +98,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   void _tapLogo() {
-    if (!_backupShortcutEnabled ||
+    if (!developerBackupShortcutEnabled() ||
         _backupOpen ||
         _accountBusy ||
         !_controller.canBegin) {
@@ -109,7 +114,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _openBackup() async {
-    if (!_backupShortcutEnabled || _accountBusy) return;
+    if (!developerBackupShortcutEnabled() || _accountBusy) return;
     setState(() => _backupOpen = true);
     try {
       await showDatabaseBackupDialog(context);
@@ -209,7 +214,7 @@ class _LoginPageState extends State<LoginPage> {
   Widget _brand(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return GestureDetector(
-        onTap: _backupShortcutEnabled ? _tapLogo : null,
+        onTap: developerBackupShortcutEnabled() ? _tapLogo : null,
         behavior: HitTestBehavior.opaque,
         child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),

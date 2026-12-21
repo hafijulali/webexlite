@@ -64,9 +64,9 @@ class _MeetingsPageState extends State<MeetingsPage> {
     }
   }
 
-  void _refresh() {
+  Future<void> _refresh() {
     _todayPagesRequested = 0;
-    context.read<MeetingsBloc>().add(const LoadMeetings(forceRefresh: true));
+    return context.read<MeetingsBloc>().refresh();
   }
 
   List<Meeting> _getTodayMeetings(List<Meeting> meetings) {
@@ -84,7 +84,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
   @override
   Widget build(BuildContext context) {
     Constants().currentPageRoute = Constants().meetingsPageRoute;
-    return BlocConsumer<MeetingsBloc, MeetingsState>(
+    final content = BlocConsumer<MeetingsBloc, MeetingsState>(
       listener: (context, state) {
         if (state is MeetingsLoading) {
           _todayPagesRequested = 0;
@@ -104,7 +104,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
             ),
           );
         } else if (state is MeetingsError) {
-          return Center(
+          return _scrollablePlaceholder(child: Center(
             child: Card(
               margin: const EdgeInsets.all(32),
               child: Padding(
@@ -152,7 +152,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
                 ),
               ),
             ),
-          );
+          ));
         } else if (state is MeetingsLoaded) {
           return LayoutBuilder(
               builder: (context, constraints) => Column(children: [
@@ -189,7 +189,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
                       if (state.meetings.isEmpty &&
                           !state.hasMore &&
                           state.isCurrentQuery) {
-                        return Stack(children: [
+                        return _scrollablePlaceholder(child: Stack(children: [
                           Center(
                             child: Card(
                               margin: const EdgeInsets.all(32),
@@ -249,7 +249,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
                               ),
                             ),
                           ),
-                        ]);
+                        ]));
                       }
 
                       return Column(
@@ -353,7 +353,7 @@ class _MeetingsPageState extends State<MeetingsPage> {
                             ),
                           Expanded(
                             child: displayedMeetings.isEmpty
-                                ? Center(
+                                ? _scrollablePlaceholder(child: Center(
                                     child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
@@ -397,8 +397,9 @@ class _MeetingsPageState extends State<MeetingsPage> {
                                         ),
                                       ],
                                     ),
-                                  )
+                                  ))
                                 : PackerCardList<Meeting>(
+                                    physics: const AlwaysScrollableScrollPhysics(),
                                     controller: _scrollController,
                                     items: displayedMeetings,
                                     hasMore: _showAllMeetings &&
@@ -535,5 +536,19 @@ class _MeetingsPageState extends State<MeetingsPage> {
         return Container();
       },
     );
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: content,
+    );
   }
+
+  Widget _scrollablePlaceholder({required Widget child}) => LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: child,
+          ),
+        ),
+      );
 }

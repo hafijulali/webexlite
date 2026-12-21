@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/accounts/account_coordinator.dart';
@@ -5,6 +7,7 @@ import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/screens/accounts_page/accounts_page.dart';
 import 'package:webexlite/screens/login_page/account_oauth_scope.dart';
 import 'package:webexlite/screens/login_page/login_controller.dart';
+import 'package:webexlite/init.dart' as app;
 
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 
@@ -33,6 +36,7 @@ class _Coordinator extends ChangeNotifier implements AccountCoordinator {
   final signouts = <String>[];
   bool failSwitch = false;
   bool disconnected = false;
+  bool imported = false;
   @override
   AccountContext? get currentContext =>
       disconnected || selected == null ? null : _SelectedContext(selected!);
@@ -43,7 +47,7 @@ class _Coordinator extends ChangeNotifier implements AccountCoordinator {
   @override
   bool get busy => false;
   @override
-  bool get legacyMode => false;
+  bool get legacyMode => imported;
   @override
   dynamic noSuchMethod(Invocation invocation) {
     if (invocation.memberName == #switchTo) {
@@ -68,6 +72,124 @@ class _SelectedContext extends Fake implements AccountContext {
 }
 
 void main() {
+  setUp(() {
+    app.legacyAccountProfile.value = null;
+    app.legacyProfileLoading.value = false;
+  });
+  tearDown(() {
+    app.legacyAccountProfile.value = null;
+    app.legacyProfileLoading.value = false;
+  });
+
+  testWidgets('working imported session is not shown as no saved accounts',
+      (tester) async {
+    final coordinator = _Coordinator()
+      ..imported = true
+      ..selected = null
+      ..entries.clear();
+    addTearDown(coordinator.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: AccountsPage(coordinator: coordinator, chooser: true)));
+    expect(find.text('Imported account'), findsOneWidget);
+    expect(find.text('No saved accounts. Add an account to get started.'),
+        findsNothing);
+    expect(find.textContaining('Sign in with Webex to connect an account.'),
+        findsNothing);
+    expect(find.byTooltip('Refresh account details'), findsOneWidget);
+  });
+
+  testWidgets('imported profile refresh updates details without sign-in',
+      (tester) async {
+    final coordinator = _Coordinator()
+      ..imported = true
+      ..selected = null
+      ..entries.clear();
+    addTearDown(coordinator.dispose);
+    final response = Completer<void>();
+    var requests = 0;
+    await tester.pumpWidget(MaterialApp(
+        home: AccountsPage(
+            coordinator: coordinator,
+            refreshImportedProfile: () async {
+              requests++;
+              app.legacyProfileLoading.value = true;
+              try {
+                await response.future;
+                app.legacyAccountProfile.value = {
+                  'id': 'synthetic-person',
+                  'displayName': 'Synthetic User',
+                  'emails': ['synthetic@example.invalid'],
+                };
+              } finally {
+                app.legacyProfileLoading.value = false;
+              }
+            })));
+    await tester.tap(find.byTooltip('Refresh account details'));
+    await tester.pump();
+    expect(find.text('Loading account details…'), findsOneWidget);
+    expect(
+        tester
+            .widget<IconButton>(
+                find.byKey(const ValueKey('refresh-imported-profile')))
+            .onPressed,
+        isNull);
+    expect(requests, 1);
+    response.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic User'), findsOneWidget);
+    expect(find.textContaining('synthetic@example.invalid'), findsOneWidget);
+    expect(find.textContaining('Connected imported account'), findsOneWidget);
+    expect(coordinator.switches, isEmpty);
+    expect(coordinator.accounts, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('imported profile failure preserves the card and offers retry',
+      (tester) async {
+    final coordinator = _Coordinator()
+      ..imported = true
+      ..selected = null
+      ..entries.clear();
+    addTearDown(coordinator.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: AccountsPage(
+            coordinator: coordinator,
+            refreshImportedProfile: () async {
+              throw StateError('private credential detail');
+            })));
+    await tester.tap(find.byTooltip('Refresh account details'));
+    await tester.pumpAndSettle();
+    expect(find.text('Imported account'), findsOneWidget);
+    expect(
+        find.text(
+            'Could not load account details. Your imported chats remain available.'),
+        findsOneWidget);
+    expect(find.textContaining('private credential'), findsNothing);
+    expect(
+        tester
+            .widget<IconButton>(
+                find.byKey(const ValueKey('refresh-imported-profile')))
+            .onPressed,
+        isNotNull);
+    expect(coordinator.switches, isEmpty);
+  });
+
+  testWidgets('legacy profile cannot appear in the canonical account list',
+      (tester) async {
+    app.legacyAccountProfile.value = {
+      'id': 'old-synthetic-person',
+      'displayName': 'Retired imported profile',
+    };
+    final coordinator = _Coordinator();
+    addTearDown(coordinator.dispose);
+    await tester
+        .pumpWidget(MaterialApp(home: AccountsPage(coordinator: coordinator)));
+    expect(
+        find.byKey(const ValueKey('imported-account-profile')), findsNothing);
+    expect(find.text('Retired imported profile'), findsNothing);
+    expect(find.text('Alice'), findsOneWidget);
+  });
+
   testWidgets(
       'saved imported account is selectable without a verification step',
       (tester) async {

@@ -133,6 +133,38 @@ class _FixtureApi extends WebexApis {
   }
 }
 
+// Positive visual captures need an identified account and a known sender.
+// Keep navigation/error fixtures above unchanged for all other tests.
+class _CaptureApi extends _FixtureApi {
+  static const _personId = 'capture-owner';
+  static const _email = 'capture@example.invalid';
+
+  @override
+  Future<Map<String, dynamic>> getMe() async => {
+        'id': _personId,
+        'emails': [_email],
+        'displayName': 'Capture User',
+      };
+
+  @override
+  Future<Map<String, dynamic>> getMessages(
+      {int max = 10, String roomId = '', String? before, String? after}) async {
+    final page = await super
+        .getMessages(max: max, roomId: roomId, before: before, after: after);
+    return {
+      ...page,
+      'items': [
+        for (final item in page['items'] as List)
+          {
+            ...item as Map<String, dynamic>,
+            'personId': _personId,
+            'personEmail': _email,
+          },
+      ],
+    };
+  }
+}
+
 // Implement rather than extend: DioApiClient's field initializer creates its
 // own asynchronous FileLogger even when WebexApis receives a quiet logger.
 class _FixtureApiClient implements DioApiClient {
@@ -1294,10 +1326,16 @@ void main() {
 
   testWidgets('capture actual desktop and mobile light and dark layouts',
       (tester) async {
+    api = _CaptureApi();
     final output = Directory(Platform.environment['WEBEXLITE_CAPTURE_DIR']!);
     await tester.runAsync(() => output.create(recursive: true));
-    Future<void> capture(String name) async {
+    Future<void> capture(String name, {bool chat = false}) async {
       await tester.pumpAndSettle();
+      if (chat) {
+        expect(find.text('Fixture message for room-a', findRichText: true),
+            findsOneWidget);
+        expect(find.text('Unable to identify your account'), findsNothing);
+      }
       final boundary = tester.renderObject<RenderRepaintBoundary>(
           find.byKey(const ValueKey('workspace-capture')));
       await tester.runAsync(() async {
@@ -1313,12 +1351,12 @@ void main() {
       final label = dark ? 'dark' : 'light';
       await mount(tester, 1440, dark: dark);
       await tester.tap(find.byKey(const ValueKey('room-room-a')));
-      await capture('desktop-$label');
+      await capture('desktop-$label', chat: true);
       await tester.pumpWidget(const SizedBox.shrink());
       await mount(tester, 390, dark: dark);
       await capture('mobile-inbox-$label');
       await tester.tap(find.byKey(const ValueKey('room-room-a')));
-      await capture('mobile-chat-$label');
+      await capture('mobile-chat-$label', chat: true);
       await tester.pumpWidget(const SizedBox.shrink());
     }
   }, skip: Platform.environment['WEBEXLITE_CAPTURE_DIR'] == null);

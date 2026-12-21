@@ -11,6 +11,7 @@ import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/theme/app_theme.dart';
 import 'package:webexlite/core/constants/constants.dart';
+import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/favorites_page/favorites_page.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
@@ -62,6 +63,42 @@ class _FavoritesApi extends Fake implements WebexApis {
       };
 }
 
+class _FavoriteWriteBox extends Fake implements Box<dynamic> {
+  _FavoriteWriteBox(this.inner,
+      {this.failWrite = false, this.failFlush = false});
+  final Box<dynamic> inner;
+  final bool failWrite;
+  final bool failFlush;
+  int flushes = 0;
+  @override
+  bool get isOpen => inner.isOpen;
+  @override
+  Iterable<dynamic> get values => inner.values;
+  @override
+  Iterable<dynamic> get keys => inner.keys;
+  @override
+  bool containsKey(dynamic key) => inner.containsKey(key);
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      inner.get(key, defaultValue: defaultValue);
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => inner.watch(key: key);
+  @override
+  Future<void> put(dynamic key, dynamic value) => failWrite
+      ? Future.error(StateError('synthetic-private-storage-detail'))
+      : inner.put(key, value);
+  @override
+  Future<void> delete(dynamic key) => failWrite
+      ? Future.error(StateError('synthetic-private-storage-detail'))
+      : inner.delete(key);
+  @override
+  Future<void> flush() async {
+    flushes++;
+    if (failFlush) throw StateError('synthetic-private-flush-detail');
+    await inner.flush();
+  }
+}
+
 void main() {
   late Directory directory;
   late _FavoritesApi api;
@@ -69,6 +106,7 @@ void main() {
   late int generation;
 
   setUp(() async {
+    await app.chatNotificationPreferences.drain;
     app.maxItems = 20;
     directory = await Directory.systemTemp.createTemp('webex-room-favorites-');
     Hive.init(directory.path);
@@ -96,6 +134,99 @@ void main() {
     app.currentAccountGeneration = generation;
     await directory.delete(recursive: true);
   });
+
+  Future<void> openAllRooms(WidgetTester tester) async {
+    await tester.pumpWidget(Provider<WebexApis?>.value(
+      value: api,
+      child: BlocProvider<RoomsBloc>.value(
+        value: bloc,
+        child: const MaterialApp(home: Scaffold(body: RoomsPage())),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byKey(const ValueKey('room-favorite-room')));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> finishFavoriteAction(
+      WidgetTester tester, bool Function() completed) async {
+    // Hive completes outside FakeAsync; alternate real IO turns with UI pumps.
+    // A bounded wait also lets failures dispose safely instead of leaking writes.
+    for (var attempt = 0; attempt < 100; attempt++) {
+      await tester.pump();
+      if (completed()) return;
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
+    }
+    expect(completed(), isTrue, reason: 'Favorite action did not complete');
+  }
+
+  testWidgets(
+      'favorite action reports unavailable storage instead of silently succeeding',
+      (tester) async {
+    app.favoritesDatabase = null;
+    await openAllRooms(tester);
+    await tester.tap(find.text('Add to Favorites'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not save favorite. Please try again.'),
+        findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('stale Rooms favorite menu cannot write the next account store',
+      (tester) async {
+    await openAllRooms(tester);
+    final next =
+        await tester.runAsync(() => Hive.openBox<dynamic>('next-favorites'));
+    app.currentAccountGeneration++;
+    app.favoritesDatabase = next;
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Add to Favorites'));
+      await next!.flush();
+    });
+    await tester.pumpAndSettle();
+    expect(next!.values, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('favorite action cannot write during database restore',
+      (tester) async {
+    await openAllRooms(tester);
+    app.databaseRestoreInProgress.value = true;
+    addTearDown(() => app.databaseRestoreInProgress.value = false);
+    await tester.runAsync(() => tester.tap(find.text('Add to Favorites')));
+    await tester.pumpAndSettle();
+    expect(app.favoritesDatabase!.values, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final failWrite in [true, false]) {
+    testWidgets(
+        'favorite add handles ${failWrite ? 'write' : 'flush'} failure visibly',
+        (tester) async {
+      final captured = _FavoriteWriteBox(app.favoritesDatabase!,
+          failWrite: failWrite, failFlush: !failWrite);
+      app.favoritesDatabase = captured;
+      await openAllRooms(tester);
+      await tester.runAsync(() => tester.tap(find.text('Add to Favorites')));
+      await finishFavoriteAction(
+          tester,
+          () => find
+              .text('Could not save favorite. Please try again.')
+              .evaluate()
+              .isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(find.text('Could not save favorite. Please try again.'),
+          findsOneWidget);
+      expect(find.textContaining('synthetic-private'), findsNothing);
+      expect(tester.takeException(), isNull);
+      if (!failWrite) expect(captured.flushes, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   Future<ValueNotifier<WebexApis>> openFavoritesRoute(WidgetTester tester,
       {WebexApis? selectedApi, bool narrow = false}) async {
@@ -146,6 +277,105 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final action in ['Remove from Favorites', 'Block']) {
+    testWidgets('Favorites $action reports failed favorite persistence safely',
+        (tester) async {
+      await openFavoritesRoute(tester);
+      app.favoritesDatabase =
+          _FavoriteWriteBox(app.favoritesDatabase!, failWrite: true);
+      await openSavedRoomMenu(tester);
+      final notice = action == 'Block'
+          ? 'Chat blocked. Could not remove it from Favorites.'
+          : 'Could not save favorite. Please try again.';
+      await tester.runAsync(() => tester.tap(find.text(action)));
+      await finishFavoriteAction(
+          tester, () => find.text(notice).evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(
+          find.text(action == 'Block'
+              ? 'Chat blocked. Could not remove it from Favorites.'
+              : 'Could not save favorite. Please try again.'),
+          findsOneWidget);
+      expect(app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isTrue);
+      expect(app.blockDatabase!.containsKey(_FavoritesApi.room.id),
+          action == 'Block');
+      expect(find.text(_FavoritesApi.room.title),
+          action == 'Block' ? findsNothing : findsOneWidget);
+      expect(find.textContaining('synthetic-private'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+      'Favorites Block reports favorite flush failure as partial success',
+      (tester) async {
+    await openFavoritesRoute(tester);
+    final favorites =
+        _FavoriteWriteBox(app.favoritesDatabase!, failFlush: true);
+    app.favoritesDatabase = favorites;
+    await openSavedRoomMenu(tester);
+    await tester.runAsync(() => tester.tap(find.text('Block')));
+    await finishFavoriteAction(
+        tester,
+        () => find
+            .text('Chat blocked. Could not remove it from Favorites.')
+            .evaluate()
+            .isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(favorites.flushes, 1);
+    expect(app.blockDatabase!.containsKey(_FavoritesApi.room.id), isTrue);
+    expect(find.text('Chat blocked. Could not remove it from Favorites.'),
+        findsOneWidget);
+    expect(find.text(_FavoritesApi.room.title), findsNothing);
+    expect(find.textContaining('synthetic-private'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Favorites Block flush failure must not delete the favorite',
+      (tester) async {
+    await openFavoritesRoute(tester);
+    final blocked = _FavoriteWriteBox(app.blockDatabase!, failFlush: true);
+    app.blockDatabase = blocked;
+    await openSavedRoomMenu(tester);
+    await tester.runAsync(() => tester.tap(find.text('Block')));
+    await finishFavoriteAction(
+        tester,
+        () => find
+            .text('Could not save favorite. Please try again.')
+            .evaluate()
+            .isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(blocked.flushes, 1);
+    expect(app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isTrue);
+    expect(find.text('Could not save favorite. Please try again.'),
+        findsOneWidget);
+    expect(find.textContaining('synthetic-private'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Favorites reload excludes retained blocked favorites',
+      (tester) async {
+    await openFavoritesRoute(tester);
+    await tester.runAsync(() async {
+      await app.blockDatabase!.put(_FavoritesApi.room.id, '');
+      await app.blockDatabase!.flush();
+    });
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(Provider<WebexApis?>.value(
+      value: api,
+      child: const MaterialApp(home: FavoritesPage()),
+    ));
+    await tester.pumpAndSettle();
+    expect(app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isTrue);
+    expect(find.text(_FavoritesApi.room.title), findsNothing);
+    expect(find.text('No Favorites'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final rightClick in [false, true]) {
     for (final global in [true, false]) {
       testWidgets(
@@ -161,7 +391,8 @@ void main() {
         expect(find.text('Remove from Favorites'), findsOneWidget);
         expect(find.text('Block'), findsOneWidget);
         for (final icon in tester.widgetList<Icon>(find.descendant(
-            of: find.byType(PopupMenuItem<void>), matching: find.byType(Icon)))) {
+            of: find.byType(PopupMenuItem<void>),
+            matching: find.byType(Icon)))) {
           expect(icon.size, 20);
         }
         expect(tester.widget<Icon>(find.byIcon(Icons.block)).color,
@@ -192,6 +423,35 @@ void main() {
     }
   }
 
+  testWidgets('Favorites route can add a saved chat to a custom section',
+      (tester) async {
+    app.accountPreferencesDatabase = app.settingsDatabase;
+    addTearDown(() => app.accountPreferencesDatabase = null);
+    final sections = ChatSections.capture();
+    final id = await tester.runAsync(() => sections.create('Engineering'));
+    await openFavoritesRoute(tester);
+    await openSavedRoomMenu(tester);
+    final action = find.text('Add to section');
+    expect(action, findsOneWidget);
+    expect(
+        find.descendant(
+            of: find.byType(PopupMenuItem<void>),
+            matching: find.byIcon(Icons.folder_outlined)),
+        findsOneWidget);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.text('Engineering')));
+    await tester.pumpAndSettle();
+    expect(
+        sections.sections
+            .singleWhere((section) => section.id == id)
+            .rooms
+            .map((room) => room.id),
+        [_FavoritesApi.room.id]);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Favorites route has no decorative row star and opens saved chat',
       (tester) async {
     await openFavoritesRoute(tester);
@@ -217,6 +477,8 @@ void main() {
         // Drain in that same order before checking the asynchronously reloaded UI.
         await app.favoritesDatabase!.flush();
       });
+      await finishFavoriteAction(
+          tester, () => find.text(_FavoritesApi.room.title).evaluate().isEmpty);
       await tester.pumpAndSettle();
       expect(
           app.favoritesDatabase!.containsKey(_FavoritesApi.room.id), isFalse);

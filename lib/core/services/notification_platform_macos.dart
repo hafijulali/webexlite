@@ -1,13 +1,18 @@
 import 'package:flutter/services.dart';
 
 import 'notification_platform.dart';
+import 'notification_tap_payload.dart';
 
 /// Uses Runner's UNUserNotificationCenter bridge, not the Awesome macOS stub.
-class MacosNotificationPlatform implements NotificationPlatform {
+class MacosNotificationPlatform
+    implements NotificationPlatform, NotificationIntentSource {
   static const _channel = MethodChannel('webexlite/macos_notifications');
   final _prefix =
       'webexlite.${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}';
   final _clicks = <String, void Function()>{};
+  final _waiting = <NotificationTapPayload>[];
+  void Function(NotificationTapPayload)? _intentHandler;
+  Future<void>? _initialization;
   var _nextId = 0;
   var _generation = 0;
   var _available = false;
@@ -16,20 +21,62 @@ class MacosNotificationPlatform implements NotificationPlatform {
   bool get isForeground => true; // The page checks native window lifecycle.
 
   @override
-  Future<void> initialize() async {
+  void setIntentHandler(void Function(NotificationTapPayload)? handler) {
+    _intentHandler = handler;
+    if (handler == null) return;
+    final waiting = _waiting.toList();
+    _waiting.clear();
+    for (final target in waiting) {
+      handler(target);
+    }
+  }
+
+  void _receive(dynamic arguments) {
+    if (arguments is String) {
+      _clicks.remove(arguments)?.call();
+      return;
+    }
+    if (arguments is! Map) return;
+    final raw = arguments['target'];
+    if (raw is! Map ||
+        raw.entries
+            .any((entry) => entry.key is! String || entry.value is! String)) {
+      return;
+    }
+    final target = NotificationTapPayload.parse(Map<String, String?>.from(raw));
+    if (target == null) return;
+    _clicks.remove(arguments['id']);
+    final handler = _intentHandler;
+    if (handler != null) {
+      handler(target);
+    } else {
+      if (_waiting.length == 16) _waiting.removeAt(0);
+      _waiting.add(target);
+    }
+  }
+
+  @override
+  Future<void> initialize() => _initialization ??= _initialize();
+
+  Future<void> _initialize() async {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'clicked' && call.arguments is String) {
-        _clicks.remove(call.arguments)?.call();
-      }
+      if (call.method == 'clicked') _receive(call.arguments);
     });
     try {
       _available = await _channel.invokeMethod<bool>('initialize') ?? false;
+      if (!_available) return;
+      final pending =
+          await _channel.invokeListMethod<dynamic>('takePendingActions');
+      for (final action in pending?.take(16) ?? const []) {
+        _receive(action);
+      }
     } catch (_) {
       _available = false;
     }
   }
 
   Future<NotificationPermission> _permission(String method) async {
+    await initialize();
     if (!_available) return NotificationPermission.unsupported;
     try {
       return switch (await _channel.invokeMethod<String>(method)) {
@@ -80,6 +127,8 @@ class MacosNotificationPlatform implements NotificationPlatform {
         'id': id,
         'title': content.title,
         'body': content.body,
+        if (content is RoutedNotificationContent)
+          'target': content.target.toMap(),
       });
       if (generation != _generation) {
         _clicks.remove(id);
@@ -100,6 +149,9 @@ class MacosNotificationPlatform implements NotificationPlatform {
   Future<void> clear() async {
     ++_generation;
     _clicks.clear();
+    // Capture a cold-start action before clearing native items. Initial null
+    // account publication is not logout; the coordinator owns UID/epoch fences.
+    await initialize();
     if (_available) {
       try {
         await _channel.invokeMethod<void>('clear');

@@ -6,6 +6,7 @@ import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
+import '../../core/services/chat_sections.dart';
 import '../../init.dart';
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
@@ -69,6 +70,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
     final rooms = <Room>[];
 
     for (final id in favoriteIds) {
+      if (blockDatabase?.containsKey(id) ?? false) continue;
       final roomData = favoritesDatabase?.get(id);
       if (roomData != null) {
         try {
@@ -108,10 +110,50 @@ class _FavoritesPageState extends State<FavoritesPage> {
     );
   }
 
+  Future<void> _chooseSection(
+      Room room, ChatSections sections, WebexApis? api, int generation) async {
+    if (!_isCurrentAccount(api, generation) || !sections.isCurrent) return;
+    var saving = false;
+    await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => SimpleDialog(
+              title: const Text('Add to section'),
+              children: [
+                for (final section in sections.sections)
+                  SimpleDialogOption(
+                      child: Text(section.name),
+                      onPressed: () async {
+                        if (saving ||
+                            !sections.isCurrent ||
+                            !_isCurrentAccount(api, generation)) return;
+                        saving = true;
+                        try {
+                          await sections.setRoom(section.id, room,
+                              included: true);
+                          if (_isCurrentAccount(api, generation) &&
+                              sections.isCurrent &&
+                              dialogContext.mounted &&
+                              ModalRoute.of(dialogContext)?.isCurrent == true) {
+                            Navigator.pop(dialogContext);
+                          }
+                        } catch (_) {
+                          saving = false;
+                          if (_isCurrentAccount(api, generation)) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                    content: Text('Could not save section.')));
+                          }
+                        }
+                      }),
+              ],
+            ));
+  }
+
   void _contextMenu(Room room, Offset globalPosition) {
     final api = _identityApi;
     final generation = currentAccountGeneration;
     final accountId = _notificationAccountId;
+    final sections = ChatSections.capture();
     final alertsEnabled = accountId == null
         ? null
         : chatNotificationPreferences.effectiveEnabled(accountId, room.id);
@@ -119,6 +161,17 @@ class _FavoritesPageState extends State<FavoritesPage> {
     // together, and reject actions once the selected account changes.
     final favorites = favoritesDatabase;
     final blocked = blockDatabase;
+    bool currentFavoriteContext() =>
+        _isCurrentAccount(api, generation) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery;
+    void favoriteSaveError() {
+      if (currentFavoriteContext()) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Could not save favorite. Please try again.')));
+      }
+    }
+
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final position = overlay.globalToLocal(globalPosition);
     void saveError() {
@@ -133,6 +186,23 @@ class _FavoritesPageState extends State<FavoritesPage> {
         position: RelativeRect.fromRect(
             position & Size.zero, Offset.zero & overlay.size),
         items: [
+          if (sections.sections.isNotEmpty)
+            PopupMenuItem<void>(
+                child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.folder_outlined, size: 20),
+                  SizedBox(width: 12),
+                  Flexible(child: Text('Add to section')),
+                ]),
+                onTap: () {
+                  // Open the dialog after the popup route has been removed.
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (_isCurrentAccount(api, generation) &&
+                        sections.isCurrent) {
+                      unawaited(
+                          _chooseSection(room, sections, api, generation));
+                    }
+                  });
+                }),
           if (accountId != null && alertsEnabled != null)
             PopupMenuItem<void>(
                 child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -166,9 +236,21 @@ class _FavoritesPageState extends State<FavoritesPage> {
                 Flexible(child: Text('Remove from Favorites')),
               ]),
               onTap: () async {
-                if (!_isCurrentAccount(api, generation)) return;
-                await favorites?.delete(room.id);
-                if (_isCurrentAccount(api, generation)) _loadFavorites();
+                if (!currentFavoriteContext()) return;
+                try {
+                  if (api == null ||
+                      favorites == null ||
+                      !favorites.isOpen ||
+                      !identical(favorites, favoritesDatabase)) {
+                    throw StateError('Favorite storage is unavailable');
+                  }
+                  await favorites.delete(room.id);
+                  await favorites.flush();
+                  if (currentFavoriteContext() &&
+                      identical(favorites, favoritesDatabase)) _loadFavorites();
+                } catch (_) {
+                  favoriteSaveError();
+                }
               }),
           PopupMenuItem<void>(
               child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -178,11 +260,42 @@ class _FavoritesPageState extends State<FavoritesPage> {
                 const Flexible(child: Text('Block')),
               ]),
               onTap: () async {
-                if (!_isCurrentAccount(api, generation)) return;
-                await blocked?.put(room.id, '');
-                if (!_isCurrentAccount(api, generation)) return;
-                await favorites?.delete(room.id);
-                if (_isCurrentAccount(api, generation)) _loadFavorites();
+                if (!currentFavoriteContext()) return;
+                var blockPersisted = false;
+                try {
+                  if (api == null ||
+                      blocked == null ||
+                      !blocked.isOpen ||
+                      !identical(blocked, blockDatabase) ||
+                      favorites == null ||
+                      !favorites.isOpen ||
+                      !identical(favorites, favoritesDatabase)) {
+                    throw StateError('Favorite storage is unavailable');
+                  }
+                  await blocked.put(room.id, '');
+                  await blocked.flush();
+                  blockPersisted = true;
+                  if (!currentFavoriteContext() ||
+                      !identical(blocked, blockDatabase) ||
+                      !identical(favorites, favoritesDatabase)) return;
+                  await favorites.delete(room.id);
+                  await favorites.flush();
+                  if (currentFavoriteContext() &&
+                      identical(favorites, favoritesDatabase)) _loadFavorites();
+                } catch (_) {
+                  if (blockPersisted) {
+                    if (currentFavoriteContext() &&
+                        identical(blocked, blockDatabase) &&
+                        identical(favorites, favoritesDatabase)) {
+                      _loadFavorites();
+                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                          content: Text(
+                              'Chat blocked. Could not remove it from Favorites.')));
+                    }
+                  } else {
+                    favoriteSaveError();
+                  }
+                }
               }),
         ]);
   }
@@ -190,6 +303,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
   @override
   Widget build(BuildContext context) {
     Constants().currentPageRoute = Constants().favoritesPageRoute;
+    final generation = currentAccountGeneration;
+    final favorites = favoritesDatabase;
+    final blocked = blockDatabase;
 
     return Scaffold(
       appBar: custom.appBar(
@@ -197,7 +313,20 @@ class _FavoritesPageState extends State<FavoritesPage> {
         hintText: 'Favorites',
         onRefresh: _loadFavorites,
       ),
-      body: _buildBody(),
+      body: RefreshIndicator(
+        onRefresh: () async {
+          if (!mounted ||
+              generation != currentAccountGeneration ||
+              !identical(favorites, favoritesDatabase) ||
+              !identical(blocked, blockDatabase) ||
+              databaseRestoreInProgress.value ||
+              databaseRestoreNeedsRecovery) {
+            return;
+          }
+          _loadFavorites();
+        },
+        child: _buildBody(),
+      ),
     );
   }
 
@@ -213,7 +342,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
     }
 
     if (_favoriteRooms.isEmpty) {
-      return Center(
+      final empty = Center(
         child: Card(
           margin: const EdgeInsets.all(32),
           child: Padding(
@@ -259,9 +388,16 @@ class _FavoritesPageState extends State<FavoritesPage> {
           ),
         ),
       );
+      return CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverFillRemaining(hasScrollBody: false, child: empty),
+        ],
+      );
     }
 
     return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.symmetric(vertical: 8),
       itemCount: _favoriteRooms.length,
       itemBuilder: (context, index) {

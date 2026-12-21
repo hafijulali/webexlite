@@ -1,4 +1,5 @@
 import 'package:hive_ce/hive.dart';
+import '../services/history_storage.dart';
 import 'account_model.dart';
 
 class AccountBoxes {
@@ -9,9 +10,13 @@ class AccountBoxes {
 }
 
 class AccountStorage {
-  AccountStorage({Future<Box<dynamic>> Function(String)? openBox})
-      : _openBox = openBox ?? ((name) => Hive.openBox<dynamic>(name));
+  AccountStorage({
+    Future<Box<dynamic>> Function(String)? openBox,
+    this.historyStorage,
+  }) : _openBox = openBox ?? ((name) => Hive.openBox<dynamic>(name));
   final Future<Box<dynamic>> Function(String) _openBox;
+  final HistoryStorage? historyStorage;
+  static const historyNames = {'messages', 'calls', 'meetings', 'webexlite'};
   static const logicalNames = <String>{
     'preferences',
     'currentuser',
@@ -20,6 +25,7 @@ class AccountStorage {
     'search',
     'rooms',
     'messages',
+    'drafts',
     'meetings',
     'calls',
     'favorites',
@@ -40,8 +46,21 @@ class AccountStorage {
     final names = namesFor(uid);
     final result = <String, Box<dynamic>>{};
     for (final entry in names.entries) {
-      result[entry.key] = await _openBox(entry.value);
+      if (historyStorage == null || !historyNames.contains(entry.key)) {
+        result[entry.key] = await _openBox(entry.value);
+      }
     }
     return AccountBoxes(result);
+  }
+
+  Future<Map<String, BoxBase<dynamic>>> openAll(String uid) async {
+    final stores = <String, BoxBase<dynamic>>{...(await open(uid)).boxes};
+    final history = historyStorage;
+    if (history != null) {
+      for (final logical in historyNames) {
+        stores[logical] = await history.open(namespace(uid, logical));
+      }
+    }
+    return stores;
   }
 }

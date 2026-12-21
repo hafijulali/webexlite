@@ -4,6 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/notification_platform.dart';
 import 'package:webexlite/core/services/notification_platform_macos.dart';
+import 'package:webexlite/core/services/message_notifications.dart';
+import 'package:webexlite/core/services/notification_tap_payload.dart';
+
+import 'support/notification_test_fakes.dart' as fixture;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -38,7 +42,7 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
-  Future<void> click(String token) async {
+  Future<void> click(Object token) async {
     await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .handlePlatformMessage(
             channel.name,
@@ -47,12 +51,131 @@ void main() {
             (_) {});
   }
 
+  test(
+      'durable macOS target routes after adapter and coordinator reconstruction',
+      () async {
+    const uid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    final target = NotificationTapPayload(
+        roomId: fixture.roomId,
+        accountUid: uid,
+        notificationEpoch: 2,
+        eventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    Object? persistedTarget;
+    response = (call) async {
+      switch (call.method) {
+        case 'initialize':
+          return true;
+        case 'permission':
+          return 'granted';
+        case 'show':
+          persistedTarget = (call.arguments as Map)['target'];
+          return true;
+        case 'takePendingActions':
+          final captured = persistedTarget;
+          persistedTarget = null;
+          return [
+            if (captured != null)
+              {'id': 'webexlite.prior.1', 'target': captured}
+          ];
+        default:
+          return null;
+      }
+    };
+    await platform.initialize();
+    await platform.show(RoutedNotificationContent(
+        title: 'Synthetic space', body: 'Synthetic message', target: target));
+
+    // Simulate losing every Dart closure while retaining OS notification data.
+    platform = MacosNotificationPlatform();
+    final notifications = MessageNotifications(platform: platform);
+    addTearDown(() {
+      notifications.endSession();
+      notifications.dispose();
+    });
+    await notifications.initialize();
+    notifications.endSession(); // Initial unbound account publication.
+    notifications.bind(fixture.NotificationApi(),
+        accountUid: uid, notificationEpoch: 2, ownPersonId: fixture.meId);
+    expect(notifications.pending?.roomId, fixture.roomId);
+    final initial = notifications.pending!;
+    notifications.consume(initial);
+    await click({'id': 'webexlite.prior.1', 'target': target.toMap()});
+    expect(notifications.pending, isNull,
+        reason: 'Initial and listener copies share the durable event UUID');
+  });
+
   test('initialization does not prompt and permissions are explicit', () async {
     await platform.initialize();
-    expect(calls.map((call) => call.method), ['initialize']);
+    expect(
+        calls.map((call) => call.method), ['initialize', 'takePendingActions']);
     expect(await platform.getPermission(), NotificationPermission.granted);
     permission = 'denied';
     expect(await platform.requestPermission(), NotificationPermission.denied);
+  });
+
+  test(
+      'clear during initialization captures cold target before clearing OS items',
+      () async {
+    const uid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    final target = NotificationTapPayload(
+        roomId: fixture.roomId,
+        accountUid: uid,
+        notificationEpoch: 2,
+        eventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    final ready = Completer<bool>();
+    response = (call) async => switch (call.method) {
+          'initialize' => ready.future,
+          'takePendingActions' => [
+              {'id': 'webexlite.cold.1', 'target': target.toMap()}
+            ],
+          _ => null,
+        };
+    final notifications = MessageNotifications(platform: platform);
+    addTearDown(() {
+      notifications.endSession();
+      notifications.dispose();
+    });
+    final initializing = notifications.initialize();
+    notifications.endSession();
+    expect(calls.where((call) => call.method == 'clear'), isEmpty);
+    ready.complete(true);
+    await initializing;
+    notifications.bind(fixture.NotificationApi(),
+        accountUid: uid, notificationEpoch: 2, ownPersonId: fixture.meId);
+    expect(notifications.pending?.roomId, fixture.roomId);
+    await Future<void>.delayed(Duration.zero);
+    final methods = calls.map((call) => call.method).toList();
+    expect(methods.indexOf('takePendingActions'),
+        lessThan(methods.indexOf('clear')));
+  });
+
+  test('malformed durable targets never fall back to a legacy callback',
+      () async {
+    await platform.initialize();
+    var callbacks = 0;
+    await platform.show(NotificationContent(
+        title: 'Legacy', body: 'Synthetic', onClick: () => callbacks++));
+    final id = (calls.last.arguments as Map)['id'];
+    final targets = <NotificationTapPayload>[];
+    platform.setIntentHandler(targets.add);
+    final valid = NotificationTapPayload(
+            roomId: fixture.roomId,
+            accountUid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            notificationEpoch: 2,
+            eventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc')
+        .toMap();
+    for (final target in [
+      {...valid, 'accessToken': 'synthetic-secret'},
+      {...valid, 'notificationEpoch': '-1'},
+      {...valid, 'roomId': 'not-a-room'},
+      {...valid, 'accountUid': '../not-an-account'},
+    ]) {
+      await click({'id': id, 'target': target});
+    }
+    expect(targets, isEmpty);
+    expect(callbacks, 0);
+    await click(id as String);
+    expect(callbacks, 1, reason: 'Valid legacy callbacks remain independent');
   });
 
   test('click invokes only the corresponding notification callback', () async {

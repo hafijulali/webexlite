@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:equatable/equatable.dart';
 
 abstract class CallsEvent extends Equatable {
@@ -9,11 +11,12 @@ abstract class CallsEvent extends Equatable {
 
 class LoadCalls extends CallsEvent {
   final bool forceRefresh;
+  final Completer<void>? completion;
 
-  const LoadCalls({this.forceRefresh = false});
+  const LoadCalls({this.forceRefresh = false, this.completion});
 
   @override
-  List<Object?> get props => [forceRefresh];
+  List<Object?> get props => [forceRefresh, completion];
 }
 
 class LoadMoreCalls extends CallsEvent {

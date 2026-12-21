@@ -34,11 +34,13 @@ class AccountRecord {
       this.displayName,
       this.token,
       this.credentialRevision = 0,
+      this.notificationEpoch = 0,
       this.authState = AccountAuthState.verificationRequired}) {
     validateAccountUid(uid);
     if (userId.isEmpty ||
         webexEnvironment.isEmpty ||
         credentialRevision < 0 ||
+        notificationEpoch < 0 ||
         (authState == AccountAuthState.signInRequired) != (token == null)) {
       throw const FormatException('Invalid account record');
     }
@@ -53,6 +55,9 @@ class AccountRecord {
   final String? displayName;
   final Token? token;
   final int credentialRevision;
+
+  /// Changes only when login authority changes, not during token refresh.
+  final int notificationEpoch;
   final AccountAuthState authState;
 
   Map<String, dynamic> toMap() => {
@@ -64,6 +69,7 @@ class AccountRecord {
         'displayName': displayName,
         'token': token?.toJson(),
         'credentialRevision': credentialRevision,
+        'notificationEpoch': notificationEpoch,
         'authState': authState.name,
       };
 
@@ -83,6 +89,7 @@ class AccountRecord {
               ? null
               : Token.fromStorage(Map<String, dynamic>.from(rawToken as Map)),
           credentialRevision: value['credentialRevision'] as int,
+          notificationEpoch: (value['notificationEpoch'] ?? 0) as int,
           authState:
               AccountAuthState.values.byName(value['authState'] as String));
     } catch (_) {

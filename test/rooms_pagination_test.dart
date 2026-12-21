@@ -325,6 +325,10 @@ void main() {
       expect(cached.hasMore, isFalse);
       await refreshed;
       expect(api.loads, 3);
+      expect((bloc.state as RoomsLoaded).rooms, hasLength(40),
+          reason:
+              'A partial refreshed page cannot discard cached later pages.');
+      expect(app.roomsDatabase!.get('rooms') as List, hasLength(40));
     } finally {
       await Hive.close();
       app.roomsDatabase = null;
@@ -355,6 +359,68 @@ void main() {
     expect((bloc.state as RoomsLoaded).rooms, hasLength(10));
   });
 
+  test('partial refresh merges old pages and pagination updates cached rows',
+      () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream
+        .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isLoadingMore &&
+        state.rooms.length == 40);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = {
+      'items': [
+        room(99),
+        {...room(0), 'title': 'Updated Space 0'}
+      ],
+      'nextLink': 'refreshed-next',
+    };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.rooms.first.id == 'room-99');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    var state = bloc.state as RoomsLoaded;
+    expect(state.rooms, hasLength(41));
+    expect(state.rooms[1].title, 'Updated Space 0');
+    expect(state.rooms.any((room) => room.id == 'room-39'), isTrue);
+    expect(state.nextLink, 'refreshed-next');
+    api.nextPage = (_) async => {
+          'items': [
+            {...room(20), 'title': 'Updated Space 20'},
+            room(100)
+          ],
+          'nextLink': 'refreshed-last',
+        };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isLoadingMore &&
+        state.rooms.any((room) => room.id == 'room-100'));
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    state = bloc.state as RoomsLoaded;
+    expect(state.rooms, hasLength(42));
+    expect(state.rooms.singleWhere((room) => room.id == 'room-20').title,
+        'Updated Space 20');
+    expect(state.hasMore, isTrue);
+    api.nextPage = (_) async => {'items': <Map<String, dynamic>>[]};
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    state = bloc.state as RoomsLoaded;
+    expect(state.rooms.map((room) => room.id).toSet(),
+        {'room-99', 'room-0', 'room-20', 'room-100'},
+        reason:
+            'A completed server traversal can finally retire stale cache rows.');
+    expect(state.hasMore, isFalse);
+  });
+
   test('advancing duplicate pages are followed but cursor cycles stop',
       () async {
     bloc = RoomsBloc(webexApis: api);
@@ -372,5 +438,76 @@ void main() {
     expect(api.cursors, ['next-page', 'another-page']);
     expect((bloc.state as RoomsLoaded).rooms, hasLength(20));
     expect((bloc.state as RoomsLoaded).hasMore, isFalse);
+  });
+
+  test('malformed terminal page cannot retire cached rooms', () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = page(0, 1, next: 'new-page');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.nextLink == 'new-page');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => {
+          'items': [42]
+        };
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(40));
+  });
+
+  test('failed first page cannot authorize pruning from cached cursor',
+      () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    api.firstPage = {'message': 'temporarily unavailable'};
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.refreshError != null);
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => page(20, 1);
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(21));
+  });
+
+  test('cursor cycle retains cached-only tail after partial refresh', () async {
+    bloc = RoomsBloc(webexApis: api);
+    var loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
+    bloc.add(const LoadRooms());
+    await loaded;
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    api.firstPage = page(0, 1, next: 'cycle');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded &&
+        !state.isRefreshing &&
+        state.nextLink == 'cycle');
+    bloc.add(const LoadRooms(forceRefresh: true));
+    await loaded;
+    api.nextPage = (_) async => page(0, 1, next: 'cycle');
+    loaded = bloc.stream.firstWhere((state) =>
+        state is RoomsLoaded && !state.isLoadingMore && !state.hasMore);
+    bloc.add(const LoadMoreRooms());
+    await loaded;
+    expect((bloc.state as RoomsLoaded).rooms, hasLength(40));
   });
 }

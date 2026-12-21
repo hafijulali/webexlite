@@ -154,16 +154,19 @@ class _RoomsPageState extends State<RoomsPage> {
         _schedulePagination();
         return false;
       },
-      child: _RoomsList(
-        onRoomSelected: widget.onRoomSelected,
-        selectedRoomId: widget.selectedRoomId,
-        favoritesOnly: widget.favoritesOnly,
-        unreadOnly: widget.unreadOnly,
-        sectionId: widget.sectionId,
-        scrollController: _scrollController,
-        notificationPreferences: _notificationPreferences,
-        notificationAccountId: _notificationAccountId,
-        isCurrentNotificationAccount: _isCurrentNotificationAccount,
+      child: RefreshIndicator(
+        onRefresh: _bloc.refresh,
+        child: _RoomsList(
+          onRoomSelected: widget.onRoomSelected,
+          selectedRoomId: widget.selectedRoomId,
+          favoritesOnly: widget.favoritesOnly,
+          unreadOnly: widget.unreadOnly,
+          sectionId: widget.sectionId,
+          scrollController: _scrollController,
+          notificationPreferences: _notificationPreferences,
+          notificationAccountId: _notificationAccountId,
+          isCurrentNotificationAccount: _isCurrentNotificationAccount,
+        ),
       ),
     );
   }
@@ -277,9 +280,18 @@ class _RoomsList extends StatelessWidget {
 
   void _contextMenu(
       BuildContext context, Room room, LongPressStartDetails details) {
-    final favorite = favoritesDatabase?.containsKey(room.id) ?? false;
+    final favorites = favoritesDatabase;
+    final favorite =
+        favorites?.isOpen == true && favorites!.containsKey(room.id);
+    final generation = currentAccountGeneration;
     final sections = ChatSections.capture();
     final api = context.read<WebexApis?>();
+    bool currentFavoriteContext() =>
+        context.mounted &&
+        generation == currentAccountGeneration &&
+        identical(api, context.read<WebexApis?>()) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery;
     bool currentSectionContext() =>
         context.mounted &&
         sections.isCurrent &&
@@ -367,11 +379,27 @@ class _RoomsList extends StatelessWidget {
                         ? 'Remove from Favorites'
                         : 'Add to Favorites')),
               ]),
-              onTap: () {
-                if (favorite) {
-                  favoritesDatabase?.delete(room.id);
-                } else {
-                  favoritesDatabase?.put(room.id, room.toJson());
+              onTap: () async {
+                if (!currentFavoriteContext()) return;
+                try {
+                  if (api == null ||
+                      favorites == null ||
+                      !favorites.isOpen ||
+                      !identical(favorites, favoritesDatabase)) {
+                    throw StateError('Favorite storage is unavailable');
+                  }
+                  if (favorite) {
+                    await favorites.delete(room.id);
+                  } else {
+                    await favorites.put(room.id, room.toJson());
+                  }
+                  await favorites.flush();
+                } catch (_) {
+                  if (currentFavoriteContext()) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text(
+                            'Could not save favorite. Please try again.')));
+                  }
                 }
               }),
           PopupMenuItem<void>(
@@ -467,6 +495,7 @@ class _RoomsList extends StatelessWidget {
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),
                 controller: scrollController,
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
                 itemCount: rooms.length + (hasMore ? 1 : 0),
                 itemBuilder: (context, index) {
@@ -608,22 +637,32 @@ class _RoomsList extends StatelessWidget {
   Widget _empty(
           BuildContext context, IconData icon, String title, String message,
           {Widget? action}) =>
-      Center(
-          child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Icon(icon,
-              size: 32, color: Theme.of(context).colorScheme.onSurfaceVariant),
-          const SizedBox(height: 14),
-          Text(title,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Text(message,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          if (action != null) ...[const SizedBox(height: 12), action],
-        ]),
-      ));
+      CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(icon,
+                      size: 32,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  const SizedBox(height: 14),
+                  Text(title,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Text(message,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                  if (action != null) ...[const SizedBox(height: 12), action],
+                ]),
+              ),
+            ),
+          ),
+        ],
+      );
 }

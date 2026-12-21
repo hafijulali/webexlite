@@ -1,0 +1,113 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:webexlite/core/services/startup_failure.dart';
+import 'package:webexlite/screens/startup_failure_page.dart';
+
+void main() {
+  const platforms = TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.macOS,
+  });
+
+  Future<void> mount(WidgetTester tester,
+      {bool retry = false,
+      Future<void> Function()? onExit,
+      Future<void> Function()? onReset,
+      Future<void> Function()? onRetry,
+      StartupFailure? failure}) async {
+    await tester.pumpWidget(StartupFailureApp(
+      failure: failure ??
+          StartupFailure.capture(
+              StartupPhase.accountCatalog, StateError('synthetic-secret')),
+      onExit: onExit,
+      onReset: onReset,
+      onRetry: retry ? onRetry : null,
+      reopenGuidance: 'Close this app, then reopen it.',
+      loadBuildLabel: () async => '0.0.0+1',
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('safe details expand and copy only phase, type and build',
+      (tester) async {
+    Map? copied;
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments as Map;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+    await mount(tester);
+    expect(find.textContaining('Another WebexLite'), findsNothing);
+    expect(find.textContaining('synthetic-secret'), findsNothing);
+    await tester.tap(find.text('Details'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('phase=accountCatalog'), findsOneWidget);
+    await tester.tap(find.byTooltip('Copy details'));
+    await tester.pumpAndSettle();
+    expect(copied?['text'], contains('errorType=StateError'));
+    expect(copied?['text'], contains('0.0.0+1'));
+    expect(copied?['text'], isNot(contains('synthetic-secret')));
+  }, variant: platforms);
+
+  testWidgets('reset cancel and unconfirmed dialog never erase data',
+      (tester) async {
+    var resets = 0;
+    await mount(tester, onReset: () async {
+      resets++;
+    });
+    await tester.tap(find.text('Reset local data'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('saved accounts'), findsWidgets);
+    final confirm = find.widgetWithText(FilledButton, 'Reset local data');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(resets, 0);
+    await tester.tap(find.text('Reset local data'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'RESET');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Reset local data'));
+    await tester.pumpAndSettle();
+    expect(resets, 1);
+  }, variant: platforms);
+
+  testWidgets('Exit invokes exactly one requested action', (tester) async {
+    var exits = 0;
+    await mount(tester, onExit: () async {
+      exits++;
+    });
+    await tester.tap(find.text('Exit'));
+    await tester.pumpAndSettle();
+    expect(exits, 1);
+  }, variant: platforms);
+
+  testWidgets('retry is explicit and failure is sanitized', (tester) async {
+    var retries = 0;
+    await mount(tester, retry: true, onRetry: () async {
+      retries++;
+      throw StateError('private-action-value');
+    });
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(retries, 1);
+    expect(find.textContaining('private-action-value'), findsNothing);
+    expect(find.textContaining('Could not complete'), findsOneWidget);
+  }, variant: platforms);
+
+  testWidgets('narrow phone screen remains scrollable without overflow',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 650);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await mount(tester, onExit: () async {}, onReset: () async {});
+    await tester.tap(find.text('Details'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(SingleChildScrollView), findsWidgets);
+  }, variant: platforms);
+}

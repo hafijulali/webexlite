@@ -212,6 +212,7 @@ class AccountRepository extends ChangeNotifier {
             displayName: verified.displayName,
             token: verified.token,
             credentialRevision: (old?.credentialRevision ?? 0) + 1,
+            notificationEpoch: (old?.notificationEpoch ?? 0) + 1,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, record.uid: record},
@@ -281,6 +282,7 @@ class AccountRepository extends ChangeNotifier {
             displayName: old.displayName,
             token: old.token,
             credentialRevision: old.credentialRevision + 1,
+            notificationEpoch: old.notificationEpoch,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, uid: record},
@@ -306,6 +308,7 @@ class AccountRepository extends ChangeNotifier {
             displayName: old.displayName,
             token: token,
             credentialRevision: old.credentialRevision + 1,
+            notificationEpoch: old.notificationEpoch,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, uid: record},
@@ -343,6 +346,7 @@ class AccountRepository extends ChangeNotifier {
                   userEmail: old.userEmail,
                   displayName: old.displayName,
                   credentialRevision: old.credentialRevision + 1,
+                  notificationEpoch: old.notificationEpoch + 1,
                   authState: AccountAuthState.signInRequired)
             },
             AccountState(

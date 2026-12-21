@@ -13,11 +13,37 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final Box<dynamic>? _rooms = roomsDatabase;
   final Box<dynamic>? _blocks = blockDatabase;
   final _visitedPageLinks = <String>{};
+  Set<String>? _validatedRoomIds;
   final int _generation = currentAccountGeneration;
   bool _hasFreshRooms = false;
   bool get hasFreshRooms => _hasFreshRooms;
   Future<void>? _requests;
-  bool get _active => !isClosed && _generation == currentAccountGeneration;
+  Completer<void>? _refreshCompletion;
+  bool _closing = false;
+  bool get _active =>
+      !_closing && !isClosed && _generation == currentAccountGeneration;
+
+  Future<void> refresh() {
+    if (!_active) return Future<void>.value();
+    final pending = _refreshCompletion;
+    if (pending != null) return pending.future;
+    final completion = _refreshCompletion = Completer<void>();
+    add(LoadRooms(forceRefresh: true, completion: completion));
+    return completion.future;
+  }
+
+  void _finishRefresh(Completer<void>? completion) {
+    if (completion == null) return;
+    if (identical(_refreshCompletion, completion)) _refreshCompletion = null;
+    if (!completion.isCompleted) completion.complete();
+  }
+
+  @override
+  Future<void> close() {
+    _closing = true;
+    _finishRefresh(_refreshCompletion);
+    return super.close();
+  }
 
   Future<void> _serialize(Future<void> Function() request) {
     Future<void> run() async {
@@ -33,6 +59,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     on<LoadRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
           _visitedPageLinks.clear();
+          _validatedRoomIds = null;
           if (state is! RoomsLoaded) {
             logger?.debug('Attempting to load rooms from cache...',
                 source: 'RoomsBloc');
@@ -105,15 +132,30 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   .toList();
 
               final nextLink = response['nextLink'] as String?;
+              final completePage =
+                  rooms.length == (response['items'] as List).length;
+              _validatedRoomIds =
+                  completePage ? rooms.map((room) => room.id).toSet() : null;
+              // A first page is not the complete room list. Keep cached later
+              // pages visible until this traversal reaches the actual end.
+              final mergedRooms = <String, Room>{
+                for (final room in rooms) room.id: room,
+              };
+              if ((nextLink != null || !completePage) && previous != null) {
+                for (final room in previous.rooms) {
+                  mergedRooms.putIfAbsent(room.id, () => room);
+                }
+              }
+              final visibleRooms = mergedRooms.values.toList();
               logger?.debug(
                   'LoadRooms: items=${rooms.length}, nextLink=${nextLink != null}',
                   source: 'RoomsBloc');
 
-              await _cacheRooms(rooms, nextLink);
+              await _cacheRooms(visibleRooms, nextLink);
               if (!_active || emit.isDone) return;
               _hasFreshRooms = true;
               emit(RoomsLoaded(
-                rooms: rooms,
+                rooms: visibleRooms,
                 hasMore: nextLink != null,
                 nextLink: nextLink,
               ));
@@ -137,7 +179,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   : RoomsError(e.toString()));
             }
           }
-        }));
+        }).whenComplete(() => _finishRefresh(event.completion)));
 
     on<LoadMoreRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
@@ -187,16 +229,19 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               logger?.debug('LoadMoreRooms: newRooms=${newRooms.length}',
                   source: 'RoomsBloc');
 
-              // Skip duplicates
-              final seen = currentState.rooms.map((room) => room.id).toSet();
-              final filteredNewRooms = <Room>[];
+              // Retain row positions, but accept fresh metadata for rooms that
+              // are already visible from cache or an earlier page.
+              final mergedRooms = <String, Room>{
+                for (final room in currentState.rooms) room.id: room,
+              };
               for (final room in newRooms) {
-                if (seen.add(room.id)) filteredNewRooms.add(room);
+                mergedRooms[room.id] = room;
               }
-
-              logger?.debug(
-                  'LoadMoreRooms: filteredNewRooms=${filteredNewRooms.length}',
-                  source: 'RoomsBloc');
+              if (newRooms.length != (response['items'] as List).length) {
+                // A partially decoded response cannot prove a room was removed.
+                _validatedRoomIds = null;
+              }
+              _validatedRoomIds?.addAll(newRooms.map((room) => room.id));
 
               _visitedPageLinks.add(currentState.nextLink!);
               final returnedLink = response['nextLink'] as String?;
@@ -205,7 +250,13 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               final nextLink = _visitedPageLinks.contains(returnedLink)
                   ? null
                   : returnedLink;
-              final allRooms = [...currentState.rooms, ...filteredNewRooms];
+              // Only a real terminal response establishes absence. A cursor
+              // cycle stops pagination, but must not delete cached rooms.
+              if (returnedLink == null && _validatedRoomIds != null) {
+                mergedRooms
+                    .removeWhere((id, _) => !_validatedRoomIds!.contains(id));
+              }
+              final allRooms = mergedRooms.values.toList();
               await _cacheRooms(allRooms, nextLink);
               if (!_active || emit.isDone || !identical(state, loadingState)) {
                 return;

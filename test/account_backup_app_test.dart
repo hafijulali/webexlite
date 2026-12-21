@@ -3,6 +3,7 @@ library;
 
 import 'dart:io';
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -12,9 +13,11 @@ import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
 import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/core/services/database_backup_app.dart';
+import 'package:webexlite/core/services/history_storage.dart';
 import 'package:webexlite/core/services/database_backup_export.dart';
 import 'package:webexlite/core/services/database_backup_import.dart';
 import 'package:webexlite/core/services/legacy_account_migration.dart';
+import 'package:webexlite/core/services/message_drafts.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
 
@@ -43,9 +46,10 @@ class _HoldingImporter extends DatabaseBackupImporter {
   final release = Completer<void>();
   @override
   Future<void> restoreAll(Map<String, Map<dynamic, dynamic>> snapshot,
-      Map<String, Box<dynamic>> boxes,
+      Map<String, BoxBase<dynamic>> boxes,
       {required String settingsBoxName,
       required String catalogBoxName,
+      Map<String, Map<dynamic, dynamic>> historyOriginals = const {},
       void Function()? checkAuthority,
       void Function()? beforePublish}) async {
     entered.complete();
@@ -53,6 +57,7 @@ class _HoldingImporter extends DatabaseBackupImporter {
     await super.restoreAll(snapshot, boxes,
         settingsBoxName: settingsBoxName,
         catalogBoxName: catalogBoxName,
+        historyOriginals: historyOriginals,
         checkAuthority: checkAuthority,
         beforePublish: beforePublish);
   }
@@ -86,9 +91,10 @@ class _FailingImporter extends DatabaseBackupImporter {
   final bool always;
   @override
   Future<void> restoreAll(Map<String, Map<dynamic, dynamic>> snapshot,
-          Map<String, Box<dynamic>> boxes,
+          Map<String, BoxBase<dynamic>> boxes,
           {required String settingsBoxName,
           required String catalogBoxName,
+          Map<String, Map<dynamic, dynamic>> historyOriginals = const {},
           void Function()? checkAuthority,
           void Function()? beforePublish}) =>
       super.restoreAll(
@@ -96,11 +102,13 @@ class _FailingImporter extends DatabaseBackupImporter {
           {
             ...boxes,
             AccountStorage.namespace(fixture.uidA, 'messages'): _FailingBox(
-                boxes[AccountStorage.namespace(fixture.uidA, 'messages')]!,
+                (boxes[AccountStorage.namespace(fixture.uidA, 'messages')]!
+                    as Box<dynamic>),
                 always: always),
           },
           settingsBoxName: settingsBoxName,
           catalogBoxName: catalogBoxName,
+          historyOriginals: historyOriginals,
           checkAuthority: checkAuthority,
           beforePublish: beforePublish);
 }
@@ -182,6 +190,254 @@ void main() {
     app.databaseRestoreInProgress.value = false;
     await Hive.close();
     await directory.delete(recursive: true);
+  });
+
+  Future<void> reopenSavedStores() async {
+    await coordinator.close();
+    await Hive.close();
+    Hive.init(directory.path);
+    catalog = await Hive.openBox<dynamic>('accounts',
+        encryptionCipher: HiveAesCipher(localKey));
+    settings = await Hive.openBox<dynamic>('settings');
+    control =
+        await Hive.openBox<dynamic>('restore_control', crashRecovery: false);
+    legacy = {'settings': settings};
+    for (final name
+        in fixture.legacyNames.where((name) => name != 'settings')) {
+      legacy[name] = await Hive.openBox<dynamic>(name);
+    }
+    repository = AccountRepository(accountsBox: catalog, settingsBox: settings);
+    storage = AccountStorage();
+    coordinator = AccountCoordinator(
+        repository: repository,
+        storage: storage,
+        verifyCandidate: (_) async {
+          verifications++;
+          throw StateError('offline');
+        },
+        sessionFactory: (_) =>
+            WebexServiceSession(createApi: (token) => _Api(token)),
+        cancelPendingOAuth: () async => cancellations++);
+    await coordinator.initialize();
+    app.accountCoordinator = coordinator;
+    app.accountsDatabase = catalog;
+    app.settingsDatabase = settings;
+    app.restoreControlDatabase = control;
+    app.legacyDatabaseBoxes
+      ..clear()
+      ..addAll(legacy);
+  }
+
+  test(
+      'all two-account stores survive ZIP replacement, disk reopen and switching',
+      () async {
+    const deviceSettings = <String, Object>{
+      'AppTheme': 'Dark',
+      'LandingPage': 2,
+      'Material3': false,
+      'FontSize': 13.5,
+      'MaxItems': 37,
+      'MessageOverlay': false,
+      'Subtitle': true,
+      'CacheExpiryTime': 12345,
+      'app_update_automatic_checks': false,
+      'app_update_automatic_downloads': false,
+    };
+    expect(deviceSettings.keys.toSet(), DatabaseBackupV2.devicePreferenceKeys);
+    await settings.putAll(deviceSettings);
+    await settings.put('oauth_pending_login', {'state': 'synthetic-ephemeral'});
+    await settings.put('code_verifier', 'synthetic-ephemeral-verifier');
+    await settings
+        .put('unowned-local-note', {'text': 'Retained in quarantine'});
+    final drafts = MessageDrafts();
+    addTearDown(() async {
+      drafts.detach();
+      await drafts.drain;
+    });
+    for (final uid in [fixture.uidA, fixture.uidB]) {
+      final stores = await storage.open(uid);
+      expect(stores.boxes.keys.toSet(), AccountStorage.logicalNames);
+      for (final entry in stores.boxes.entries) {
+        await entry.value.put('retention-probe', {
+          'owner': uid,
+          'store': entry.key,
+          'nested': {
+            'values': [0, 1.5, false, null, 'Synthetic fixture']
+          },
+          'bytes': Uint8List.fromList([0, 7, 255]),
+        });
+        await entry.value.put(7, ['numeric key', uid, entry.key]);
+      }
+      final room = Room(
+          id: 'retention-room-$uid',
+          title: 'Synthetic $uid',
+          type: 'group',
+          creatorId: 'synthetic-person',
+          created: '2026-12-01T00:00:00Z');
+      await stores.boxes['favorites']!.put(room.id, room.toJson());
+      await stores.preferences.put(ChatSections.storageKey, {
+        'retained': {
+          'name': 'Saved section $uid',
+          'rooms': {room.id: room.toJson()},
+          'incarnation': 'synthetic-$uid'
+        }
+      });
+      drafts
+          .bind(accountUid: uid, box: stores.boxes['drafts']!)
+          .write(DraftTarget(room.id), {'text': 'Unsent room draft $uid'});
+      drafts.bind(accountUid: uid, box: stores.boxes['drafts']!).write(
+          DraftTarget(room.id, parentId: 'synthetic-parent'),
+          {'text': 'Unsent thread draft $uid'});
+    }
+    await drafts.drain;
+    drafts.detach();
+    final zip = await AppDatabaseBackup().exportBackup();
+    final archived = AppDatabaseBackup().inspectBackup(zip);
+    for (final uid in [fixture.uidA, fixture.uidB]) {
+      for (final name in AccountStorage.logicalNames) {
+        expect(
+            archived[AccountStorage.namespace(uid, name)]!['retention-probe'],
+            containsPair('owner', uid));
+      }
+      final stores = await storage.open(uid);
+      for (final box in stores.boxes.values) {
+        await box.clear();
+        await box.put('replace-me', 'post-backup mutation');
+      }
+    }
+    await settings.put('AppTheme', 'Light');
+    await AppDatabaseBackup().restoreBackup(archived);
+    expect(settings.get('oauth_pending_login'), isNull);
+    expect(settings.get('code_verifier'), isNull);
+    for (final entry in deviceSettings.entries) {
+      expect(settings.get(entry.key), entry.value, reason: entry.key);
+    }
+    expect(settings.get(DatabaseBackupV2.quarantineSettingsKey),
+        archived['quarantine_settings']);
+    for (final uid in [fixture.uidA, fixture.uidB]) {
+      final before =
+          Map<dynamic, dynamic>.from(archived['accounts']![uid] as Map);
+      final after = Map<dynamic, dynamic>.from(repository.get(uid)!.toMap());
+      for (final key in ['credentialRevision', 'notificationEpoch']) {
+        expect(after.remove(key), greaterThan(before.remove(key) as int),
+            reason: key);
+      }
+      expect(after, before,
+          reason: 'Catalog identity and complete credentials for $uid');
+    }
+    final restoredCatalog = repository.snapshotRecords();
+    final restoredSettings = settings.toMap();
+    await reopenSavedStores();
+    expect(repository.snapshotRecords(), restoredCatalog);
+    expect(settings.toMap(), restoredSettings);
+    expect(repository.state.activeUid, fixture.uidA);
+    for (final uid in [fixture.uidA, fixture.uidB, fixture.uidA]) {
+      await coordinator.switchTo(uid);
+      final context = coordinator.currentContext!;
+      expect(context.uid, uid);
+      expect(context.api.token!.toJson(),
+          (archived['accounts']![uid] as Map)['token']);
+      for (final entry in context.storage.boxes.entries) {
+        expect(entry.value.toMap(),
+            archived[AccountStorage.namespace(uid, entry.key)],
+            reason: 'Full persisted $uid/${entry.key}');
+      }
+      final roomId = 'retention-room-$uid';
+      expect(
+          Room.fromJson(Map<String, dynamic>.from(
+                  context.storage.boxes['favorites']!.get(roomId) as Map))
+              .id,
+          roomId);
+      final previousPreferences = app.accountPreferencesDatabase;
+      try {
+        app.accountPreferencesDatabase = context.storage.preferences;
+        expect(
+            ChatSections.capture().sections.single.name, 'Saved section $uid');
+        expect(ChatSections.capture().sections.single.rooms.single.id, roomId);
+      } finally {
+        app.accountPreferencesDatabase = previousPreferences;
+      }
+      final lease =
+          drafts.bind(accountUid: uid, box: context.storage.boxes['drafts']!);
+      expect(lease.read(DraftTarget(roomId))!.snapshot['text'],
+          'Unsent room draft $uid');
+      expect(
+          lease
+              .read(DraftTarget(roomId, parentId: 'synthetic-parent'))!
+              .snapshot['text'],
+          'Unsent thread draft $uid');
+      drafts.detach();
+    }
+    final reexported = AppDatabaseBackup()
+        .inspectBackup(await AppDatabaseBackup().exportBackup());
+    for (final uid in [fixture.uidA, fixture.uidB]) {
+      for (final name in AccountStorage.logicalNames) {
+        final namespace = AccountStorage.namespace(uid, name);
+        expect(reexported[namespace], archived[namespace], reason: namespace);
+      }
+    }
+    expect(verifications, 0,
+        reason: 'Synthetic saved sessions never need an online request');
+  });
+
+  test(
+      'disabled automatic update preferences survive ZIP restore and disk reopen as active settings',
+      () async {
+    const preferences = {
+      'app_update_automatic_checks': false,
+      'app_update_automatic_downloads': false
+    };
+    await settings.putAll(preferences);
+    final snapshot = AppDatabaseBackup()
+        .inspectBackup(await AppDatabaseBackup().exportBackup());
+    await settings.putAll({for (final key in preferences.keys) key: true});
+    await AppDatabaseBackup().restoreBackup(snapshot);
+    await reopenSavedStores();
+    for (final entry in preferences.entries) {
+      expect(settings.get(entry.key), entry.value,
+          reason:
+              '${entry.key} must be an active setting, not only quarantined');
+    }
+  });
+
+  test(
+      'export promotes retained old update preferences without changing live stores',
+      () async {
+    final retained = {
+      'app_update_automatic_checks': false,
+      'app_update_automatic_downloads': false,
+      'retained-note': 'Synthetic note'
+    };
+    await settings.put(DatabaseBackupV2.quarantineSettingsKey, retained);
+    final before = settings.toMap();
+    final decoded = AppDatabaseBackup()
+        .inspectBackup(await AppDatabaseBackup().exportBackup());
+    expect(decoded['settings']!['app_update_automatic_checks'], isFalse);
+    expect(decoded['settings']!['app_update_automatic_downloads'], isFalse);
+    expect(decoded['quarantine_settings'], {'retained-note': 'Synthetic note'});
+    expect(settings.toMap(), before,
+        reason: 'Export must not mutate live preferences');
+  });
+
+  test(
+      'active update preferences override stale retained old preference values on export',
+      () async {
+    await settings.put(DatabaseBackupV2.quarantineSettingsKey, {
+      'app_update_automatic_checks': false,
+      'app_update_automatic_downloads': true,
+      'retained-note': 'Synthetic note',
+    });
+    await settings.putAll({
+      'app_update_automatic_checks': true,
+      'app_update_automatic_downloads': false
+    });
+    final before = settings.toMap();
+    final decoded = AppDatabaseBackup()
+        .inspectBackup(await AppDatabaseBackup().exportBackup());
+    expect(decoded['settings']!['app_update_automatic_checks'], isTrue);
+    expect(decoded['settings']!['app_update_automatic_downloads'], isFalse);
+    expect(decoded['quarantine_settings'], {'retained-note': 'Synthetic note'});
+    expect(settings.toMap(), before);
   });
 
   test('export captures closed inactive namespaces, preferences and quarantine',
@@ -344,6 +600,17 @@ void main() {
   });
 
   test(
+      'restore revokes notification epochs from both snapshot and current state',
+      () async {
+    final incoming = fixture.accountSnapshot();
+    (incoming['accounts']![fixture.uidA] as Map)['notificationEpoch'] = 7;
+    await AppDatabaseBackup().restoreBackup(incoming);
+    expect(repository.get(fixture.uidA)!.notificationEpoch, 8);
+    await AppDatabaseBackup().restoreBackup(incoming);
+    expect(repository.get(fixture.uidA)!.notificationEpoch, 9);
+  });
+
+  test(
       'v2 replace resumes exported selection without preflight and invalidates old refresh',
       () async {
     final oldRevision = repository.get(fixture.uidA)!.credentialRevision;
@@ -498,6 +765,43 @@ void main() {
     expect(services.current, isNot(same(oldApi)));
     expect(app.activeWebexApi.value, same(services.current));
     expect((services.current as _Api).connections, 0);
+  });
+
+  test('preflight history budget failure resumes the unchanged legacy session',
+      () async {
+    await coordinator.close();
+    for (final uid in [fixture.uidA, fixture.uidB]) {
+      await Hive.box<dynamic>(AccountStorage.namespace(uid, 'messages'))
+          .close();
+    }
+    storage = AccountStorage(historyStorage: HistoryStorage(directory.path));
+    coordinator = AccountCoordinator(
+        repository: repository,
+        storage: storage,
+        verifyCandidate: (_) async => throw StateError('offline'),
+        migrateLegacy: LegacyAccountMigration(
+                repository: repository, storage: storage, legacyBoxes: legacy)
+            .run,
+        sessionFactory: (_) =>
+            WebexServiceSession(createApi: (token) => _Api(token)));
+    await coordinator.initialize();
+    app.accountCoordinator = coordinator;
+    final services = WebexServiceSession(createApi: (token) => _Api(token));
+    final original = tokenOnlyBackup();
+    await AppDatabaseBackup(services: services).restoreBackup(original);
+    final originalApi = services.current;
+    final incoming = fixture.accountSnapshot();
+    incoming[AccountStorage.namespace(fixture.uidA, 'messages')]!['oversized'] =
+        'x' * (2 * 1024 * 1024);
+    await expectLater(
+        AppDatabaseBackup(services: services).restoreBackup(incoming),
+        throwsFormatException);
+    expect(control.get('pending'), isNull);
+    expect(settings.get('Token'), original['settings']!['Token']);
+    expect(app.messagesDatabase?.get('unbound'), 'retained');
+    expect(services.current, isNotNull);
+    expect(services.current, isNot(same(originalApi)));
+    expect(app.activeWebexApi.value, same(services.current));
   });
 
   test('v1 token-only import opens restored caches without online identity',

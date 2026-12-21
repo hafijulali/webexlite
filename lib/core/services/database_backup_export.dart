@@ -12,6 +12,11 @@ class DatabaseBackupV2 {
   static const metadataBox = '__webexlite_backup_v2__';
   static const quarantineSettingsKey = 'legacy_quarantine_settings_v2';
   static const restoreIntentKey = 'accountRestoreIntent';
+  // Historical V2 exports quarantined these two portable preferences.
+  static const legacyQuarantinedUpdatePreferenceKeys = <String>{
+    'app_update_automatic_checks',
+    'app_update_automatic_downloads',
+  };
   static const legacyNames = <String>{
     'settings',
     'currentuser',
@@ -34,6 +39,7 @@ class DatabaseBackupV2 {
     'MessageOverlay',
     'Subtitle',
     'CacheExpiryTime',
+    ...legacyQuarantinedUpdatePreferenceKeys,
   };
   static const transientKeys = <String>{
     'Token',
@@ -63,7 +69,9 @@ class DatabaseBackupV2 {
   static bool _keys(Map value, Set<String> keys) =>
       value.length == keys.length && value.keys.every(keys.contains);
 
-  static void validate(Map<String, Map<dynamic, dynamic>> boxes, Map manifest) {
+  static void validate(Map<String, Map<dynamic, dynamic>> boxes, Map manifest,
+      {bool allowLegacyDrafts = false,
+      bool allowLegacyUpdatePreferences = false}) {
     if (!_keys(manifest, {'accounts', 'quarantine'}) ||
         manifest['accounts'] is! Map ||
         manifest['quarantine'] is! List ||
@@ -90,6 +98,7 @@ class DatabaseBackupV2 {
         'displayName',
         'token',
         'credentialRevision',
+        if (row.containsKey('notificationEpoch')) 'notificationEpoch',
         'authState'
       })) _invalid();
       final record = AccountRecord.fromMap(row);
@@ -101,9 +110,11 @@ class DatabaseBackupV2 {
               !_keys(token, {'accessToken', 'refreshToken', 'expiresIn'})))
         _invalid();
       final names = declared[uid];
-      if (names is! Map || !_keys(names, AccountStorage.logicalNames))
-        _invalid();
-      for (final logical in AccountStorage.logicalNames) {
+      final oldNames = AccountStorage.logicalNames.difference({'drafts'});
+      if (names is! Map ||
+          (!_keys(names, AccountStorage.logicalNames) &&
+              !(allowLegacyDrafts && _keys(names, oldNames)))) _invalid();
+      for (final logical in names.keys.cast<String>()) {
         final name = AccountStorage.namespace(uid, logical);
         if (names[logical] != name || !expected.add(name)) _invalid();
       }
@@ -150,7 +161,11 @@ class DatabaseBackupV2 {
         key == 'accountState' ||
         key == quarantineSettingsKey ||
         key == restoreIntentKey ||
-        devicePreferenceKeys.contains(key))) _invalid();
+        (devicePreferenceKeys.contains(key) &&
+            !(allowLegacyUpdatePreferences &&
+                legacyQuarantinedUpdatePreferenceKeys.contains(key) &&
+                quarantinedSettings[key] is bool &&
+                !settings.containsKey(key))))) _invalid();
   }
 }
 

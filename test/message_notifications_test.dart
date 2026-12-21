@@ -478,6 +478,7 @@ void main() {
           return 'UTC';
         }
         if (call.method == 'createNewNotification') return created;
+        if (call.method == 'getInitialAction') return null;
         return true;
       });
     });

@@ -1,5 +1,4 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:hive_ce/hive.dart';
 
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
@@ -11,7 +10,7 @@ import '../widgets/message_body.dart';
 class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
   final int maxItems = 50;
   final WebexApis webexApis;
-  final Box<dynamic>? _messages = messagesDatabase;
+  final _messages = messagesHistory;
   final int _accountGeneration = currentAccountGeneration;
   bool get _active =>
       !isClosed && _accountGeneration == currentAccountGeneration;
@@ -92,7 +91,10 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
               'Attempting to load messages from cache for room ${event.roomId}...',
               source: 'MessagesBloc');
           try {
-            final cachedItems = _messages?.get(event.roomId);
+            final cachedItems = await _messages?.read(event.roomId);
+            if (!_active || generation != _loadGeneration || emit.isDone) {
+              return;
+            }
             if (cachedItems != null) {
               logger?.debug(
                   'Returning cached messages for room ${event.roomId}',
@@ -116,17 +118,21 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                   .where((message) =>
                       message.roomId == event.roomId && !_wasDeleted(message))
                   .toList();
+              final hasMore =
+                  await _messages?.read('${event.roomId}_has_more') as bool?;
+              final before = await _messages
+                  ?.read('${event.roomId}_history_before') as String?;
+              if (!_active || generation != _loadGeneration || emit.isDone) {
+                return;
+              }
               previous = _withMutations(
                   MessagesLoaded(
                     messages: messages,
-                    hasMore:
-                        _messages?.get('${event.roomId}_has_more') as bool? ??
-                            messages.length >= maxItems,
+                    hasMore: hasMore ?? messages.length >= maxItems,
                   ),
                   event.roomId);
               _historyCursors[event.roomId] =
-                  _messages?.get('${event.roomId}_history_before') as String? ??
-                      messages.lastOrNull?.created?.toIso8601String();
+                  before ?? messages.lastOrNull?.created?.toIso8601String();
             }
           } catch (e, st) {
             logger?.error('Failed to load messages from cache',
@@ -136,6 +142,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           }
         }
 
+        if (!_active || generation != _loadGeneration || emit.isDone) return;
         emit(previous?.copyWith(isRefreshing: true) ?? MessagesLoading());
 
         try {
@@ -196,16 +203,17 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 ? previous!.hasMore
                 : (response['items'] as List).length >= maxItems;
             try {
-              await _messages?.putAll({
-                event.roomId: messages.map((m) => m.toJson()).toList(),
+              await _messages?.putRows(
+                  event.roomId, messages, (message) => message.toJson(), {
                 '${event.roomId}_cached_at':
                     DateTime.now().millisecondsSinceEpoch,
                 '${event.roomId}_has_more': hasMore,
                 '${event.roomId}_history_before': cursor,
               });
             } catch (_) {/* Network rows remain usable without persistence. */}
-            if (!_active || generation != _loadGeneration || emit.isDone)
+            if (!_active || generation != _loadGeneration || emit.isDone) {
               return;
+            }
             _historyCursors[event.roomId] = cursor;
             emit(_withMutations(
                 MessagesLoaded(
@@ -328,9 +336,8 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
               oldest != null &&
               oldest.isBefore(DateTime.parse(before));
           try {
-            await _messages?.putAll({
-              lastMessage.roomId:
-                  allMessages.map((message) => message.toJson()).toList(),
+            await _messages?.putRows(lastMessage.roomId, allMessages,
+                (message) => message.toJson(), {
               '${lastMessage.roomId}_has_more': hasMore,
               '${lastMessage.roomId}_history_before': oldest?.toIso8601String(),
             });
@@ -444,7 +451,8 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
       final search = _RoomSearch(event.roomId, event.query.trim());
       _searchSession = search;
       try {
-        final cached = _messages?.get(event.roomId);
+        final cached = await _messages?.read(event.roomId);
+        if (!_active || generation != _loadGeneration || emit.isDone) return;
         if (cached is List) {
           for (final item in cached) {
             try {
@@ -454,6 +462,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           }
         }
       } catch (_) {/* Damaged local data must not prevent remote search. */}
+      if (!_active || generation != _loadGeneration || emit.isDone) return;
       emit(_searchState(search, searching: true));
       await _scanSearch(search, generation, emit);
     });

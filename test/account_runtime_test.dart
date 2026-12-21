@@ -9,11 +9,17 @@ import 'package:webexlite/main.dart' as root;
 import 'package:webexlite/screens/login_page/login_controller.dart';
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 import 'package:hive_ce/hive.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/rooms_page/rooms_page.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
+import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
 
 class _Api extends Fake implements WebexApis {
   _Api(this.token);
@@ -37,6 +43,26 @@ class _Api extends Fake implements WebexApis {
   void setToken(Token value) {
     token = value;
   }
+
+  @override
+  Future<Map<String, dynamic>> getRooms({
+    int max = 10,
+    String sortBy = 'lastactivity',
+    String? search,
+    String? teamId,
+    String? type,
+  }) async =>
+      {
+        'items': [
+          {
+            'id': 'synthetic-favorite',
+            'title': 'Restart favorite',
+            'type': 'group',
+            'creatorId': 'synthetic-person',
+            'created': '2026-11-29T00:00:00Z',
+          }
+        ]
+      };
 }
 
 class _HoldingSession extends WebexServiceSession {
@@ -148,6 +174,73 @@ void main() {
     expect(app.messagesDatabase!.get('private'), 'A');
     expect(app.accountPreferencesDatabase!.get('unread'), 3);
     expect(app.currentUserEmail, 'A@example.invalid');
+  });
+
+  testWidgets(
+      'UI favorite survives Hive close reopen and canonical account publication',
+      (tester) async {
+    await tester.runAsync(() async {
+      await initialize();
+      await app.accountCoordinator!.addAccount(token('A'));
+    });
+    final uid = app.accountCoordinator!.activeUid!;
+    final originalFavorites = app.favoritesDatabase!;
+    RoomsBloc? rooms;
+    addTearDown(() async {
+      await rooms?.close();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+    Future<void> mount({bool favoritesOnly = false}) async {
+      final selectedApi = app.activeWebexApi.value!;
+      await tester.runAsync(() async {
+        rooms = RoomsBloc(webexApis: selectedApi);
+        final loaded =
+            rooms!.stream.firstWhere((state) => state is RoomsLoaded);
+        rooms!.add(const LoadRooms());
+        await loaded;
+      });
+      await tester.pumpWidget(Provider<WebexApis?>.value(
+        value: selectedApi,
+        child: BlocProvider<RoomsBloc>.value(
+          value: rooms!,
+          child: MaterialApp(
+              home: Scaffold(
+            body: RoomsPage(favoritesOnly: favoritesOnly),
+          )),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await mount();
+    await tester
+        .longPress(find.byKey(const ValueKey('room-synthetic-favorite')));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.text('Add to Favorites')));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      await rooms!.close();
+      rooms = null;
+      await app.accountCoordinator!.close();
+      app.accountCoordinator = null;
+      await Hive.close();
+      Hive.init(directory.path);
+      app.settingsDatabase = await Hive.openBox<dynamic>('settings');
+      app.accountsDatabase = await Hive.openBox<dynamic>('accounts');
+      app.legacyDatabaseBoxes['settings'] = app.settingsDatabase!;
+      storage = AccountStorage();
+      await initialize();
+    });
+    expect(app.accountCoordinator!.activeUid, uid);
+    expect(app.favoritesDatabase, isNot(same(originalFavorites)));
+    expect(app.favoritesDatabase!.name,
+        AccountStorage.namespace(uid, 'favorites'));
+    expect(app.favoritesDatabase!.get('synthetic-favorite'),
+        containsPair('title', 'Restart favorite'));
+    await mount(favoritesOnly: true);
+    expect(find.text('Restart favorite'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   test('retiring legacy Token event cannot disconnect the selected account',

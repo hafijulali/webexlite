@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:pkce/pkce.dart';
 import 'package:webexapis/core/apicontract.dart';
 
+import 'callback_uri.dart';
+
 enum LoginPhase { idle, signingIn, exchanging, error, success }
 
 class PendingLogin {
@@ -214,21 +216,21 @@ class LoginController extends ChangeNotifier {
     if (_busy || _disposed || phase == LoginPhase.success) {
       return;
     }
-    if (!uri.queryParameters.containsKey('code') &&
-        !uri.queryParameters.containsKey('error')) {
+    if (!hasOAuthResponse(uri)) {
       return;
     }
     final generation = ++_generation;
     _busy = true;
     _setPhase(LoginPhase.exchanging);
     try {
+      final parameters = uri.queryParameters;
       final pending = await gateway.readPending();
       final age = pending == null ? null : _now().difference(pending.createdAt);
       final redirect = pending == null ? null : Uri.parse(pending.redirectUri);
       final valid = pending != null &&
           pending.verifier.isNotEmpty &&
           pending.state.isNotEmpty &&
-          uri.queryParameters['state'] == pending.state &&
+          parameters['state'] == pending.state &&
           age! >= Duration.zero &&
           age <= const Duration(minutes: 15) &&
           uri.scheme == redirect!.scheme &&
@@ -256,12 +258,12 @@ class LoginController extends ChangeNotifier {
         return;
       }
       onCallbackConsumed?.call();
-      if (uri.queryParameters.containsKey('error')) {
+      if (parameters.containsKey('error')) {
         _setPhase(LoginPhase.error,
             'Webex sign-in was cancelled or not approved. You can start a fresh sign-in when you’re ready.');
         return;
       }
-      final code = uri.queryParameters['code'];
+      final code = parameters['code'];
       if (code == null || code.trim().isEmpty) {
         _setPhase(LoginPhase.error,
             'Webex did not return a sign-in code. Start a fresh sign-in.');

@@ -102,6 +102,8 @@ class MessageThreads extends ChangeNotifier {
   Set<String> _deleted = {};
   bool _disposed = false;
   bool _hasHistory = false;
+  bool _expandThreads = false;
+  final Set<String> _expansionInitialized = {};
   MessageThreads({required this.api, required this.roomId}) {
     var cache = _sessions[api];
     if (cache == null || cache.generation != _generation) {
@@ -143,8 +145,17 @@ class MessageThreads extends ChangeNotifier {
   }
 
   void updateMessages(List<Message> messages,
-      {Set<String> deletedIds = const {}}) {
+      {Set<String> deletedIds = const {}, bool expandThreads = false}) {
     if (!_active) return;
+    if (_expandThreads != expandThreads) {
+      _expandThreads = expandThreads;
+      _expansionInitialized.clear();
+      if (!expandThreads) {
+        for (final state in _threads.values) {
+          state.expanded = false;
+        }
+      }
+    }
     _deleted = {..._deleted, ...deletedIds};
     _messages = messages
         .where((m) => m.roomId == roomId && !_deleted.contains(m.id))
@@ -221,6 +232,21 @@ class MessageThreads extends ChangeNotifier {
       }
     }
     _hasHistory = true;
+    if (_expandThreads) {
+      for (final id in ids) {
+        if (!hasThread(id) || !_expansionInitialized.add(id)) continue;
+        final state = thread(id)..expanded = true;
+        // Never probe ordinary parent messages. Existing reply evidence alone
+        // permits the same request as manually choosing View replies.
+        Future.microtask(() {
+          if (_active &&
+              state.expanded &&
+              ((!state.loaded && state.error == null) || state.needsRefresh)) {
+            loadReplies(id);
+          }
+        });
+      }
+    }
   }
 
   List<MessageThreadGroup> get groups {

@@ -4,6 +4,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 
+import 'history_storage.dart';
 import '../../init.dart' as app;
 import '../constants/constants.dart';
 import '../accounts/accounts.dart';
@@ -42,7 +43,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       final coordinator = app.accountCoordinator;
       if (coordinator != null) {
         if (coordinator.busy) return false;
-        _legacyBoxes();
         return coordinator.repository.accountsBox.isOpen &&
             coordinator.repository.settingsBox.isOpen;
       }
@@ -53,15 +53,15 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     }
   }
 
-  Map<String, Box<dynamic>> _legacyBoxes() {
-    final boxes = app.legacyDatabaseBoxes;
+  Future<Map<String, BoxBase<dynamic>>> _legacyBoxes() async {
+    final boxes = await app.openLegacyBackupBoxes();
     if (boxes.length != DatabaseBackupV2.legacyNames.length ||
         !boxes.keys.every(DatabaseBackupV2.legacyNames.contains) ||
         boxes.entries.any(
             (entry) => !entry.value.isOpen || entry.value.name != entry.key)) {
       throw StateError('Retained legacy databases are not ready.');
     }
-    return Map.of(boxes);
+    return boxes;
   }
 
   DatabaseSnapshot _copy(DatabaseSnapshot snapshot) =>
@@ -84,21 +84,22 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       };
 
   Future<Uint8List> _exportAccounts(AccountCoordinator coordinator) =>
-      coordinator.runSnapshot(() =>
-          coordinator.repository.runExclusive(() async {
+      coordinator.runSnapshot(() => coordinator.repository.runExclusive(() =>
+          app.runHistorySnapshot(() async {
             if (app.databaseRestoreNeedsRecovery) {
               throw StateError(
                   'An interrupted restore must be recovered before exporting.');
             }
-            final legacy = _legacyBoxes();
+            final legacy = await _legacyBoxes();
+            final history = HistorySnapshotBudget();
             final repository = coordinator.repository;
             final globalSettings = repository.settingsBox;
-            if (legacy['settings']!.get('Token') != null &&
+            if (globalSettings.get('Token') != null &&
                 repository.accounts.isNotEmpty) {
               throw StateError(
                   'Finish preparing saved sign-in before exporting all accounts.');
             }
-            if (legacy['settings']!.get('Token') != null ||
+            if (globalSettings.get('Token') != null ||
                 (repository.accounts.isEmpty &&
                     globalSettings
                             .get(DatabaseBackupV2.quarantineSettingsKey) ==
@@ -108,13 +109,13 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               }
               return _exporter.encode({
                 for (final entry in legacy.entries)
-                  entry.key: entry.value.toMap()
+                  entry.key: await history.read(entry.value)
               });
             }
-            final namespaces = <String, Box<dynamic>>{};
+            final namespaces = <String, BoxBase<dynamic>>{};
             for (final account in repository.accounts) {
-              final opened = await coordinator.storage.open(account.uid);
-              for (final entry in opened.boxes.entries) {
+              final opened = await coordinator.storage.openAll(account.uid);
+              for (final entry in opened.entries) {
                 namespaces[AccountStorage.namespace(account.uid, entry.key)] =
                     entry.value;
               }
@@ -127,9 +128,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             }) {
               await box.flush();
             }
-            // No await below: all stores, revisions and the selection describe the
-            // same instant, under both the transition and credential write gates.
-            final rawSettings = legacy['settings']!.toMap();
+            final rawSettings = globalSettings.toMap();
             final retained =
                 globalSettings.get(DatabaseBackupV2.quarantineSettingsKey);
             final quarantineSettings = <dynamic, dynamic>{
@@ -145,6 +144,15 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                     }.contains(entry.key))
                   entry.key: entry.value,
             };
+            final retainedUpdatePreferences = <String, bool>{};
+            for (final key
+                in DatabaseBackupV2.legacyQuarantinedUpdatePreferenceKeys) {
+              final value = quarantineSettings[key];
+              if (value is bool) {
+                retainedUpdatePreferences[key] = value;
+                quarantineSettings.remove(key);
+              }
+            }
             return _exporter.encode({
               DatabaseBackupV2.metadataBox: {
                 'manifest': DatabaseBackupV2.manifestFor(
@@ -152,8 +160,11 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               },
               'settings': {
                 for (final key in DatabaseBackupV2.devicePreferenceKeys)
-                  if (globalSettings.containsKey(key))
-                    key: globalSettings.get(key),
+                  if (globalSettings.containsKey(key) ||
+                      retainedUpdatePreferences.containsKey(key))
+                    key: globalSettings.containsKey(key)
+                        ? globalSettings.get(key)
+                        : retainedUpdatePreferences[key],
                 'accountState': repository.state.toMap(),
                 if (globalSettings
                     .containsKey(DatabaseBackupV2.restoreIntentKey))
@@ -162,13 +173,13 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               },
               'accounts': repository.snapshotRecords(),
               for (final entry in namespaces.entries)
-                entry.key: entry.value.toMap(),
+                entry.key: await history.read(entry.value),
               for (final entry in legacy.entries)
                 'quarantine_${entry.key}': entry.key == 'settings'
                     ? quarantineSettings
-                    : entry.value.toMap(),
+                    : await history.read(entry.value),
             });
-          }));
+          })));
 
   Map<String, Box<dynamic>> _boxes() {
     final result = <String, Box<dynamic>>{};
@@ -234,7 +245,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
   DatabaseSnapshot inspectBackup(Uint8List bytes) {
     final snapshot = _importer.decode(bytes);
     if (app.accountCoordinator != null) {
-      _legacyBoxes();
       if (DatabaseBackupV2.isSnapshot(snapshot)) return snapshot;
       if (snapshot.length != DatabaseBackupV2.legacyNames.length ||
           !snapshot.keys.every(DatabaseBackupV2.legacyNames.contains)) {
@@ -290,6 +300,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             app.databaseRestoreUiBarrier != null ||
             app.activeWebexApi.value != null;
         var writesStarted = false;
+        app.messageNotifications.discardPendingIntents();
         app.databaseRestoreInProgress.value = true;
         try {
           await app.pauseServicesForDatabaseRestore(services: _services);
@@ -338,7 +349,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       DatabaseSnapshot snapshot, AccountCoordinator coordinator) async {
     final replacement = inspectBackup(_exporter.encode(snapshot));
     final v2 = DatabaseBackupV2.isSnapshot(replacement);
-    final legacy = _legacyBoxes();
     final repository = coordinator.repository;
     final rawOwner = _copy(_critical(coordinator));
     final repositoryOwner = _copy(_repositoryIdentity(coordinator));
@@ -368,10 +378,24 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     final fence = DatabaseRestoreFence(control);
     final recoveryUids = fence.pendingUids;
     final recovering = fence.isPending;
+    final legacy = await _legacyBoxes();
+    checkOriginal();
+    if (previousLegacyMode != coordinator.legacyMode ||
+        !identical(app.accountCoordinator, coordinator) ||
+        recovering != fence.isPending) {
+      throw StateError('The account changed while preparing the restore.');
+    }
+    app.messageNotifications.discardPendingIntents();
     app.databaseRestoreInProgress.value = true;
+    var enteredRestore = false;
+    var attemptedFence = false;
     try {
       await app.chatNotificationPreferences.drain;
+      // Let already-started lazy writes finish before reading rollback inputs.
+      // New history work is fenced by databaseRestoreInProgress above.
+      await app.runHistorySnapshot(() async {});
       await coordinator.runRestore(() async {
+        enteredRestore = true;
         if (previousLegacyMode) {
           await app.pauseServicesForDatabaseRestore(services: _services);
         }
@@ -385,12 +409,12 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               ...repository.accounts.map((account) => account.uid),
               ...incoming.keys.cast<String>()
             };
-            final boxes = <String, Box<dynamic>>{};
+            final boxes = <String, BoxBase<dynamic>>{};
             final values = <String, Map<dynamic, dynamic>>{};
             for (final uid in uids) {
-              final opened = await coordinator.storage.open(uid);
+              final opened = await coordinator.storage.openAll(uid);
               checkOriginal();
-              for (final entry in opened.boxes.entries) {
+              for (final entry in opened.entries) {
                 final name = AccountStorage.namespace(uid, entry.key);
                 boxes[name] = entry.value;
                 values[name] = v2 ? replacement[name] ?? {} : {};
@@ -449,6 +473,11 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                               repository.get(record.uid)?.credentialRevision ??
                                   -1) +
                           1,
+                      notificationEpoch: math.max(
+                              record.notificationEpoch,
+                              repository.get(record.uid)?.notificationEpoch ??
+                                  -1) +
+                          1,
                       authState: record.token == null
                           ? AccountAuthState.signInRequired
                           : AccountAuthState.signedIn)
@@ -478,13 +507,29 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             values['accounts'] = records;
             values['settings'] = restoredSettings;
             checkOriginal();
+            final history = HistorySnapshotBudget();
+            final historyOriginals = <String, Map<dynamic, dynamic>>{};
+            for (final entry in boxes.entries) {
+              if (!entry.value.lazy) continue;
+              HistorySnapshotBudget.checkWritable(values[entry.key]!);
+              final original = await history.read(entry.value);
+              HistorySnapshotBudget.checkWritable(original);
+              historyOriginals[entry.key] = original;
+            }
+            checkOriginal();
+            attemptedFence = true;
             await fence.begin(uids);
             checkOriginal();
-            await _importer.restoreAll(values, boxes,
-                settingsBoxName: 'settings',
-                catalogBoxName: 'accounts',
-                checkAuthority: checkRepository,
-                beforePublish: _refreshSettings);
+            try {
+              await _importer.restoreAll(values, boxes,
+                  historyOriginals: historyOriginals,
+                  settingsBoxName: 'settings',
+                  catalogBoxName: 'accounts',
+                  checkAuthority: checkRepository,
+                  beforePublish: _refreshSettings);
+            } finally {
+              app.refreshHistoryWriteBudgets();
+            }
           }, reloadAfter: true, allowRecovery: recovering);
         } on DatabaseRestoreFailure catch (error) {
           // The exclusive hook has already reloaded the fully recovered catalog
@@ -501,11 +546,15 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             expectedState: restoredState!,
             services: _services);
       }
-    } on DatabaseRestoreFailure catch (error) {
-      // A fully rolled-back import must reopen its original legacy runtime.
-      // Partial recovery and foreign credentials never acquire this authority.
-      if (error.rolledBack &&
+    } catch (error) {
+      // A failed read-only preflight or a verified rollback can resume the
+      // same legacy runtime. An uncertain write or a new owner cannot.
+      final storageUnchanged = enteredRestore && !attemptedFence;
+      final rolledBack = error is DatabaseRestoreFailure && error.rolledBack;
+      if ((storageUnchanged || rolledBack) &&
           previousLegacyMode &&
+          coordinator.legacyMode &&
+          originalState.activeUid == null &&
           !fence.isPending &&
           identical(app.accountCoordinator, coordinator) &&
           equality.equals(rawOwner, _critical(coordinator)) &&

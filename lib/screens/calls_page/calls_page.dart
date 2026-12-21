@@ -27,7 +27,7 @@ class _CallsPageState extends State<CallsPage> {
   @override
   Widget build(BuildContext context) {
     Constants().currentPageRoute = Constants().callsPageRoute;
-    return BlocBuilder<CallsBloc, CallsState>(
+    final content = BlocBuilder<CallsBloc, CallsState>(
       builder: (context, state) {
         if (state is CallsLoading || state is CallsInitial) {
           return const Center(
@@ -38,8 +38,8 @@ class _CallsPageState extends State<CallsPage> {
             ),
           );
         } else if (state is CallsError) {
-          return Center(
-            child: SingleChildScrollView(
+          return _scrollablePlaceholder(
+            child: Center(
               child: Card(
                 margin: const EdgeInsets.all(32),
                 child: Padding(
@@ -124,7 +124,7 @@ class _CallsPageState extends State<CallsPage> {
                           ]))),
                     Expanded(child: Builder(builder: (context) {
                       if (state.calls.isEmpty) {
-                        return Center(
+                        return _scrollablePlaceholder(child: Center(
                           child: Card(
                             margin: const EdgeInsets.all(32),
                             child: InkWell(
@@ -181,10 +181,11 @@ class _CallsPageState extends State<CallsPage> {
                               ),
                             ),
                           ),
-                        );
+                        ));
                       }
 
                       return PackerCardList<Call>(
+                        physics: const AlwaysScrollableScrollPhysics(),
                         items: state.calls,
                         hasMore: false,
                         itemBuilder: (call) {
@@ -280,5 +281,19 @@ class _CallsPageState extends State<CallsPage> {
         return const SizedBox.shrink();
       },
     );
+    return RefreshIndicator(
+      onRefresh: context.read<CallsBloc>().refresh,
+      child: content,
+    );
   }
+
+  Widget _scrollablePlaceholder({required Widget child}) => LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: child,
+          ),
+        ),
+      );
 }

@@ -35,6 +35,9 @@ class LoadedRooms extends RoomsBloc {
 
 class SettingsBox extends Fake implements Box<dynamic> {
   @override
+  Stream<BoxEvent> watch({dynamic key}) => const Stream<BoxEvent>.empty();
+
+  @override
   bool get isOpen => true;
   @override
   dynamic get(dynamic key, {dynamic defaultValue}) => defaultValue;
