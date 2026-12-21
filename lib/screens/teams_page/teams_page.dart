@@ -17,6 +17,7 @@ class TeamsPage extends StatefulWidget {
 }
 
 class _TeamsPageState extends State<TeamsPage> {
+  final _search = TextEditingController();
   List<Team>? _teams;
   Future<void>? _pending;
   CancelToken? _cancel;
@@ -31,6 +32,7 @@ class _TeamsPageState extends State<TeamsPage> {
   @override
   void dispose() {
     _cancel?.cancel();
+    _search.dispose();
     super.dispose();
   }
 
@@ -59,79 +61,227 @@ class _TeamsPageState extends State<TeamsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final teams = _teams;
     final busy = _pending != null;
-    return Column(
-      children: [
-        AppBar(
-          title: const Text('Teams'),
-          automaticallyImplyLeading: false,
-          actions: [
-            IconButton(
-              tooltip: 'Refresh teams',
-              onPressed: busy || widget.reader == null ? null : _refresh,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        if (busy && teams != null)
-          const LinearProgressIndicator(semanticsLabel: 'Refreshing teams'),
-        if (_failed)
+    return ColoredBox(
+      color: scheme.surfaceContainerLow,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.fromLTRB(20, 18, 8, 12),
             child: Row(
               children: [
                 Expanded(
-                  child: Semantics(
-                    liveRegion: true,
-                    child: const Text('Could not load teams.'),
+                  child: Text(
+                    'Teams',
+                    style: theme.textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -.6,
+                    ),
                   ),
                 ),
-                TextButton(onPressed: _refresh, child: const Text('Retry')),
+                IconButton(
+                  tooltip: 'Refresh teams',
+                  onPressed: busy || widget.reader == null ? null : _refresh,
+                  icon: const Icon(Icons.refresh_rounded, size: 20),
+                ),
               ],
             ),
           ),
-        Expanded(child: _buildList(teams, busy: busy)),
-      ],
+          if (teams != null && teams.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: SizedBox(
+                height: 50,
+                child: TextField(
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  textAlignVertical: TextAlignVertical.center,
+                  style: theme.textTheme.bodyMedium,
+                  decoration: InputDecoration(
+                    hintText: 'Find a team',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Clear search',
+                            onPressed: () => setState(_search.clear),
+                            icon: const Icon(Icons.clear, size: 18),
+                          ),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 14,
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: scheme.outlineVariant),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (busy && teams != null)
+            const LinearProgressIndicator(semanticsLabel: 'Refreshing teams'),
+          if (_failed)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      liveRegion: true,
+                      child: const Text('Could not load teams.'),
+                    ),
+                  ),
+                  TextButton(onPressed: _refresh, child: const Text('Retry')),
+                ],
+              ),
+            ),
+          Expanded(child: _buildList(teams, busy: busy)),
+        ],
+      ),
     );
   }
 
   Widget _buildList(List<Team>? teams, {required bool busy}) {
     if (widget.reader == null) {
-      return const Center(child: Text('Teams are unavailable.'));
+      return _empty('Teams are unavailable.');
     }
     if (teams == null && busy) {
       return const Center(
-        child: CircularProgressIndicator(semanticsLabel: 'Loading teams'),
+        child: SizedBox.square(
+          dimension: 28,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            semanticsLabel: 'Loading teams',
+          ),
+        ),
       );
     }
+
+    final query = _search.text.trim().toLowerCase();
+    final visible = teams
+            ?.where(
+              (team) =>
+                  _name(team).toLowerCase().contains(query) ||
+                  (team.description?.toLowerCase().contains(query) ?? false),
+            )
+            .toList(growable: false) ??
+        const <Team>[];
     return RefreshIndicator(
       onRefresh: _refresh,
-      child: teams == null || teams.isEmpty
-          ? ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              children: [
-                if (teams != null)
-                  const Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text('You are not a member of any teams.',
-                        textAlign: TextAlign.center),
-                  ),
-              ],
+      child: visible.isEmpty
+          ? _empty(
+              teams == null
+                  ? null
+                  : teams.isEmpty
+                      ? 'You are not a member of any teams.'
+                      : 'No teams match your search.',
             )
           : ListView.builder(
               physics: const AlwaysScrollableScrollPhysics(),
-              itemCount: teams.length,
-              itemBuilder: (context, index) {
-                final team = teams[index];
-                final name = team.name?.trim() ?? '';
-                final description = team.description?.trim() ?? '';
-                return ListTile(
-                  title: Text(name.isEmpty ? 'Unnamed team' : name),
-                  subtitle: description.isEmpty ? null : Text(description),
-                );
-              },
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+              itemCount: visible.length,
+              itemBuilder: (context, index) =>
+                  _teamRow(context, visible[index]),
             ),
     );
   }
+
+  String _name(Team team) {
+    final name = team.name?.trim() ?? '';
+    return name.isEmpty ? 'Unnamed team' : name;
+  }
+
+  Widget _teamRow(BuildContext context, Team team) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final name = _name(team);
+    final description = team.description?.trim() ?? '';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      child: Row(
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            alignment: Alignment.center,
+            child: Icon(Icons.groups_outlined, color: scheme.primary, size: 22),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Tooltip(
+              message: description.isEmpty ? name : '$name\n$description',
+              excludeFromSemantics: true,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (description.isNotEmpty) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      description,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _empty(String? message) => CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: message == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.groups_outlined,
+                            size: 32,
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 14),
+                          Text(
+                            message,
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      );
 }
