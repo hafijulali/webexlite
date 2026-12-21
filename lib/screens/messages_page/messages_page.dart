@@ -7,6 +7,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:packer/navigation/navigate.dart';
 import 'package:packer/widgets/wdigets.dart';
 import 'package:webexapis/routes/messages/model.dart';
+import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/mercury_events.dart';
@@ -16,6 +17,7 @@ import '../../core/services/history_snapshot_pages.dart';
 import '../../core/services/message_notifications.dart';
 import '../../custom/widgets/overlay.dart';
 import '../../custom/widgets/anchored_context_menu.dart';
+import '../../custom/widgets/room_favorite_menu_item.dart';
 import '../../init.dart';
 import '../profile_page/profile_page.dart';
 import 'bloc/messages_bloc.dart';
@@ -48,6 +50,7 @@ class MessagesPage extends StatefulWidget {
   final String roomId;
   final String roomTitle;
   final String roomType;
+  final Room? room;
   final bool embedded;
   final bool isActive;
   final VoidCallback? onBack;
@@ -57,6 +60,7 @@ class MessagesPage extends StatefulWidget {
       {required this.roomId,
       required this.roomTitle,
       required this.roomType,
+      this.room,
       this.embedded = false,
       this.isActive = true,
       this.onBack,
@@ -95,6 +99,7 @@ class _MessagesPageState extends State<MessagesPage>
   final _viewportKey = GlobalKey();
   bool _unreadPickerOpen = false;
   Route<dynamic>? _unreadRoute;
+  PopupRoute<dynamic>? _conversationMenuRoute;
   WebexApis? _boundApi;
   int _jumpRevision = 0;
   bool _jumpLoading = false;
@@ -149,6 +154,7 @@ class _MessagesPageState extends State<MessagesPage>
     super.didChangeDependencies();
     final api = context.read<WebexApis>();
     if (!identical(api, _boundApi)) {
+      _dismissConversationMenu();
       _boundApi = api;
       _clearTargetContext();
       _renderedMessages.clear();
@@ -571,9 +577,11 @@ class _MessagesPageState extends State<MessagesPage>
   void didUpdateWidget(covariant MessagesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isActive && !widget.isActive) {
+      _dismissConversationMenu();
       _clearTargetContext();
     }
     if (oldWidget.roomId != widget.roomId) {
+      _dismissConversationMenu();
       _clearTargetContext();
       _replyThreadId = null;
       _renderMarkdown = _readMarkdownPreference();
@@ -869,6 +877,33 @@ class _MessagesPageState extends State<MessagesPage>
     }
   }
 
+  void _dismissConversationMenu() {
+    final route = _conversationMenuRoute;
+    _conversationMenuRoute = null;
+    if (route == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    });
+  }
+
+  PopupMenuItem<String> _favoriteMenuItem() {
+    final roomId = widget.roomId;
+    final room = widget.room;
+    return roomFavoriteMenuItem<String>(
+      context,
+      room?.id == roomId
+          ? room!
+          : Room(
+              id: roomId,
+              title: widget.roomTitle,
+              type: widget.roomType,
+              creatorId: '',
+              created: ''),
+      isCurrent: () => widget.isActive && widget.roomId == roomId,
+      onMenuRoute: (route) => _conversationMenuRoute = route,
+    );
+  }
+
   AppBar _header() {
     final colors = Theme.of(context).colorScheme;
     final compact = MediaQuery.sizeOf(context).width < 600;
@@ -952,9 +987,6 @@ class _MessagesPageState extends State<MessagesPage>
                     MaterialPageRoute<void>(
                         builder: (_) => ProfilePage(roomId: widget.roomId)));
               }
-              if (action == 'favorites') {
-                safePushNamed(context, Constants().favoritesPageRoute);
-              }
               if (action == 'settings') {
                 safePushNamed(context, Constants().settingsPageRoute);
               }
@@ -994,13 +1026,7 @@ class _MessagesPageState extends State<MessagesPage>
                         SizedBox(width: 12),
                         Flexible(child: Text('Room details')),
                       ])),
-                  const PopupMenuItem(
-                      value: 'favorites',
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        Icon(Icons.star_border, size: 20),
-                        SizedBox(width: 12),
-                        Flexible(child: Text('Favorites')),
-                      ])),
+                  if (widget.roomId.isNotEmpty) _favoriteMenuItem(),
                   const PopupMenuItem(
                       value: 'settings',
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -1048,6 +1074,7 @@ class _MessagesPageState extends State<MessagesPage>
   @override
   Widget build(BuildContext context) {
     if (_renderingGeneration != currentAccountGeneration) {
+      _dismissConversationMenu();
       _clearTargetContext();
       _renderedMessages.clear();
       _messageAnchors.clear();

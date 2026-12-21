@@ -1,8 +1,10 @@
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/services/database_backup_app.dart';
 import '../../core/services/database_backup_export.dart';
@@ -70,6 +72,13 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
     });
     var restoring = false;
     try {
+      if (!exporting && !kIsWeb && Platform.isAndroid) {
+        // Android import needs the isolated staged profile and its original
+        // rollback, even when normal startup succeeded.
+        await const MethodChannel('webexlite/startup')
+            .invokeMethod<void>('enterDataRecovery', 'import');
+        return;
+      }
       if (exporting) {
         final backup = await widget.operations.exportBackup();
         if (!mounted) return;

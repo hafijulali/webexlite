@@ -33,6 +33,17 @@ import 'core/services/message_drafts.dart';
 import 'core/services/notification_platform.dart';
 import 'core/services/app_logging.dart';
 import 'core/services/startup_failure.dart';
+import 'core/services/settings_issue.dart';
+import 'core/services/automatic_database_recovery.dart';
+import 'core/services/protected_database_box.dart';
+import 'core/services/database_capacity.dart';
+import 'core/services/android_storage_budget.dart';
+import 'core/services/hive_capacity_stub.dart'
+    if (dart.library.io) 'core/services/hive_capacity_native.dart'
+    show guardHiveOpen;
+import 'core/services/recovery_profiles_stub.dart'
+    if (dart.library.io) 'core/services/recovery_profiles.dart'
+    show resolveRecoveryProfile;
 import 'core/services/settings_journal_recovery_stub.dart'
     if (dart.library.io) 'core/services/settings_journal_recovery.dart';
 import 'core/services/history_storage.dart';
@@ -65,6 +76,83 @@ Box<dynamic>? accountsDatabase;
 Box<dynamic>? restoreControlDatabase;
 bool get databaseRestoreNeedsRecovery =>
     restoreControlDatabase?.get('pending') != null;
+const _startupChatCacheRequestKey = 'clear_downloaded_chat_cache_v1';
+const _legacyChatCacheScope = 'legacy';
+String? startupChatCacheNotice;
+
+String? get startupChatCacheScope {
+  final settings = settingsDatabase;
+  final accounts = accountsDatabase;
+  final control = restoreControlDatabase;
+  if (_historyStorage?.directory == null ||
+      settings == null ||
+      !settings.isOpen ||
+      accounts == null ||
+      !accounts.isOpen ||
+      control == null ||
+      !control.isOpen ||
+      databaseRestoreNeedsRecovery) {
+    return null;
+  }
+  try {
+    final raw = settings.get('accountState');
+    if (raw != null && raw is! Map) return null;
+    final state =
+        raw == null ? const AccountState() : AccountState.fromMap(raw);
+    final uid = state.activeUid;
+    if (uid != null) {
+      final record = accounts.get(uid);
+      return record is Map && AccountRecord.fromMap(record).uid == uid
+          ? uid
+          : null;
+    }
+    return accounts.isEmpty &&
+            settings.get(Constants().tokenSettingsKey) != null
+        ? _legacyChatCacheScope
+        : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+Future<void> requestStartupChatCacheClear(String scope) async {
+  if (startupChatCacheScope != scope) {
+    throw StateError('The active account could not be verified.');
+  }
+  final control = restoreControlDatabase!;
+  await control.put(_startupChatCacheRequestKey, scope);
+  await control.flush();
+}
+
+Future<void> _applyStartupChatCacheRequest() async {
+  startupChatCacheNotice = null;
+  final control = restoreControlDatabase!;
+  final request = control.get(_startupChatCacheRequestKey);
+  if (request == null || databaseRestoreNeedsRecovery) return;
+  try {
+    if (request is! String || request != startupChatCacheScope) {
+      throw const FormatException('Chat cache account changed.');
+    }
+    await _historyStorage!.clearDownloadedChatCache(
+        accountUid: request == _legacyChatCacheScope ? null : request);
+    startupChatCacheNotice =
+        'Downloaded chats were cleared. They’ll reload from Webex.';
+  } catch (_) {
+    // Optional cache maintenance must never block a usable account. The
+    // operation only touches rebuildable cache keys under storage ownership.
+    startupChatCacheNotice =
+        'WebexLite couldn’t finish clearing downloaded chats. '
+        'Saved accounts and settings were kept.';
+  }
+  try {
+    await control.delete(_startupChatCacheRequestKey);
+    await control.flush();
+  } catch (_) {
+    // An interrupted request can be retried after process restart.
+    debugPrint('WebexLite could not finish recording chat cache recovery.');
+  }
+}
+
 Box<dynamic>? accountPreferencesDatabase;
 Future<void> Function()? cancelPendingAccountOAuth;
 final legacyDatabaseBoxes = <String, Box<dynamic>>{};
@@ -77,9 +165,13 @@ Future<Box<dynamic>> _legacyBox(String name) async {
   if (existing != null && existing.isOpen) return existing;
   final load = _legacyBoxLoader;
   if (load == null) throw StateError('Legacy storage is unavailable.');
+  databaseRecovery?.checkAccess();
   final box = await load(name);
-  return legacyDatabaseBoxes[name] = box;
+  return legacyDatabaseBoxes[name] = _protectDatabase(box);
 }
+
+Box<dynamic> _protectDatabase(Box<dynamic> box) =>
+    kIsWeb ? box : guardEagerBox(box);
 
 /// Backup and restore deliberately request the complete legacy store set.
 Future<Map<String, BoxBase<dynamic>>> openLegacyBackupBoxes() async {
@@ -147,7 +239,7 @@ HistoryCache? get attachmentHistory => _historyFor(
     'webexlite',
     accountCoordinator?.currentContext?.storage.boxes['webexlite'] ??
         (_legacyBoxLoader == null && Hive.isBoxOpen('webexlite')
-            ? Hive.box<dynamic>('webexlite')
+            ? _protectDatabase(Hive.box<dynamic>('webexlite'))
             : null));
 
 void refreshHistoryWriteBudgets() => _historyStorage?.invalidateWriteBudgets();
@@ -476,6 +568,7 @@ Future<void> _initConfig() async {
 Future<void> _initDatabase() async {
   logger?.debug('start', source: 'initDatabase');
   await startupPhase(StartupPhase.ownership, acquireStorageOwnership);
+  StartupBreadcrumbs.record(StartupBreadcrumb.writerAcquired);
   String? directory;
   await startupPhase(StartupPhase.databaseInitialization, () async {
     if (kIsWeb) {
@@ -484,6 +577,8 @@ Future<void> _initDatabase() async {
       directory = kReleaseMode
           ? (await getApplicationDocumentsDirectory()).path
           : (await getTemporaryDirectory()).path;
+      androidStorageBudget = await androidBudgetFor(directory!);
+      directory = await resolveRecoveryProfile(directory!);
       Hive.init(directory);
     }
   });
@@ -500,7 +595,10 @@ Future<void> openStartupDatabases({
   final loading = <String, Future<Box<dynamic>>>{};
   _legacyBoxLoader = (name) => loading.putIfAbsent(
       name,
-      () => startupPhase(StartupPhase.legacyDatabase, () async {
+      () => startupPhase(
+              name == Constants().settingsDatabaseFileName
+                  ? StartupPhase.protectedSettings
+                  : StartupPhase.legacyDatabase, () async {
             if (directory != null) {
               for (final suffix in const ['hive', 'hivec']) {
                 final file = File('${directory}/${name.toLowerCase()}.$suffix');
@@ -511,26 +609,63 @@ Future<void> openStartupDatabases({
               }
             }
             debugPrint('WebexLite startup opening store=$name');
-            final box = await Hive.openBox<dynamic>(name, crashRecovery: false);
+            final box = await _openLegacyStartupBox(name, directory);
             debugPrint('WebexLite startup opened store=$name');
             return box;
           }));
   _historyStorage = HistoryStorage(directory, segmentRecords: true);
-  restoreControlDatabase = await startupPhase(StartupPhase.restoreControl,
-      () => Hive.openBox<dynamic>('restore_control', crashRecovery: false));
+  restoreControlDatabase = _protectDatabase(
+      await startupPhase(StartupPhase.restoreControl, () async {
+    await guardHiveOpen(directory, 'restore_control');
+    return Hive.openBox<dynamic>('restore_control',
+        crashRecovery: false, compactionStrategy: (_, __) => false);
+  }));
+  StartupBreadcrumbs.record(StartupBreadcrumb.restoreControlOpened);
   if (directory != null) {
+    StartupBreadcrumbs.record(StartupBreadcrumb.checkingSettings);
     debugPrint('WebexLite startup checking settings journal');
     await startupPhase(
-        StartupPhase.legacyDatabase,
+        StartupPhase.protectedSettings,
         () => recoverSettingsJournal(directory,
-            allowRoutineCompaction: !databaseRestoreNeedsRecovery));
+            allowRoutineCompaction: !databaseRestoreNeedsRecovery,
+            requireExplicitRepair: databaseRecovery != null));
+    StartupBreadcrumbs.record(StartupBreadcrumb.settingsJournalReady);
     debugPrint('WebexLite startup settings journal ready');
   }
+  StartupBreadcrumbs.record(StartupBreadcrumb.openingSettings);
   settingsDatabase = await _legacyBox(Constants().settingsDatabaseFileName);
+  StartupBreadcrumbs.record(StartupBreadcrumb.settingsOpened);
   settingsDatabaseFilePath = settingsDatabase?.path;
   databaseDirectory = directory == null ? null : Directory(directory);
-  accountsDatabase = await startupPhase(
-      StartupPhase.accountCatalog, catalogOpener ?? openAccountCatalog);
+  accountsDatabase = _protectDatabase(
+      await startupPhase(StartupPhase.accountCatalog, () async {
+    await guardHiveOpen(directory, 'accounts');
+    return (catalogOpener ?? openAccountCatalog)();
+  }));
+  StartupBreadcrumbs.record(StartupBreadcrumb.accountCatalogOpened);
+  await _applyStartupChatCacheRequest();
+}
+
+Future<Box<dynamic>> _openLegacyStartupBox(
+    String name, String? directory) async {
+  if (name != Constants().settingsDatabaseFileName) {
+    await guardHiveOpen(directory, name);
+    return Hive.openBox<dynamic>(name,
+        crashRecovery: false, compactionStrategy: (_, __) => false);
+  }
+  try {
+    return await Hive.openBox<dynamic>(name,
+        crashRecovery: false, compactionStrategy: (_, __) => false);
+  } on FormatException {
+    throw const SettingsIssue(
+        SettingsStep.finalHiveOpen, SettingsReason.hiveDecode);
+  } on HiveError {
+    throw const SettingsIssue(
+        SettingsStep.finalHiveOpen, SettingsReason.hiveDecode);
+  } on FileSystemException {
+    throw const SettingsIssue(
+        SettingsStep.finalHiveOpen, SettingsReason.storageIo);
+  }
 }
 
 Future<void> initApp() async {
@@ -539,6 +674,11 @@ Future<void> initApp() async {
   logger = await startupPhase(StartupPhase.logging,
       () => createAppLogger(debugEnabled: () => enableDebug),
       retrySafe: true);
+  onDatabaseCapacityDiagnostic = (diagnostic) {
+    unawaited(logger
+        ?.warn(diagnostic, source: 'storage-capacity')
+        .catchError((Object _) {}));
+  };
   logger?.debug("start", source: 'initApp');
   await startupPhase(
       StartupPhase.environment, () => dotenv.load(fileName: '.env'),
@@ -553,11 +693,11 @@ Future<void> initApp() async {
 
   // Initialize theme notifier
   await startupPhase(StartupPhase.settings, () async {
-    appThemeNotifier.value = settingsDatabase?.get(
-          Constants().appThemeSettingsKey,
-          defaultValue: Constants().systemTheme,
-        ) ??
-        Constants().systemTheme;
+    final stored = settingsDatabase?.get(Constants().appThemeSettingsKey);
+    if (stored != null && stored is! String) {
+      throw const FormatException('Invalid saved theme');
+    }
+    appThemeNotifier.value = (stored as String?) ?? Constants().systemTheme;
   });
 
   await startupPhase(StartupPhase.services, _initCloud);
@@ -573,8 +713,10 @@ Future<void> _initCloud() async {}
 Future<WebexApis?> initServices({WebexServiceSession? services}) async {
   tz_latest.initializeTimeZones();
   tz.setLocalLocation(tz.getLocation('Asia/Kolkata'));
+  databaseRecovery?.checkAccess();
   if (accountsDatabase != null) {
     await initializeAccountServices();
+    databaseRecovery?.checkAccess();
     final coordinator = accountCoordinator!;
     if (coordinator.legacyMode && !databaseRestoreNeedsRecovery) {
       return resumeLegacyAccountServices(
@@ -719,7 +861,26 @@ Future<void> initializeAccountServices({
       settings.get(Constants().tokenSettingsKey) != null) {
     await _legacyBox('currentuser');
   }
-  final stores = storage ?? AccountStorage(historyStorage: _historyStorage);
+  final stores = storage ??
+      AccountStorage(
+        historyStorage: _historyStorage,
+        openBox: kIsWeb
+            ? null
+            : (name) async {
+                databaseRecovery?.checkAccess();
+                try {
+                  if (!Hive.isBoxOpen(name)) {
+                    await guardHiveOpen(_historyStorage?.directory, name);
+                  }
+                  return _protectDatabase(await Hive.openBox<dynamic>(name,
+                      crashRecovery: false,
+                      compactionStrategy: (_, __) => false));
+                } catch (error) {
+                  reportDatabaseIoFailure(error);
+                  rethrow;
+                }
+              },
+      );
   final verify = verifyCandidate ?? _verifyAccountCandidate;
   final migration = LegacyAccountMigration(
     repository: repository,

@@ -8,6 +8,30 @@ import 'package:path/path.dart' as path;
 
 import 'history_storage_limits.dart';
 
+Future<void> quarantineHistoryProjection(String directory, String name) async {
+  if (!RegExp(r'^(acct_[a-f0-9]{32}_)?rooms_inbox$').hasMatch(name)) {
+    throw ArgumentError('Expected a downloaded rooms projection.');
+  }
+  final files = [
+    for (final suffix in ['hive', 'hivec'])
+      File(path.join(directory, '$name.$suffix')),
+  ];
+  var sequence = DateTime.now().microsecondsSinceEpoch;
+  for (final file in files) {
+    final type = await FileSystemEntity.type(file.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) continue;
+    if (type != FileSystemEntityType.file) {
+      throw const FormatException('Invalid downloaded rooms projection.');
+    }
+    var destination = '${file.path}.cache-recovery-$sequence';
+    while (await FileSystemEntity.type(destination, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      destination = '${file.path}.cache-recovery-${++sequence}';
+    }
+    await file.rename(destination);
+  }
+}
+
 // These are the limits of a single admitted history box, independent of the
 // Dart heap. Check the Hive CE frame lengths before its lazy index scan can
 // allocate a frame buffer, and nested counts before it decodes any value.
@@ -15,7 +39,7 @@ import 'history_storage_limits.dart';
 Future<HistoryFileUsage> validateHistoryFile(
   String directory,
   String name, {
-  int fileBytes = historyFileBytes,
+  int fileBytes = legacyHistoryReadBytes,
   int recordBytes = historyRecordBytes,
   int maxValues = 65536,
   int maxFrames = historyFrameLimit,
@@ -102,6 +126,13 @@ HistoryFileUsage _validateHistoryFile(
   } finally {
     source.closeSync();
   }
+}
+
+/// Validates one bounded frame after its length and CRC have been checked.
+void validateStoredFrameValue(Uint8List frame, int maxValues) {
+  final value = _HistoryFrame(frame, maxValues);
+  value.readKey(retain: false);
+  value.checkValue();
 }
 
 // The app's existing history stores contain Hive built-in values. Validation

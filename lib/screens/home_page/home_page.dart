@@ -154,6 +154,7 @@ class _HomePageState extends State<HomePage> {
       create: (_) => MessagesBloc(webexApis: api),
       child: MessagesPage(
         key: ValueKey('messages-${room.id}'),
+        room: room,
         roomId: room.id,
         roomTitle: room.title,
         roomType: room.type,

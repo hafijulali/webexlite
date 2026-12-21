@@ -1,4 +1,7 @@
 import 'package:webexapis/webexapis.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'database_capacity.dart';
 import '../../init.dart' as app;
 
 class RoomParticipant {
@@ -25,6 +28,47 @@ class RoomParticipants {
   DateTime? fetchedAt;
   RoomParticipants(this.api, {DateTime Function()? now})
       : now = now ?? DateTime.now;
+
+  /// The roster is a complete, server-rebuildable cache. Preserve the
+  /// preexisting oldest-fetched ordering when physical admission is tight.
+  @visibleForTesting
+  static Future<void> persistRosterCache(Box<dynamic> box,
+      Map<String, dynamic> entries, bool Function() isCurrent) async {
+    if (!isCurrent()) return;
+    try {
+      await box.put(_cacheKey, entries);
+    } on DatabaseCapacityFailure catch (failure) {
+      if (!isCurrent() ||
+          (failure.reason !=
+                  DatabaseCapacityReason.protectedDataWouldExceedLimit &&
+              failure.reason !=
+                  DatabaseCapacityReason.activeAppendWouldExceedLimit) ||
+          entries.values
+              .any((entry) => entry is! Map || entry['fetchedAt'] is! int)) {
+        rethrow;
+      }
+      final budget =
+          failure.limit - databaseAppendReserve(failure.limit) - failure.active;
+      final oldest = entries.keys.toList()
+        ..sort((a, b) {
+          final age = (entries[a]['fetchedAt'] as int)
+              .compareTo(entries[b]['fetchedAt'] as int);
+          return age == 0 ? a.compareTo(b) : age;
+        });
+      final retained = Map<String, dynamic>.of(entries);
+      for (final key in oldest) {
+        retained.remove(key);
+        try {
+          projectedHiveAppend({_cacheKey: retained}, budget);
+        } on HiveAppendLimit {
+          continue;
+        }
+        if (isCurrent()) await box.put(_cacheKey, retained);
+        return;
+      }
+      rethrow;
+    }
+  }
 
   ({DateTime at, List<RoomParticipant> people})? _decode(dynamic value) {
     if (value is! Map ||
@@ -206,7 +250,7 @@ class RoomParticipants {
                 in keys.take(entries.length > 100 ? entries.length - 100 : 0)) {
               entries.remove(key);
             }
-            if (current()) await box.put(_cacheKey, entries);
+            if (current()) await persistRosterCache(box, entries, current);
           }
         } catch (_) {/* Storage failure is only a cache miss next time. */}
         if (!current()) throw StateError('Participants unavailable');

@@ -1,12 +1,20 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:hive_ce/hive.dart';
 
+import '../accounts/account_storage.dart';
+import 'automatic_database_recovery.dart';
+import 'database_capacity.dart';
+import 'android_storage_budget.dart';
 import 'history_segments.dart';
 import 'history_storage_limits.dart';
+import 'protected_database_box.dart';
+import 'hive_capacity_stub.dart'
+    if (dart.library.io) 'hive_capacity_native.dart' show guardHiveOpen;
 
 import 'history_storage_guard_stub.dart'
     if (dart.library.io) 'history_storage_guard_native.dart';
@@ -40,7 +48,10 @@ class HistoryStorage {
   Future<void> _pendingWrites = Future<void>.value();
 
   Future<T> runExclusive<T>(Future<T> Function() action) {
-    final result = _pendingWrites.then((_) => action());
+    final result = _pendingWrites.then((_) {
+      databaseRecovery?.checkAccess();
+      return action();
+    });
     _pendingWrites =
         result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return result;
@@ -50,6 +61,7 @@ class HistoryStorage {
   /// segments never open the original journal until a legacy key is needed.
   Future<BoxBase<dynamic>> openLogical(String name,
       {bool legacyMetadata = false}) async {
+    databaseRecovery?.checkAccess();
     final path = directory;
     if (!segmentRecords || path == null || _isInboxProjection(name)) {
       return open(name, legacyMetadata: legacyMetadata);
@@ -61,11 +73,13 @@ class HistoryStorage {
                   !await Hive.boxExists(name, path: path)) {
                 return null;
               }
+              databaseRecovery?.checkAccess();
               return open(name, legacyMetadata: legacyMetadata);
             }));
   }
 
   Future<BoxBase<dynamic>> open(String name, {bool legacyMetadata = false}) {
+    databaseRecovery?.checkAccess();
     final existing = _opened[name];
     if (existing != null) return existing;
     // Keep the failed future as well. Hive may still be closing the backend
@@ -73,17 +87,60 @@ class HistoryStorage {
     return _opened[name] = _open(name, legacyMetadata: legacyMetadata);
   }
 
+  /// Run before starting cache writers, under exclusive profile ownership.
+  /// Mask legacy downloads as well as current records so they cannot reappear.
+  Future<void> clearDownloadedChatCache({String? accountUid}) =>
+      runExclusive(() async {
+        final root = directory;
+        if (root == null || !segmentRecords) {
+          throw UnsupportedError('Native chat cache recovery is unavailable.');
+        }
+        String namespace(String name) => accountUid == null
+            ? name
+            : AccountStorage.namespace(accountUid, name);
+
+        final roomName = namespace('rooms');
+        final messageName = namespace('messages');
+        final inboxName = namespace(AccountStorage.roomsInboxName);
+        if ([roomName, messageName, inboxName].any(Hive.isBoxOpen) ||
+            [roomName, messageName].any(_segmented.containsKey)) {
+          throw StateError('Chat caches must be closed before recovery.');
+        }
+        final rooms = await openLogical(roomName, legacyMetadata: true)
+            as SegmentedHistoryBox;
+        final messages = await openLogical(messageName) as SegmentedHistoryBox;
+        // Enumerate both before touching either one. An unreadable mixed journal
+        // cannot establish which of its legacy keys were downloaded history.
+        final roomKeys = await rooms.logicalKeys();
+        final messageKeys = await messages.logicalKeys();
+        await quarantineHistoryProjection(root, inboxName);
+        await rooms.mask(roomKeys.whereType<String>().where((key) =>
+            const {
+              'rooms',
+              'rooms_next_link',
+              'rooms_cached_at',
+              'inbox.v1.cold-index'
+            }.contains(key) ||
+            key.startsWith('inbox.v1.room:')));
+        await messages.mask(_downloadedMessageKeys(messageKeys));
+      });
+
   Future<BoxBase<dynamic>> _open(String name,
       {required bool legacyMetadata}) async {
     if (Hive.isBoxOpen(name)) {
       try {
-        return Hive.box<dynamic>(name);
+        return directory == null
+            ? Hive.box<dynamic>(name)
+            : guardHiveBox(Hive.box<dynamic>(name));
       } on HiveError {
-        return Hive.lazyBox<dynamic>(name);
+        return directory == null
+            ? Hive.lazyBox<dynamic>(name)
+            : guardHiveBox(Hive.lazyBox<dynamic>(name));
       }
     }
     if (directory case final String path) {
       try {
+        await guardHiveOpen(path, name);
         _usage[name] =
             await _inspect(path, name, legacyMetadata: legacyMetadata);
       } on FormatException catch (error) {
@@ -93,8 +150,10 @@ class HistoryStorage {
         rethrow;
       }
     }
-    return Hive.openLazyBox<dynamic>(name,
+    databaseRecovery?.checkAccess();
+    final box = await Hive.openLazyBox<dynamic>(name,
         crashRecovery: false, compactionStrategy: (_, __) => false);
+    return directory == null ? box : guardHiveBox(box);
   }
 
   Future<HistoryFileUsage> _inspect(String path, String name,
@@ -119,24 +178,24 @@ class HistoryStorage {
     Box<dynamic>? invalidations,
     bool legacyMetadata = false,
   }) {
+    bool current() => databaseRecovery?.requested != true && isCurrent();
     final maintainInbox = directory != null && _isInboxProjection(name);
     var painted = false;
-    return HistoryCache(
-        () => openLogical(name, legacyMetadata: legacyMetadata),
-        isCurrent: isCurrent,
+    return HistoryCache(() => openLogical(name, legacyMetadata: legacyMetadata),
+        isCurrent: current,
         invalidations: invalidations,
         runWrite: runExclusive<void>,
         onClear: () => _usage.remove(name),
         onInboxPaint: maintainInbox
             ? () {
                 painted = true;
-                return _queueInboxCompaction(name, isCurrent);
+                return _queueInboxCompaction(name, current);
               }
             : null,
         reserveWrite: (bytes, frames, deleting) async {
           await _reserveWrite(name, bytes, frames, deleting,
-              isCurrent: isCurrent, legacyMetadata: legacyMetadata);
-          if (painted) unawaited(_queueInboxCompaction(name, isCurrent));
+              isCurrent: current, legacyMetadata: legacyMetadata);
+          if (painted) unawaited(_queueInboxCompaction(name, current));
         });
   }
 
@@ -147,7 +206,8 @@ class HistoryStorage {
   }
 
   Future<void> _reserveWrite(String name, int bytes, int frames, bool deleting,
-      {required bool Function() isCurrent, required bool legacyMetadata}) async {
+      {required bool Function() isCurrent,
+      required bool legacyMetadata}) async {
     final path = directory;
     if (path == null) return;
     final inbox = _isInboxProjection(name);
@@ -164,13 +224,20 @@ class HistoryStorage {
     if (!isCurrent()) return;
     if (inbox && wouldExceedBudget() && Hive.isBoxOpen(name)) {
       // Before the first paint only the hard cap can force reclamation.
-      current = await _compactInbox(path, name, isCurrent,
-              requiredHeadroom: (bytes: byteLimit - bytes, frames: frameLimit - frames)) ??
+      current = await _compactInbox(path, name, isCurrent, requiredHeadroom: (
+            bytes: byteLimit - bytes,
+            frames: frameLimit - frames
+          )) ??
           current;
     }
     if (!isCurrent()) return;
     if (wouldExceedBudget()) {
-      throw const FormatException('History store exceeds the write budget.');
+      rejectDatabaseGrowth(DatabaseCapacityFailure(
+          name, DatabaseCapacityReason.activeAppendWouldExceedLimit,
+          active: current.bytes,
+          projected: current.bytes + bytes,
+          live: current.liveBytes,
+          limit: byteLimit));
     }
     // Reserve conservatively before append so partial I/O cannot undercount.
     _usage[name] = (
@@ -185,7 +252,8 @@ class HistoryStorage {
     if (path == null ||
         !isCurrent() ||
         !Hive.isBoxOpen(name) ||
-        (_usage[name]?.bytes ?? 0) < (_nextInboxScanAt[name] ?? _inboxCompactAt)) {
+        (_usage[name]?.bytes ?? 0) <
+            (_nextInboxScanAt[name] ?? _inboxCompactAt)) {
       return Future<void>.value();
     }
     return _inboxCompactions.putIfAbsent(
@@ -196,7 +264,8 @@ class HistoryStorage {
               } catch (_) {
                 // Routine maintenance must never make the cache unavailable.
                 _nextInboxScanAt[name] =
-                    (_usage[name]?.bytes ?? _inboxCompactAt) + _inboxRescanBytes;
+                    (_usage[name]?.bytes ?? _inboxCompactAt) +
+                        _inboxRescanBytes;
                 debugPrint('WebexLite deferred inbox journal compaction');
               } finally {
                 _inboxCompactions.remove(name);
@@ -223,8 +292,11 @@ class HistoryStorage {
             liveBytes <= requiredHeadroom.bytes &&
             box.length <= requiredHeadroom.frames;
     if (reclaimed > 0 && shouldCompact) {
-      await box.compact();
-      await box.flush();
+      await reserveAndroidStorage(liveBytes, () async {
+        if (!isCurrent() || !box.isOpen) return;
+        await box.compact();
+        await box.flush();
+      });
       measured = await _inspect(path, name, legacyMetadata: false);
     }
     if (isCurrent() && box.isOpen) {
@@ -233,6 +305,42 @@ class HistoryStorage {
           math.max(_inboxCompactAt, measured.bytes + _inboxRescanBytes);
     }
     return measured;
+  }
+}
+
+Iterable<String> _downloadedMessageKeys(List<dynamic> messageKeys) sync* {
+  const head = 'message-head-v1:';
+  const page = 'message-page-v1:';
+  const legacySuffixes = ['_history_before', '_has_more', '_cached_at'];
+  final keys = messageKeys.whereType<String>().toSet();
+  final knownRooms = <String>{};
+  for (final key in keys) {
+    if (key.startsWith(head)) {
+      knownRooms.add(key.substring(head.length));
+      yield key;
+    } else if (key.startsWith(page)) {
+      yield key;
+    } else {
+      for (final suffix in legacySuffixes) {
+        if (key.endsWith(suffix)) {
+          knownRooms.add(key.substring(0, key.length - suffix.length));
+          yield key;
+          break;
+        }
+      }
+    }
+  }
+  for (final key in keys) {
+    if (knownRooms.contains(key) || _isWebexRoomId(key)) yield key;
+  }
+}
+
+bool _isWebexRoomId(String key) {
+  try {
+    final decoded = utf8.decode(base64Url.decode(base64Url.normalize(key)));
+    return RegExp(r'^ciscospark://[^/]+/ROOM/[^/]+$').hasMatch(decoded);
+  } on FormatException {
+    return false;
   }
 }
 
@@ -308,6 +416,16 @@ class HistoryCache {
       }
     }
     return value;
+  }
+
+  /// A rejected download is a cache miss. Keep [read] strict for durable data
+  /// and backup verification. A failed read does not change the stored record.
+  Future<dynamic> readRebuildable(String key) async {
+    try {
+      return await read(key);
+    } on FormatException {
+      return null;
+    }
   }
 
   Future<bool> containsKey(String key) async {

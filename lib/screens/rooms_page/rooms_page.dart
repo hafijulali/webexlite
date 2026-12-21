@@ -8,6 +8,7 @@ import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart';
+import '../../custom/widgets/room_favorite_menu_item.dart';
 import '../../core/services/local_unread.dart';
 import '../../core/services/chat_notification_preferences.dart';
 import '../../core/services/chat_sections.dart';
@@ -265,6 +266,7 @@ class _RoomsList extends StatelessWidget {
                 create: (_) => MessagesBloc(webexApis: api),
                 child: MessagesPage(
                     key: ValueKey(room.id),
+                    room: room,
                     roomId: room.id,
                     roomTitle: room.title,
                     roomType: room.type),
@@ -276,18 +278,8 @@ class _RoomsList extends StatelessWidget {
 
   void _contextMenu(
       BuildContext context, Room room, LongPressStartDetails details) {
-    final favorites = favoritesDatabase;
-    final favorite =
-        favorites?.isOpen == true && favorites!.containsKey(room.id);
-    final generation = currentAccountGeneration;
     final sections = ChatSections.capture();
     final api = context.read<WebexApis?>();
-    bool currentFavoriteContext() =>
-        context.mounted &&
-        generation == currentAccountGeneration &&
-        identical(api, context.read<WebexApis?>()) &&
-        !databaseRestoreInProgress.value &&
-        !databaseRestoreNeedsRecovery;
     bool currentSectionContext() =>
         context.mounted &&
         sections.isCurrent &&
@@ -366,38 +358,7 @@ class _RoomsList extends StatelessWidget {
                 }
               },
             ),
-          PopupMenuItem<void>(
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(favorite ? Icons.star : Icons.star_border, size: 20),
-                const SizedBox(width: 12),
-                Flexible(
-                    child: Text(favorite
-                        ? 'Remove from Favorites'
-                        : 'Add to Favorites')),
-              ]),
-              onTap: () async {
-                if (!currentFavoriteContext()) return;
-                try {
-                  if (api == null ||
-                      favorites == null ||
-                      !favorites.isOpen ||
-                      !identical(favorites, favoritesDatabase)) {
-                    throw StateError('Favorite storage is unavailable');
-                  }
-                  if (favorite) {
-                    await favorites.delete(room.id);
-                  } else {
-                    await favorites.put(room.id, room.toJson());
-                  }
-                  await favorites.flush();
-                } catch (_) {
-                  if (currentFavoriteContext()) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                        content: Text(
-                            'Could not save favorite. Please try again.')));
-                  }
-                }
-              }),
+          roomFavoriteMenuItem<void>(context, room),
           PopupMenuItem<void>(
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.block,

@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:uuid/uuid.dart';
 import 'package:webexapis/core/apicontract.dart';
+import '../services/automatic_database_recovery.dart';
+import '../services/protected_database_box.dart';
+import '../services/startup_failure.dart';
 import 'account_model.dart';
 
 /// Credentials and recovery journals live only in the protected catalog box.
@@ -37,6 +40,7 @@ class AccountRepository extends ChangeNotifier {
           'Do not call serialized repository methods inside runExclusive'));
     }
     final result = _writes.then((_) {
+      databaseRecovery?.checkAccess();
       if (!_writeReady && !allowRecovery) {
         throw StateError('Account catalog requires successful recovery');
       }
@@ -95,28 +99,40 @@ class AccountRepository extends ChangeNotifier {
   }
 
   Future<void> recover() => _serialize(() async {
-        final journal = accountsBox.get(journalKey);
-        if (journal != null) {
-          if (journal is! Map || journal['state'] is! Map) {
-            throw const FormatException('Invalid account journal');
+        try {
+          await withLocalDatabaseRecovery(_recover);
+        } catch (error) {
+          if (isDatabaseIoFailure(error) || error is TypeError) {
+            reportTerminalDatabaseFailure(error,
+                phase: StartupPhase.accountRecovery);
           }
-          final state = AccountState.fromMap(journal['state'] as Map);
-          final Map<dynamic, dynamic> records;
-          if (journal['records'] is Map) {
-            records = journal['records'] as Map;
-          } else {
-            records = {
-              for (final key in accountsBox.keys)
-                if (key != journalKey) key: accountsBox.get(key)
-            };
-            records[journal['uid']] = journal['record'];
-          }
-          final checked = _validate(records, state);
-          await _apply(checked, state);
+          rethrow;
         }
-        _load();
-        notifyListeners();
       }, allowRecovery: true);
+
+  Future<void> _recover() async {
+    final journal = accountsBox.get(journalKey);
+    if (journal != null) {
+      if (journal is! Map || journal['state'] is! Map) {
+        throw const FormatException('Invalid account journal');
+      }
+      final state = AccountState.fromMap(journal['state'] as Map);
+      final Map<dynamic, dynamic> records;
+      if (journal['records'] is Map) {
+        records = journal['records'] as Map;
+      } else {
+        records = {
+          for (final key in accountsBox.keys)
+            if (key != journalKey) key: accountsBox.get(key)
+        };
+        records[journal['uid']] = journal['record'];
+      }
+      final checked = _validate(records, state);
+      await _apply(checked, state);
+    }
+    _load();
+    notifyListeners();
+  }
 
   Future<void> reload() => recover();
   void _load() {
@@ -162,30 +178,52 @@ class AccountRepository extends ChangeNotifier {
     final previous = Map<String, AccountRecord>.of(_records);
     final previousState = _state;
     check();
-    await accountsBox.put(journalKey, {
-      'records': {
-        for (final entry in checked.entries) entry.key: entry.value.toMap()
-      },
-      'state': state.toMap()
+    final nextRows = <dynamic, dynamic>{
+      for (final entry in checked.entries) entry.key: entry.value.toMap()
+    };
+    final previousRows = <dynamic, dynamic>{
+      for (final entry in previous.entries) entry.key: entry.value.toMap()
+    };
+    final intended = {'records': nextRows, 'state': state.toMap()};
+    final rollback = {'records': previousRows, 'state': previousState.toMap()};
+    // Reserve room for the journal, commit and possible rollback before
+    // publishing any of them. The account repository owns this writer queue.
+    await preflightHiveTransaction(
+        accountsBox,
+        [
+          {journalKey: intended},
+          nextRows,
+          {journalKey: rollback},
+          previousRows,
+        ],
+        tombstoneBytes: (checked.length + previous.length + 2) * 160);
+    await preflightHiveTransaction(settingsBox, [
+      {stateKey: state.toMap()},
+      {stateKey: previousState.toMap()},
+    ]);
+    check();
+    await withLocalDatabaseRecovery(() async {
+      // A failure writing or flushing the intent may leave it durable. Undo
+      // the intent just like a failed application before releasing the queue.
+      try {
+        await accountsBox.put(journalKey, intended);
+        await accountsBox.flush();
+        check();
+        await _apply(checked, state);
+        check();
+      } catch (_) {
+        try {
+          await accountsBox.put(journalKey, rollback);
+          await accountsBox.flush();
+          await _apply(previous, previousState);
+        } catch (rollbackError) {
+          _writeReady = false;
+          reportTerminalDatabaseFailure(rollbackError);
+          rethrow;
+        }
+        rethrow;
+      }
     });
-    await accountsBox.flush();
-    try {
-      check();
-      await _apply(checked, state);
-      check();
-    } catch (_) {
-      // Undo a canceled activation before allowing another serialized writer.
-      // Ordinary I/O failures retain a replayable journal if rollback also fails.
-      await accountsBox.put(journalKey, {
-        'records': {
-          for (final entry in previous.entries) entry.key: entry.value.toMap()
-        },
-        'state': previousState.toMap()
-      });
-      await accountsBox.flush();
-      await _apply(previous, previousState);
-      rethrow;
-    }
     _records = checked;
     _state = state;
     notifyListeners();

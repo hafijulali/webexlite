@@ -9,6 +9,8 @@ import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:hive_ce/hive.dart';
 import 'package:path/path.dart' as paths;
 
+import 'database_capacity.dart';
+import 'android_storage_budget.dart';
 import 'history_segments.dart';
 import 'history_storage_guard_native.dart';
 import 'history_storage_limits.dart';
@@ -232,23 +234,38 @@ class _NativeHistory implements SegmentedHistoryBox {
     return encoded;
   }
 
-  Future<bool> _commit(List<int> bytes, bool Function() current) async {
-    final target = _manifestFile;
-    final staging = File('${target.path}.next');
-    final generation = _newRevision();
-    final handle = await staging.open(mode: FileMode.write);
-    try {
-      await handle.writeFrom([...ascii.encode(generation), 10]);
-      await handle.writeFrom(bytes);
-      await handle.flush();
-    } finally {
-      await handle.close();
+  Future<void> _admitIndex(_Manifest next, List<int> index) async {
+    var active = _generationBytes + index.length;
+    for (final bank in _committedBanks(next)) {
+      final file = _bankFile(bank);
+      if (await file.exists()) active += await file.length();
+      if (active > historyFileBytes) {
+        rejectDatabaseGrowth(DatabaseCapacityFailure(
+            name, DatabaseCapacityReason.atomicPublicationNeedsHeadroom,
+            active: active - index.length - _generationBytes,
+            projected: active));
+      }
     }
-    // No async gap between the account fence and atomic pointer publication.
-    if (!current()) return false;
-    staging.renameSync(target.path);
-    return true;
   }
+
+  Future<bool> _commit(List<int> bytes, bool Function() current) =>
+      reserveAndroidStorage(bytes.length + _generationBytes, () async {
+        final target = _manifestFile;
+        final staging = File('${target.path}.next');
+        final generation = _newRevision();
+        final handle = await staging.open(mode: FileMode.write);
+        try {
+          await handle.writeFrom([...ascii.encode(generation), 10]);
+          await handle.writeFrom(bytes);
+          await handle.flush();
+        } finally {
+          await handle.close();
+        }
+        // No async gap between the account fence and atomic pointer publication.
+        if (!current()) return false;
+        staging.renameSync(target.path);
+        return true;
+      });
 
   Future<dynamic> _readBank(dynamic key, _Bank bank) async {
     final boxName = _bankName(key, bank);
@@ -427,6 +444,7 @@ class _NativeHistory implements SegmentedHistoryBox {
         final index = _encodeManifest(next);
         await Directory(path).create(recursive: true);
         if (values.isEmpty) {
+          await _admitIndex(next, index);
           if (await _commit(index, current)) {
             await _reclaimDropped(old, next, current);
           }
@@ -443,15 +461,31 @@ class _NativeHistory implements SegmentedHistoryBox {
             final record = [name, entry.key, bank.revision, entry.value];
             final estimate = _admitRecord(record);
             final destination = _bankName(entry.key, bank);
-            if (usage.bytes + estimate > historyFileBytes ||
-                usage.files >= _maxFiles) {
-              throw const FormatException(
-                  'History namespace exceeds its disk budget.');
+            final projected =
+                usage.bytes + estimate + index.length + _generationBytes;
+            if (projected > historyFileBytes) {
+              rejectDatabaseGrowth(DatabaseCapacityFailure(
+                  name, DatabaseCapacityReason.atomicPublicationNeedsHeadroom,
+                  active: usage.bytes, projected: projected));
             }
-            final bytes = await _stageRecord(
-                entry.key, bank.revision, record, destination, current);
+            if (usage.files >= _maxFiles) {
+              throw const FormatException(
+                  'History namespace exceeds its file budget.');
+            }
+            final bytes = await reserveAndroidStorage(estimate, () {
+              if (!current()) return Future<int?>.value();
+              return _stageRecord(
+                  entry.key, bank.revision, record, destination, current);
+            });
             if (bytes == null) return;
             created.add(_bankFile(destination));
+            final actualProjection =
+                usage.bytes + bytes + index.length + _generationBytes;
+            if (actualProjection > historyFileBytes) {
+              rejectDatabaseGrowth(DatabaseCapacityFailure(
+                  name, DatabaseCapacityReason.atomicPublicationNeedsHeadroom,
+                  active: usage.bytes, projected: actualProjection));
+            }
             usage = (bytes: usage.bytes + bytes, files: usage.files + 1);
           }
           committed = await _commit(index, current);
@@ -534,9 +568,9 @@ class _NativeHistory implements SegmentedHistoryBox {
       }
       bytes += entity.lengthSync();
       files++;
-      if (bytes > historyFileBytes || files > _maxFiles) {
+      if (files > _maxFiles) {
         throw const FormatException(
-            'History namespace exceeds its disk budget.');
+            'History namespace exceeds its file budget.');
       }
     }
     return (bytes: bytes, files: files);
@@ -555,6 +589,8 @@ class _NativeHistory implements SegmentedHistoryBox {
         bytes += value.length * 3;
       } else if (value is Uint8List) {
         bytes += value.length;
+      } else if (value is BigInt) {
+        bytes += value.bitLength ~/ 3;
       } else if (value is Map) {
         for (final entry in value.entries) {
           visit(entry.key, depth + 1);
@@ -568,8 +604,7 @@ class _NativeHistory implements SegmentedHistoryBox {
           value is! num &&
           value is! bool &&
           value is! DateTime &&
-          value is! Duration &&
-          value is! BigInt) {
+          value is! Duration) {
         throw const FormatException('Unsupported history segment value.');
       }
       if (bytes > historyRecordBytes) {
@@ -604,6 +639,7 @@ class _NativeHistory implements SegmentedHistoryBox {
         final next = _Manifest(old.legacy, banks);
         final bytes = _encodeManifest(next);
         await Directory(path).create(recursive: true);
+        await _admitIndex(next, bytes);
         if (current() && await _commit(bytes, current)) {
           await _reclaimDropped(old, next, current);
         }

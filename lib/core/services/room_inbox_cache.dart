@@ -50,7 +50,8 @@ class RoomInboxCache {
       _decodeIndex(await _projection.read(indexKey), useSummaries: true);
 
   Future<RoomInboxIndex?> readColdIndex() async =>
-      _decodeIndex(await _cold.read(_coldIndexKey), useSummaries: false);
+      _decodeIndex(await _cold.readRebuildable(_coldIndexKey),
+          useSummaries: false);
 
   RoomInboxIndex? _decodeIndex(dynamic raw, {required bool useSummaries}) {
     if (raw is! Map || raw['version'] != 1) return null;
@@ -75,7 +76,7 @@ class RoomInboxCache {
   }
 
   Future<Room?> readSummary(String id) async {
-    final raw = await _projection.read(_summaryKey(id));
+    final raw = await _projection.readRebuildable(_summaryKey(id));
     if (raw is Map && raw['id'] == id) {
       try {
         return Room.fromJson({
@@ -89,7 +90,7 @@ class RoomInboxCache {
   }
 
   Future<Room?> readFull(String id) async {
-    final raw = await _cold.read(fullRoomKey(id));
+    final raw = await _cold.readRebuildable(fullRoomKey(id));
     if (raw is! Map || raw['id'] != id) return null;
     try {
       return Room.fromJson(raw.cast<String, dynamic>());

@@ -8,6 +8,8 @@ import 'history_storage.dart';
 import '../../init.dart' as app;
 import '../constants/constants.dart';
 import '../accounts/accounts.dart';
+import 'protected_database_box.dart';
+import 'automatic_database_recovery.dart';
 import 'database_backup_export.dart';
 import 'database_backup_import.dart';
 import 'database_restore_fence.dart';
@@ -242,7 +244,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     if (!Hive.isBoxOpen(legacy)) {
       throw StateError('Database is not ready. Restart the app and try again.');
     }
-    boxes.add(Hive.box<dynamic>(legacy));
+    boxes.add(guardEagerBox(Hive.box<dynamic>(legacy)));
     for (final box in boxes) {
       if (box == null || !box.isOpen || result.containsKey(box.name)) {
         throw StateError(
@@ -324,7 +326,11 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
   }
 
   @override
-  Future<void> restoreBackup(DatabaseSnapshot snapshot) => _exclusive(() async {
+  Future<void> restoreBackup(DatabaseSnapshot snapshot) =>
+      withLocalDatabaseRecovery(() => _restoreBackup(snapshot));
+
+  Future<void> _restoreBackup(DatabaseSnapshot snapshot) =>
+      _exclusive(() async {
         final coordinator = app.accountCoordinator;
         if (coordinator != null) {
           await _restoreAccounts(snapshot, coordinator);
@@ -337,6 +343,10 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
         final original = inspectBackup(_exporter.encode({
           for (final entry in boxes.entries) entry.key: entry.value.toMap(),
         }));
+        for (final entry in boxes.entries) {
+          preflightHiveReplacement(entry.value, original[entry.key]!);
+          preflightHiveReplacement(entry.value, replacement[entry.key]!);
+        }
         final settings = app.settingsDatabase!;
         final tokenKey = Constants().tokenSettingsKey;
         final originalCredential = settings.get(tokenKey);
@@ -621,7 +631,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       }
       rethrow;
     } finally {
-      _refreshSettings();
+      if (databaseRecovery?.requested != true) _refreshSettings();
       app.databaseRestoreInProgress.value = false;
     }
   }

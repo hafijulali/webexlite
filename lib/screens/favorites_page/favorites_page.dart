@@ -104,6 +104,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
           child: BlocProvider(
             create: (context) => MessagesBloc(webexApis: webexApis),
             child: MessagesPage(
+              room: room,
               roomTitle: room.title,
               roomId: room.id,
               roomType: room.type,

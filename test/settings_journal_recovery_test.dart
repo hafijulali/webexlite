@@ -89,7 +89,8 @@ void main() {
     await recoverSettingsJournal(directory.path, allowRoutineCompaction: false);
     expect(await source.length(), lessThan(64 * 1024 * 1024));
     expect(await File('${source.path}.pre-recovery').length(), before);
-    final recovered = await Hive.openBox<dynamic>('settings', crashRecovery: false);
+    final recovered =
+        await Hive.openBox<dynamic>('settings', crashRecovery: false);
     expect((recovered.get('first') as Uint8List).length, 26 * 1024 * 1024);
     expect((recovered.get('second') as Uint8List).length, 26 * 1024 * 1024);
     expect(recovered.containsKey('obsolete'), isFalse);
@@ -105,18 +106,19 @@ void main() {
     await box.close();
     final source = File('${directory.path}/settings.hive');
     final before = await source.readAsBytes();
-    // Force the first backup rename to fail without altering the primary.
-    final blockedBackup = await Directory('${source.path}.pre-recovery').create();
+    // Force the staged backup publication to fail without altering the primary.
+    final blockedBackup =
+        await Directory('${source.path}.pre-recovery').create();
     await recoverSettingsJournal(directory.path,
         compactAboveBytes: 1024, minReclaimableBytes: 1);
     expect(await source.readAsBytes(), before);
     expect(await blockedBackup.exists(), isTrue);
-    final reopened = await Hive.openBox<dynamic>('settings', crashRecovery: false);
+    final reopened =
+        await Hive.openBox<dynamic>('settings', crashRecovery: false);
     expect(reopened.get('Token'), 'synthetic');
   });
 
-  test('a missing primary is rebuilt without consuming its only backup',
-      () async {
+  test('a missing primary never promotes an unverified backup', () async {
     final box = await Hive.openBox<dynamic>('settings');
     await box.put('Token', 'synthetic');
     await box.close();
@@ -124,9 +126,25 @@ void main() {
     final backup = await source.rename('${source.path}.pre-recovery');
     final saved = await backup.readAsBytes();
 
-    await recoverSettingsJournal(directory.path);
-    expect(await source.readAsBytes(), saved);
+    await expectLater(
+        recoverSettingsJournal(directory.path), throwsFormatException);
+    expect(await source.exists(), isFalse);
     expect(await backup.readAsBytes(), saved);
+  });
+
+  test('a valid orphan compaction copy is preserved, not treated as current',
+      () async {
+    final box = await Hive.openBox<dynamic>('settings');
+    await box.put('Token', 'synthetic');
+    await box.close();
+    final primary = File('${directory.path}/settings.hive');
+    final companion = await primary.rename('${primary.path}c');
+    final saved = await companion.readAsBytes();
+
+    await expectLater(
+        recoverSettingsJournal(directory.path), throwsFormatException);
+    expect(await primary.exists(), isFalse);
+    expect(await companion.readAsBytes(), saved);
   });
 
   test('repeated compaction retains the first backup and newest values',

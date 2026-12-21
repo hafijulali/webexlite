@@ -19,17 +19,21 @@ class MessageHistoryPages {
   static String newPageKey() => '$_pagePrefix${const Uuid().v4()}';
 
   Future<MessageHistoryPage?> readPage(String key) async {
-    final value = await cache?.read(key);
+    final value = await cache?.readRebuildable(key);
     if (value is! Map || value['rows'] is! List) return null;
     final rows = value['rows'] as List;
     if (rows.length > pageSize || value['next'] is! String) return null;
     final next = value['next'] as String;
     if (!next.startsWith(_pagePrefix) || next == key) return null;
+    final before = value['before'];
+    final requestedBefore = value['requestedBefore'];
+    if ((before != null && before is! String) ||
+        (requestedBefore != null && requestedBefore is! String)) return null;
     return MessageHistoryPage(
       rows: rows,
       next: next,
-      before: value['before'] as String?,
-      requestedBefore: value['requestedBefore'] as String?,
+      before: before as String?,
+      requestedBefore: requestedBefore as String?,
       hasMore: value['hasMore'] == true,
       readNext: value['readNext'] == true,
     );

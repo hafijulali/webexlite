@@ -44,7 +44,12 @@ void main() {
     expect(find.textContaining('synthetic-secret'), findsNothing);
     await tester.tap(find.text('Details'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('phase=accountCatalog'), findsOneWidget);
+    final details = find.ancestor(
+        of: find.text('Details'), matching: find.byType(ExpansionTile));
+    expect(
+        find.descendant(
+            of: details, matching: find.textContaining('phase=accountCatalog')),
+        findsOneWidget);
     await tester.tap(find.byTooltip('Copy details'));
     await tester.pumpAndSettle();
     expect(copied?['text'], contains('errorType=StateError'));
@@ -83,6 +88,57 @@ void main() {
     await tester.tap(find.text('Exit'));
     await tester.pumpAndSettle();
     expect(exits, 1);
+  }, variant: platforms);
+
+  testWidgets('backup controls call only wired callbacks and show limits',
+      (tester) async {
+    var imports = 0;
+    var exports = 0;
+    await tester.pumpWidget(StartupFailureApp(
+      failure: StartupFailure.capture(
+          StartupPhase.accountCatalog, StateError('synthetic')),
+      onImportBackup: (_) async => imports++,
+      onExportBackup: (_) async => exports++,
+      backupUnavailableGuidance:
+          'Backup unavailable while protected data is unreadable.',
+      reopenGuidance: 'Close and reopen.',
+      loadBuildLabel: () async => '0.0.0+1',
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('protected data is unreadable'), findsOneWidget);
+    await tester.tap(find.text('Import backup'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Export backup'));
+    await tester.pumpAndSettle();
+    expect(imports, 1);
+    expect(exports, 1);
+  }, variant: platforms);
+
+  testWidgets('chat cache clear uses the exception screen and confirms once',
+      (tester) async {
+    var clears = 0;
+    await tester.pumpWidget(StartupFailureApp(
+      failure: StartupFailure.capture(
+          StartupPhase.legacyDatabase, const FormatException()),
+      onClearDownloadedCache: () async => clears++,
+      reopenGuidance: 'Close and reopen.',
+      loadBuildLabel: () async => '0.0.0+1',
+    ));
+    await tester.pumpAndSettle();
+    final action =
+        find.widgetWithText(OutlinedButton, 'Clear downloaded chats');
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(clears, 0);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.widgetWithText(FilledButton, 'Clear downloaded chats'));
+    await tester.pumpAndSettle();
+    expect(clears, 1);
+    expect(find.textContaining('Reopen WebexLite'), findsOneWidget);
   }, variant: platforms);
 
   testWidgets('retry is explicit and failure is sanitized', (tester) async {

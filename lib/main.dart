@@ -21,11 +21,38 @@ import 'custom/widgets/staged_session_transfer.dart';
 import 'custom/widgets/database_backup_dialog.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/startup_failure.dart';
+import 'core/services/automatic_database_recovery.dart';
 import 'core/services/startup_platform.dart';
 import 'core/services/startup_recovery.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/app_updates.dart';
+import 'core/services/database_backup_app.dart';
 import 'screens/startup_failure_page.dart';
+import 'screens/settings_repair_page.dart';
+import 'screens/recovery_data_page.dart';
+import 'screens/recovery_online_page.dart';
+import 'screens/recovery_storage_page.dart';
+import 'screens/recovery_log.dart';
+import 'screens/recovery_data_platform_stub.dart'
+    if (dart.library.io) 'screens/recovery_data_platform_native.dart';
+
+const readOnlyStartupRecoveryRoute = '/read-only-startup-recovery';
+
+@visibleForTesting
+bool isReadOnlyStartupRecoveryRoute(String route) {
+  final uri = Uri.tryParse(route);
+  return uri != null &&
+      !uri.hasScheme &&
+      !uri.hasAuthority &&
+      (uri.path == readOnlyStartupRecoveryRoute ||
+          uri.path.startsWith('$readOnlyStartupRecoveryRoute/'));
+}
+
+@visibleForTesting
+Widget selectStartupAppForRoute(String route,
+        {required Widget Function() normal,
+        required Widget Function() readOnlyRecovery}) =>
+    isReadOnlyStartupRecoveryRoute(route) ? readOnlyRecovery() : normal();
 
 Future<void> configureContextMenus() async {
   if (kIsWeb) await BrowserContextMenu.disableContextMenu();
@@ -33,19 +60,168 @@ Future<void> configureContextMenus() async {
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(AppBootstrap(
-    initialize: _initializeApplication,
-    initializeOptional: messageNotifications.initialize,
-    initializeAfterStartup: appUpdates.initialize,
-    recovery: StartupRecoveryController(
-      platform: createStartupPlatformActions(),
-      stopServices: stopServicesForStartupExit,
-      closeStorage: Hive.close,
-      releaseOwnership: releaseStorageOwnership,
-      acquireOwnership: acquireStorageOwnership,
-      onDiagnostic: _logStartupDiagnostic,
-    ),
+  final route = WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+  runApp(selectStartupAppForRoute(
+    route,
+    readOnlyRecovery: () {
+      const channel = MethodChannel('webexlite/read_only_recovery');
+      final android =
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      return ReadOnlyStartupRecoveryApp.fromRoute(route,
+          repairDirectory: android
+              ? () async => (await channel.invokeMethod<String>(
+                  'settingsDirectory', kReleaseMode))!
+              : null,
+          closeRecovery: android
+              ? () => channel.invokeMethod<void>('closeRecovery')
+              : null,
+          dataOperations: androidRecoveryDataOperations());
+    },
+    normal: () {
+      final automaticRecovery =
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+              ? AutomaticDatabaseRecovery.withDiagnostics((failure) async {
+                  await const MethodChannel('webexlite/startup')
+                      .invokeMethod<void>(
+                          'enterReadOnlyRecovery', failure.recoveryParameters);
+                })
+              : null;
+      databaseRecovery = automaticRecovery;
+      return AppBootstrap(
+        automaticRecovery: automaticRecovery,
+        initialize: _initializeApplication,
+        initializeOptional: messageNotifications.initialize,
+        initializeAfterStartup: appUpdates.initialize,
+        startupBackup: AppDatabaseBackup(),
+        recovery: StartupRecoveryController(
+          platform: createStartupPlatformActions(),
+          stopServices: stopServicesForStartupExit,
+          closeStorage: Hive.close,
+          releaseOwnership: releaseStorageOwnership,
+          acquireOwnership: acquireStorageOwnership,
+          onDiagnostic: _logStartupDiagnostic,
+        ),
+      );
+    },
   ));
+}
+
+/// A standalone entry point that skips normal bootstrap. Optional platform
+/// actions require an explicit tap.
+class ReadOnlyStartupRecoveryApp extends StatelessWidget {
+  const ReadOnlyStartupRecoveryApp(
+      {super.key,
+      this.failure = const StartupFailure.readOnlyRecovery(),
+      this.repairDirectory,
+      this.closeRecovery,
+      this.buildLabel,
+      this.dataOperations,
+      this.storageOperations,
+      this.initialDataAction});
+
+  factory ReadOnlyStartupRecoveryApp.fromRoute(
+    String route, {
+    Future<String> Function()? repairDirectory,
+    Future<void> Function()? closeRecovery,
+    RecoveryDataOperations? dataOperations,
+  }) {
+    final uri = Uri.parse(route);
+    final label = uri.queryParameters['build'];
+    final valid = label != null &&
+        RegExp(r'^\d+(?:\.\d+){1,3}(?:[-.][0-9A-Za-z.-]{1,30})?\+\d{1,12}$')
+            .hasMatch(label);
+    return ReadOnlyStartupRecoveryApp(
+      failure: StartupFailure.fromRecoveryParameters(
+          uri.pathSegments.skip(1).toList()),
+      repairDirectory: repairDirectory,
+      closeRecovery: closeRecovery,
+      buildLabel: valid ? label : null,
+      dataOperations: dataOperations,
+      storageOperations: androidRecoveryStorageOperations(repairDirectory),
+      initialDataAction: switch (uri.queryParameters['data']) {
+        'import' => RecoveryDataAction.import,
+        'export' => RecoveryDataAction.export,
+        _ => null,
+      },
+    );
+  }
+
+  final StartupFailure failure;
+  final Future<String> Function()? repairDirectory;
+  final Future<void> Function()? closeRecovery;
+  final String? buildLabel;
+  final RecoveryDataOperations? dataOperations;
+  final RecoveryStorageOperations? storageOperations;
+  final RecoveryDataAction? initialDataAction;
+
+  Future<void> _showSettingsRepair(BuildContext context, RecoveryLog log) =>
+      Navigator.of(context).push<void>(MaterialPageRoute<void>(
+        builder: (_) => SettingsRepairPage(
+          findDirectory: repairDirectory!,
+          startupFailure: failure,
+          recoveryLog: log,
+          usePlatformMaintenance: dataOperations != null,
+        ),
+      ));
+
+  @override
+  Widget build(BuildContext context) => StartupFailureApp(
+        failure: failure,
+        openSettingsRepair:
+            repairDirectory == null ? null : _showSettingsRepair,
+        openManageStorage: storageOperations == null
+            ? null
+            : (context, log) => Navigator.of(context).push<void>(
+                MaterialPageRoute<void>(
+                    builder: (context) => RecoveryStoragePage(
+                        operations: storageOperations!,
+                        log: log,
+                        openRepair: repairDirectory == null
+                            ? null
+                            : () => _showSettingsRepair(context, log)))),
+        openReadOnlyOnline: (context) => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+                builder: (_) => const RecoveryOnlinePage())),
+        readOnlyRecovery: true,
+        recoveryBuildLabel: buildLabel,
+        initialRecoveryPage: initialDataAction == null
+            ? null
+            : (context) =>
+                _openRecoveryData(context, initialDataAction!, dataOperations),
+        openImportData: (context) => _openRecoveryData(
+            context, RecoveryDataAction.import, dataOperations),
+        openExportData: (context) => _openRecoveryData(
+            context, RecoveryDataAction.export, dataOperations),
+        onExit: closeRecovery,
+        manualRecoveryGuidance: repairDirectory == null
+            ? 'Close recovery and open WebexLite normally to reach chats.'
+            : 'Close recovery and open WebexLite normally to reach chats. '
+                'To inspect saved settings, choose Enter settings repair. '
+                'Any change requires separate confirmation.',
+        reopenGuidance:
+            'Close this screen, then launch WebexLite normally to retry startup.',
+      );
+}
+
+void _openRecoveryData(BuildContext context, RecoveryDataAction action,
+    RecoveryDataOperations? operations) {
+  Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) =>
+          RecoveryDataPage(action: action, operations: operations)));
+}
+
+Future<void> _enterDataRecovery(
+    BuildContext context, RecoveryDataAction action) async {
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await const MethodChannel('webexlite/startup')
+          .invokeMethod<void>('enterDataRecovery', action.name);
+      return;
+    } catch (_) {
+      // Keep a visible explanation when Android cannot start a separate process.
+    }
+  }
+  if (context.mounted) _openRecoveryData(context, action, null);
 }
 
 /// Paints a safe first frame before storage, credentials or services are opened.
@@ -57,12 +233,16 @@ class AppBootstrap extends StatefulWidget {
       required this.initialize,
       this.initializeOptional,
       this.initializeAfterStartup,
-      this.recovery});
+      this.startupBackup,
+      this.recovery,
+      this.automaticRecovery});
 
   final Future<Widget> Function() initialize;
   final Future<void> Function()? initializeOptional;
   final Future<void> Function()? initializeAfterStartup;
+  final DatabaseBackupOperations? startupBackup;
   final StartupRecoveryController? recovery;
+  final AutomaticDatabaseRecovery? automaticRecovery;
 
   @override
   State<AppBootstrap> createState() => _AppBootstrapState();
@@ -88,36 +268,105 @@ class _AppBootstrapState extends State<AppBootstrap> {
   }
 
   Future<void> _initialize() async {
-    unawaited(_initializeOptional());
+    StartupBreadcrumbs.clear();
+    // On Android postpone optional platform setup until storage is admitted.
+    if (widget.automaticRecovery == null) unawaited(_initializeOptional());
     Widget application;
     var initialized = false;
     try {
       application = await widget.initialize();
+      StartupBreadcrumbs.clear();
       initialized = true;
     } catch (error) {
-      final failure = StartupFailure.capture(StartupPhase.bootstrap, error);
+      final failure = StartupFailure.capture(StartupPhase.bootstrap, error)
+          .withObservedBreadcrumbs();
+      final automatic = widget.automaticRecovery;
+      if (automatic?.requested == true || automatic?.enter(failure) == true) {
+        return;
+      }
       _logStartupDiagnostic(failure.diagnostic);
       final recovery = widget.recovery;
+      final backup = widget.startupBackup;
+      final canImport = backup != null &&
+          restoreControlDatabase?.isOpen != false &&
+          failure.phase != StartupPhase.ownership &&
+          failure.phase != StartupPhase.protectedSettings &&
+          failure.phase != StartupPhase.credentialVault &&
+          failure.phase != StartupPhase.accountCatalog &&
+          failure.phase != StartupPhase.restoreControl &&
+          backup.canImport;
+      final canExport = canImport && !databaseRestoreNeedsRecovery;
+      final cacheScope = recovery?.platform.supportsLocalReset == true &&
+              failure.phase != StartupPhase.ownership &&
+              failure.phase != StartupPhase.protectedSettings &&
+              failure.phase != StartupPhase.accountCatalog &&
+              failure.phase != StartupPhase.credentialVault &&
+              failure.phase != StartupPhase.restoreControl
+          ? startupChatCacheScope
+          : null;
       application = StartupFailureApp(
         failure: failure,
+        openImportData: (context) =>
+            unawaited(_enterDataRecovery(context, RecoveryDataAction.import)),
+        openExportData: (context) {
+          final operations = canExport
+              ? androidRecoveryDataOperations(
+                  exportLogical: backup.exportBackup)
+              : null;
+          if (operations != null) {
+            _openRecoveryData(context, RecoveryDataAction.export, operations);
+          } else {
+            unawaited(_enterDataRecovery(context, RecoveryDataAction.export));
+          }
+        },
         onRetry: failure.retrySafe ? _retry : null,
         onExit: recovery?.platform.canExit == true
             ? () => recovery!.exit(failure)
             : null,
         onReset: recovery?.platform.supportsLocalReset == true &&
-                failure.phase != StartupPhase.ownership
+                failure.phase != StartupPhase.ownership &&
+                failure.phase != StartupPhase.protectedSettings
             ? () => recovery!.resetLocalData(confirmed: true)
             : null,
+        onClearDownloadedCache: cacheScope == null
+            ? null
+            : () async {
+                await requestStartupChatCacheClear(cacheScope);
+                await recovery!.exit(failure);
+              },
+        onImportBackup: (kIsWeb ||
+                    defaultTargetPlatform != TargetPlatform.android) &&
+                canImport
+            ? (context) =>
+                _showStartupBackup(context, backup, DatabaseBackupAction.import)
+            : null,
+        onExportBackup: (kIsWeb ||
+                    defaultTargetPlatform != TargetPlatform.android) &&
+                canExport
+            ? (context) =>
+                _showStartupBackup(context, backup, DatabaseBackupAction.export)
+            : null,
+        backupUnavailableGuidance: backup == null || canExport
+            ? null
+            : canImport
+                ? 'Import a complete backup before exporting again.'
+                : 'Import and export are unavailable until protected storage '
+                    'can be opened safely.',
         reopenGuidance: recovery?.platform.reopenGuidance ??
             'Quit WebexLite, then reopen it. Local data has not been reset.',
         manualRecoveryGuidance: _manualStartupRecoveryGuidance(),
       );
     }
-    if (!mounted) return;
+    if (!mounted || widget.automaticRecovery?.requested == true) return;
     setState(() => _application = application);
+    if (initialized && widget.automaticRecovery != null) {
+      unawaited(_initializeOptional());
+    }
     if (initialized && widget.initializeAfterStartup != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_initializeAfterStartup());
+        if (mounted && widget.automaticRecovery?.requested != true) {
+          unawaited(_initializeAfterStartup());
+        }
       });
     }
   }
@@ -153,21 +402,49 @@ class _AppBootstrapState extends State<AppBootstrap> {
           ])))));
 }
 
+Future<void> _showStartupBackup(BuildContext context,
+    DatabaseBackupOperations operations, DatabaseBackupAction action) async {
+  if (action == DatabaseBackupAction.import) {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Import a WebexLite backup?'),
+        content: const Text('Import replaces local data with the selected '
+            'backup, including account settings and drafts.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Choose backup')),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+  }
+  await showDatabaseBackupDialog(context,
+      operations: operations, initialAction: action);
+}
+
 Future<Widget> _initializeApplication() async {
   // This clock starts only after the bootstrap's first frame. Phase names and
   // elapsed time deliberately contain no account, request or storage values.
   final startup = Stopwatch()..start();
   await initApp();
+  databaseRecovery?.checkAccess();
   await startupPhase(StartupPhase.contextMenus, configureContextMenus);
   logger?.debug('Startup storage ready: ${startup.elapsedMilliseconds}ms',
       source: 'startup');
   WebexApis? initialWebexApis;
-  String? startupMessage;
+  var startupMessage = startupChatCacheNotice;
   try {
+    databaseRecovery?.checkAccess();
     initialWebexApis = await initServices();
   } catch (error, stack) {
     final failure = StartupFailure.capture(StartupPhase.services, error);
-    if (accountCoordinator == null) {
+    if ((databaseRecovery != null && failure.requiresNoDatabaseRecovery) ||
+        accountCoordinator == null) {
       Error.throwWithStackTrace(failure, stack);
     }
     _logStartupDiagnostic(failure.diagnostic);

@@ -6,6 +6,7 @@ import 'package:collection/collection.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'history_segments.dart';
+import 'protected_database_box.dart';
 import 'history_storage.dart';
 import '../accounts/account_storage.dart';
 import 'database_backup_export.dart';
@@ -202,6 +203,10 @@ class DatabaseBackupImporter {
               historyOriginals[entry.key] ?? await history.read(entry.value), 0,
               hiveKeys: true)
       };
+      for (final entry in boxes.entries) {
+        preflightHiveReplacement(entry.value, original[entry.key]!);
+        preflightHiveReplacement(entry.value, replacement[entry.key]!);
+      }
       const equality = DeepCollectionEquality();
       Map<dynamic, dynamic> protected(
               String name, Map<dynamic, dynamic> data) =>
@@ -388,6 +393,10 @@ class DatabaseBackupImporter {
         for (final entry in boxes.entries)
           entry.key: _copyMap(entry.value.toMap(), 0, hiveKeys: true),
       };
+      for (final entry in boxes.entries) {
+        preflightHiveReplacement(entry.value, original[entry.key]!);
+        preflightHiveReplacement(entry.value, replacement[entry.key]!);
+      }
       final incomingSettings = replacement[settingsBoxName]!;
       final hasToken = incomingSettings.containsKey(tokenKey);
       final importedToken = incomingSettings.remove(tokenKey);

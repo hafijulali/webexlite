@@ -15,6 +15,7 @@ import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/favorites_page/favorites_page.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
+import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
@@ -160,6 +161,153 @@ void main() {
     }
     expect(completed(), isTrue, reason: 'Favorite action did not complete');
   }
+
+  Future<void> mountConversation(WidgetTester tester, ValueNotifier<Room> room,
+      {GlobalKey<NavigatorState>? navigator}) async {
+    tester.view.physicalSize = const Size(450, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(Provider<WebexApis>.value(
+      value: api,
+      child: BlocProvider<MessagesBloc>(
+        create: (_) => MessagesBloc(webexApis: api),
+        child: MaterialApp(
+          navigatorKey: navigator,
+          home: ValueListenableBuilder<Room>(
+            valueListenable: room,
+            builder: (context, selected, child) => MessagesPage(
+                roomId: selected.id,
+                roomTitle: selected.title,
+                roomType: selected.type),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openConversationOptions(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('Conversation options'));
+    await tester.pumpAndSettle();
+  }
+
+  for (final type in ['direct', 'group']) {
+    testWidgets('conversation $type favorite persists and updates Favorites',
+        (tester) async {
+      final room = Room(
+          id: '$type-room',
+          title: '$type chat',
+          type: type,
+          creatorId: 'synthetic',
+          created: '2026-01-01T00:00:00Z');
+      final selected = ValueNotifier(room);
+      final navigator = GlobalKey<NavigatorState>();
+      addTearDown(selected.dispose);
+      await mountConversation(tester, selected, navigator: navigator);
+
+      Future<void> toggle(String label) async {
+        await openConversationOptions(tester);
+        expect(find.text('Unread messages'), findsOneWidget);
+        expect(find.text('Refresh'), findsOneWidget);
+        await tester.runAsync(() async {
+          await tester.tap(find.text(label));
+          await app.favoritesDatabase!.flush();
+        });
+        await tester.pumpAndSettle();
+        expect(find.byType(MessagesPage), findsOneWidget);
+      }
+
+      Future<void> reopen() => tester.runAsync(() async {
+            await app.favoritesDatabase!.close();
+            app.favoritesDatabase = await Hive.openBox<dynamic>('favorites');
+          });
+
+      await toggle('Add to Favorites');
+      await reopen();
+      expect(app.favoritesDatabase!.get(room.id), containsPair('type', type));
+      navigator.currentState!
+          .push(MaterialPageRoute<void>(builder: (_) => const FavoritesPage()));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('favorite-room-${room.id}')), findsOneWidget);
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      await toggle('Remove from Favorites');
+      await reopen();
+      expect(app.favoritesDatabase!.containsKey(room.id), isFalse);
+      navigator.currentState!
+          .push(MaterialPageRoute<void>(builder: (_) => const FavoritesPage()));
+      await tester.pumpAndSettle();
+      expect(find.text('No Favorites'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+      'open conversation menu observes external state and fences room switches',
+      (tester) async {
+    final room = _FavoritesApi.room;
+    final selected = ValueNotifier(room);
+    addTearDown(selected.dispose);
+    await mountConversation(tester, selected);
+    await openConversationOptions(tester);
+    expect(find.text('Add to Favorites'), findsOneWidget);
+    await tester
+        .runAsync(() => app.favoritesDatabase!.put(room.id, room.toJson()));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove from Favorites'), findsOneWidget);
+
+    selected.value = Room(
+        id: 'next-room',
+        title: 'Another room',
+        type: 'group',
+        creatorId: '',
+        created: '');
+    await tester.pumpAndSettle();
+    expect(find.text('Remove from Favorites'), findsNothing);
+    expect(find.text('Refresh'), findsNothing);
+    expect(app.favoritesDatabase!.keys, [room.id]);
+    await openConversationOptions(tester);
+    expect(find.text('Add to Favorites'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('conversation favorite ignores a stale account menu',
+      (tester) async {
+    final original = app.favoritesDatabase!;
+    final selected = ValueNotifier(_FavoritesApi.room);
+    addTearDown(selected.dispose);
+    await mountConversation(tester, selected);
+    await openConversationOptions(tester);
+    final next = (await tester
+        .runAsync(() => Hive.openBox<dynamic>('other-favorites')))!;
+    app.currentAccountGeneration++;
+    app.favoritesDatabase = next;
+    await tester.tap(find.text('Add to Favorites'));
+    await tester.pumpAndSettle();
+    expect(original.keys, isEmpty);
+    expect(next.keys, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('failed conversation favorite write leaves its label accurate',
+      (tester) async {
+    final original = app.favoritesDatabase!;
+    app.favoritesDatabase = _FavoriteWriteBox(original, failWrite: true);
+    final current = ValueNotifier(_FavoritesApi.room);
+    addTearDown(current.dispose);
+    await mountConversation(tester, current);
+    await openConversationOptions(tester);
+    await tester.tap(find.text('Add to Favorites'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not save favorite. Please try again.'),
+        findsOneWidget);
+    await openConversationOptions(tester);
+    expect(find.text('Add to Favorites'), findsOneWidget);
+    expect(original.keys, isEmpty);
+    expect(find.textContaining('synthetic-private'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
       'favorite action reports unavailable storage instead of silently succeeding',

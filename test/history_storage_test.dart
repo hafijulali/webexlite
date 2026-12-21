@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/history_segments.dart';
+import 'package:webexlite/core/services/database_capacity.dart';
 import 'package:webexlite/core/services/history_storage.dart';
 import 'package:webexlite/core/accounts/account_storage.dart';
 import 'package:webexlite/core/services/room_inbox_cache.dart';
@@ -19,6 +20,67 @@ void main() {
   tearDown(() async {
     await Hive.close();
     await temporary.delete(recursive: true);
+  });
+
+  test('startup chat clear masks one account’s downloads and preserves data',
+      () async {
+    const account = '11111111-1111-4111-8111-111111111111';
+    const other = '22222222-2222-4222-8222-222222222222';
+    String name(String logical) => AccountStorage.namespace(account, logical);
+
+    final legacy = await Hive.openBox<dynamic>(name('messages'));
+    await legacy.putAll({
+      'room': ['downloaded message'],
+      'room_cached_at': 1,
+      'unknown-local-value': 'keep',
+    });
+    await legacy.close();
+    final storage = HistoryStorage(temporary.path, segmentRecords: true);
+    await storage.scope(name('messages'), isCurrent: () => true).putAll({
+      'message-head-v1:room': 'cached head',
+      'message-page-v1:next': 'cached page',
+    });
+    await storage.scope(name('rooms'), isCurrent: () => true).putAll({
+      'rooms': ['downloaded room'],
+      'inbox.v1.room:room': 'cached room detail',
+      'unknown-room-value': 'keep',
+    });
+    final otherName = AccountStorage.namespace(other, 'rooms');
+    await storage.scope(otherName, isCurrent: () => true).putAll({
+      'rooms': ['other account'],
+    });
+    final settings = await Hive.openBox<dynamic>('settings');
+    await settings.put('Token', 'synthetic');
+    final drafts = await Hive.openBox<dynamic>(name('drafts'));
+    await drafts.put('room', 'keep this draft');
+    final inbox = File('${temporary.path}/${name('rooms_inbox')}.hive');
+    await inbox.writeAsBytes([1, 2, 3]);
+
+    await HistoryStorage(temporary.path, segmentRecords: true)
+        .clearDownloadedChatCache(accountUid: account);
+    expect(await inbox.exists(), isFalse);
+    final original = temporary.listSync().whereType<File>().singleWhere(
+        (file) => file.path.startsWith('${inbox.path}.cache-recovery-'));
+    expect(await original.readAsBytes(), [1, 2, 3]);
+    expect(settings.get('Token'), 'synthetic');
+    expect(drafts.get('room'), 'keep this draft');
+
+    await Hive.close();
+    Hive.init(temporary.path);
+    await HistoryStorage(temporary.path, segmentRecords: true)
+        .clearDownloadedChatCache(accountUid: account);
+    final reopened = HistoryStorage(temporary.path, segmentRecords: true);
+    final messages = reopened.scope(name('messages'), isCurrent: () => true);
+    final rooms = reopened.scope(name('rooms'), isCurrent: () => true);
+    expect(await messages.read('room'), isNull);
+    expect(await messages.read('message-head-v1:room'), isNull);
+    expect(await messages.read('message-page-v1:next'), isNull);
+    expect(await messages.read('unknown-local-value'), 'keep');
+    expect(await rooms.read('rooms'), isNull);
+    expect(await rooms.read('inbox.v1.room:room'), isNull);
+    expect(await rooms.read('unknown-room-value'), 'keep');
+    expect(await reopened.scope(otherName, isCurrent: () => true).read('rooms'),
+        ['other account']);
   });
 
   test('history is deferred, lazy, and reads existing Hive room records',
@@ -105,6 +167,9 @@ void main() {
       expect(Hive.isBoxOpen(name), isFalse, reason: entry.key);
       expect(await unrelated.readAsBytes(), invalid, reason: entry.key);
       await expectLater(fresh.read('unrelated'), throwsFormatException);
+      expect(await fresh.readRebuildable('unrelated'), isNull);
+      expect(await fresh.readRebuildable('selected'), entry.value);
+      expect(await unrelated.readAsBytes(), invalid);
       expect(Hive.isBoxOpen(name), isFalse, reason: entry.key);
       expect(await fresh.read('old'), {'id': 'retained'}, reason: entry.key);
       expect(await original.readAsBytes(), originalBytes, reason: entry.key);
@@ -244,8 +309,10 @@ void main() {
 
     await expectLater(
         cache.putAll({'incoming': Uint8List(3 * mib)}),
-        throwsA(isA<FormatException>().having((error) => error.message,
-            'message', 'History store exceeds the write budget.')));
+        throwsA(isA<DatabaseCapacityFailure>()
+            .having((error) => error.store, 'store', 'rooms_inbox')
+            .having((error) => error.projected, 'projected bytes',
+                greaterThan(8 * mib))));
     expect(await file.length(), before);
     expect((await cache.read('room:0') as Uint8List).first, 42);
     expect((await cache.read('room:4') as Uint8List).first, 4);
@@ -435,6 +502,35 @@ void main() {
     await startup();
     expect(await journal.length(), lessThan(before));
     expect(app.settingsDatabase!.containsKey('live'), isTrue);
+  });
+
+  test('a requested cache clear resumes on a fresh startup', () async {
+    final settings = await Hive.openBox<dynamic>('settings');
+    await settings.put('Token', 'synthetic-legacy');
+    await settings.close();
+    final chats = HistoryStorage(temporary.path, segmentRecords: true)
+        .scope('rooms', isCurrent: () => true);
+    await chats.putAll({
+      'rooms': ['old cache']
+    });
+    Future<void> startup() => app.openStartupDatabases(
+          directory: temporary.path,
+          catalogOpener: () => Hive.openBox<dynamic>('accounts'),
+        );
+    await startup();
+    final scope = app.startupChatCacheScope!;
+    await app.requestStartupChatCacheClear(scope);
+    expect(await chats.read('rooms'), ['old cache']);
+    await Hive.close();
+    await startup();
+    final reopened = HistoryStorage(temporary.path, segmentRecords: true)
+        .scope('rooms', isCurrent: () => true);
+    expect(await reopened.read('rooms'), isNull);
+    expect(app.settingsDatabase!.get('Token'), 'synthetic-legacy');
+    expect(app.startupChatCacheNotice, contains('were cleared'));
+    await Hive.close();
+    await startup();
+    expect(app.startupChatCacheNotice, isNull);
   });
 
   test('startup and active account defer legacy and scoped history files',

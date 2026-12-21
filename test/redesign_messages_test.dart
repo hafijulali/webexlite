@@ -743,7 +743,7 @@ void main() {
       'Refresh': Icons.refresh,
       'Disable Markdown': Icons.code_off,
       'Room details': Icons.info_outline,
-      'Favorites': Icons.star_border,
+      'Add to Favorites': Icons.star_border,
       'Settings': Icons.settings_outlined,
     }.entries) {
       final item = find.ancestor(

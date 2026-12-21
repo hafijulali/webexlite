@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:path_provider/path_provider.dart';
 import 'account_catalog_key.dart';
+import 'recovery_profiles.dart' show protectedCatalogExists;
 import 'startup_failure.dart';
 
 RandomAccessFile? _ownership;
@@ -79,10 +80,15 @@ Future<Box<dynamic>> _openEncryptedCatalog() async {
   }
   final name = 'webexlite.account-catalog.key.v1.'
       '${kReleaseMode ? 'release' : 'debug'}';
+  final root = kReleaseMode
+      ? await getApplicationDocumentsDirectory()
+      : await getTemporaryDirectory();
   final key = await loadAccountCatalogKey(
       read: () => accountCredentialVault.read(key: name),
       write: (value) => accountCredentialVault.write(key: name, value: value),
-      catalogExists: await Hive.boxExists('accounts'));
+      catalogExists: await protectedCatalogExists(root.path));
   return Hive.openBox<dynamic>('accounts',
-      encryptionCipher: HiveAesCipher(key), crashRecovery: false);
+      encryptionCipher: HiveAesCipher(key),
+      crashRecovery: false,
+      compactionStrategy: (_, __) => false);
 }

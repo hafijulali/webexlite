@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="read_only_startup_recovery"
+        android:enabled="true"
+        android:icon="@mipmap/launcher_icon"
+        android:shortcutShortLabel="@string/read_only_recovery_short"
+        android:shortcutLongLabel="@string/read_only_recovery_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.hafijul.webexlite"
+            android:targetClass="dev.hafijul.webexlite.StartupRecoveryActivity" />
+    </shortcut>
+</shortcuts>

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import '../services/webex_service_session.dart';
+import '../services/automatic_database_recovery.dart';
 import 'account_model.dart';
 import 'account_repository.dart';
 import 'account_storage.dart';
@@ -108,6 +109,7 @@ class AccountCoordinator extends ChangeNotifier {
   }
 
   void _checkAuthority(bool Function()? canActivate) {
+    databaseRecovery?.checkAccess();
     if (_closed || (canActivate != null && !canActivate())) {
       throw StateError('Account activation superseded');
     }
@@ -115,6 +117,7 @@ class AccountCoordinator extends ChangeNotifier {
 
   Future<void> initialize() => _operation(() async {
         await repository.recover();
+        databaseRecovery?.checkAccess();
         final migrate = migrateLegacy;
         // A failed handoff may already have staged a canonical record while
         // the legacy credential still exists. Keep the gate until the entire
@@ -298,6 +301,7 @@ class AccountCoordinator extends ChangeNotifier {
       _checkAuthority(canActivate);
       _legacyMode = false;
     } catch (_) {
+      databaseRecovery?.checkAccess();
       await _session?.update(null);
       _session = null;
       _publish(null);

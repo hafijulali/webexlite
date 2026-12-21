@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
 import 'app_update_contract.dart';
+import 'android_storage_budget.dart';
 
 AppUpdatePlatform createAppUpdatePlatform() => NativeAppUpdatePlatform();
 
@@ -109,6 +110,14 @@ class NativeAppUpdatePlatform implements AppUpdatePlatform {
     }
     final token = CancelToken();
     _cancel = token;
+    return reserveAndroidStorage(
+      asset.size,
+      () => _downloadVerified(asset, token, onProgress),
+    ).whenComplete(() => _cancel = null);
+  }
+
+  Future<DownloadedAppUpdate> _downloadVerified(AppReleaseAsset asset,
+      CancelToken token, void Function(int, int) onProgress) async {
     File? partial;
     var ownsPartial = false;
     RandomAccessFile? output;
@@ -215,8 +224,6 @@ class NativeAppUpdatePlatform implements AppUpdatePlatform {
         }
       } catch (_) {
         throw StateError('The temporary update file could not be cleaned up.');
-      } finally {
-        _cancel = null;
       }
     }
   }

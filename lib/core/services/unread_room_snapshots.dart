@@ -5,6 +5,8 @@ import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:hive_ce/hive.dart';
 
+import 'android_storage_budget.dart';
+import 'database_capacity.dart';
 import 'history_storage.dart';
 import 'history_storage_guard_stub.dart'
     if (dart.library.io) 'history_storage_guard_native.dart';
@@ -115,18 +117,23 @@ class UnreadRoomSnapshots {
 
         // Reuse the inactive file. The published header and its bank stay
         // unchanged until the new bank is flushed and verified on reopen.
-        await _useBank(
-            name,
-            (box) async {
-              if (!isCurrent() || !preferences.isOpen) return;
-              await box.clear();
-              await box.put(_payloadKey, bytes);
-              await box.flush();
-            },
-            create: true,
-            canReplaceDamaged: () {
-              return previous != null && isCurrent() && preferences.isOpen;
-            });
+        await reserveAndroidStorage(
+            projectedHiveAppend({_payloadKey: bytes}, activeDatabaseByteLimit),
+            () async {
+          if (!isCurrent() || !preferences.isOpen) return;
+          await _useBank(
+              name,
+              (box) async {
+                if (!isCurrent() || !preferences.isOpen) return;
+                await box.clear();
+                await box.put(_payloadKey, bytes);
+                await box.flush();
+              },
+              create: true,
+              canReplaceDamaged: () {
+                return previous != null && isCurrent() && preferences.isOpen;
+              });
+        });
         if (!isCurrent() || !preferences.isOpen) return;
         if (await _read(preferences.name, key, header) == null) {
           throw const FormatException('Unread snapshot could not be verified.');

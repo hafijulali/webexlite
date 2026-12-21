@@ -2,6 +2,9 @@ package dev.hafijul.webexlite
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.os.Binder
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -12,6 +15,8 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private var startupChannel: MethodChannel? = null
     private var updateChannel: MethodChannel? = null
+    private var recoveryDocumentsChannel: MethodChannel? = null
+    private val recoveryDocuments by lazy { RecoveryDocuments(this) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -19,12 +24,28 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             "webexlite/updates"
         ).also { it.setMethodCallHandler(AppUpdateBridge(this)) }
+        recoveryDocumentsChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "webexlite/read_only_recovery"
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "pickRecoveryBackup" -> recoveryDocuments.pick(result)
+                    "readRecoveryBackup" -> recoveryDocuments.read(result)
+                    "closeRecoveryBackup" -> recoveryDocuments.closeInput(result)
+                    "saveRecoveryExport" -> recoveryDocuments.save(call.arguments, result)
+                    "recoveryExportCache" -> result.success(cacheDir.path)
+                    else -> result.notImplemented()
+                }
+            }
+        }
         startupChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "webexlite/startup"
         ).also { channel ->
             channel.setMethodCallHandler { call, result ->
-                if (call.arguments != null) {
+                if (call.arguments != null && call.method !in
+                    setOf("enterReadOnlyRecovery", "enterDataRecovery")) {
                     result.error("invalid_arguments", "This action takes no arguments.", null)
                 } else {
                     when (call.method) {
@@ -34,6 +55,41 @@ class MainActivity : FlutterActivity() {
                             // of automatic relaunch or reuse of partially opened writers.
                             result.success(true)
                             Handler(Looper.getMainLooper()).post {
+                                try {
+                                    finishAndRemoveTask()
+                                } finally {
+                                    Process.killProcess(Process.myPid())
+                                }
+                            }
+                        }
+                        "enterReadOnlyRecovery", "enterDataRecovery" -> {
+                            try {
+                                val handoff = Intent(
+                                    this, StartupRecoveryHandoffActivity::class.java
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                handoff.putExtras(Bundle().apply {
+                                    putBinder(StartupRecoveryHandoffActivity.SENDER, Binder())
+                                    val payload = call.arguments as? String
+                                    if (call.method == "enterDataRecovery") {
+                                        if (payload in setOf("import", "export")) {
+                                            putString(StartupRecoveryActivity.DATA_ACTION, payload)
+                                        }
+                                    } else if (payload != null && SAFE_DIAGNOSTIC.matches(payload)) {
+                                        putString(StartupRecoveryActivity.DIAGNOSTIC, payload)
+                                    }
+                                })
+                                startActivity(handoff)
+                                result.success(null)
+                            } catch (_: RuntimeException) {
+                                result.error(
+                                    "recovery_unavailable",
+                                    "Android could not launch read-only recovery.",
+                                    null
+                                )
+                            } finally {
+                                // Do not flush or close a failed database.
+                                // Recovery, if allowed by Android, waits for
+                                // binder death before rendering.
                                 try {
                                     finishAndRemoveTask()
                                 } finally {
@@ -71,7 +127,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    companion object {
+        private val SAFE_DIAGNOSTIC = Regex("[A-Za-z0-9_/-]{1,320}")
+    }
+
+    @Deprecated("Uses the Android document picker activity result.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!recoveryDocuments.onResult(requestCode, resultCode, data)) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    override fun onDestroy() {
+        recoveryDocuments.dispose()
+        super.onDestroy()
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        recoveryDocumentsChannel?.setMethodCallHandler(null)
+        recoveryDocumentsChannel = null
         updateChannel?.setMethodCallHandler(null)
         updateChannel = null
         startupChannel?.setMethodCallHandler(null)
