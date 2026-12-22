@@ -18,16 +18,19 @@ stages:
   - deploy
 
 before_script:
+  - python3 -B tool/public_build_config_test.py
+  - python3 tool/public_build_config.py require-signin
+  - python3 tool/public_build_config.py write .env
   - flutter clean
   - flutter pub get
   - flutter pub upgrade
-  - echo "$ENV" > .env
 
 pages:
   stage: build
   script:
     - flutter build web --wasm -O4 --release --base-href /${CI_PROJECT_NAME}/
     - cp -r build/web public
+    - python3 tool/public_build_config.py audit public
   artifacts:
     untracked: false
     when: on_success

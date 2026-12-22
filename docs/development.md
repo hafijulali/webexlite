@@ -309,14 +309,18 @@ archive requiring signing/provisioning, not an installable IPA; macOS builds
 are not Developer ID signed or notarized.
 
 Android requires repository secrets `KEY` (base64 keystore) and `PROP`
-(`android/key.properties`). `ENV`, when configured, supplies the bundled
-native application configuration. Web allowlists only `CLIENT_ID` and clears
-`CLIENT_SECRET`; the current client needs a server-side token-exchange integration
-before production web sign-in can work securely. Do not put account tokens or
-confidential credentials in bundled configuration. Publishing uses the
-workflow's scoped `GITHUB_TOKEN` with `contents: write` only in the release
-job; no personal access token is required. Build diagnostics are separate
-seven-day workflow artifacts and are not attached to the release.
+(`android/key.properties`) for signing. Public GitHub packages and GitLab
+Pages use only the optional `WEBEXLITE_PUBLIC_CLIENT_ID` variable. Their
+bundled `CLIENT_SECRET` is empty and the packaged configuration is checked
+before upload. Locally configured private builds continue to use their own
+`.env`.
+
+The existing sign-in and refresh flow requires a client secret. Public
+packaging stays disabled until a verified authentication path supports both
+sign-in and refresh while keeping the confidential credential out of app and
+browser assets. GitHub publishes
+with the workflow's scoped `GITHUB_TOKEN`. Separate seven-day diagnostics
+contain build symbols only.
 
 ## Tests
 

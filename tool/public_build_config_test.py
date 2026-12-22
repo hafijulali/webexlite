@@ -1,0 +1,101 @@
+"""Synthetic release configuration and artifact safety checks."""
+
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+from public_build_config import audit
+
+
+class PublicBuildConfigTest(unittest.TestCase):
+    public = b"CLIENT_ID=fixture-public-id\nCLIENT_SECRET=\n"
+    private = b"CLIENT_ID=fixture-public-id\nCLIENT_SECRET=synthetic-private-marker\n"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def run_command(self, *args, **variables):
+        script = Path(__file__).with_name("public_build_config.py")
+        return subprocess.run(
+            [sys.executable, str(script), *args],
+            env={**os.environ, "WEBEXLITE_PUBLIC_CLIENT_ID": "fixture-public-id",
+                 **variables},
+            capture_output=True,
+        )
+
+    def test_publication_gate_blocks_release(self):
+        denied = self.run_command("require-signin", ENV=self.private.decode())
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_writer_ignores_private_environment(self):
+        allowed = self.run_command("write", str(self.root / ".env"),
+                                   ENV=self.private.decode())
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual((self.root / ".env").read_bytes(), self.public)
+        self.assertNotIn(b"synthetic-private-marker", allowed.stdout + allowed.stderr)
+
+    def test_public_id_cannot_inject_a_second_setting(self):
+        result = self.run_command(
+            "write", str(self.root / ".env"),
+            WEBEXLITE_PUBLIC_CLIENT_ID="fixture\nCLIENT_SECRET=synthetic-private-marker",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"synthetic-private-marker", result.stdout + result.stderr)
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_web_directory_allows_only_exact_configuration(self):
+        assets = self.root / "assets"
+        assets.mkdir()
+        config = assets / ".env"
+        config.write_bytes(self.public)
+        audit(self.root, self.public)
+        config.write_bytes(self.private)
+        with self.assertRaises(ValueError):
+            audit(self.root, self.public)
+
+    def test_apk_and_zip_reject_missing_duplicate_and_private_inputs(self):
+        config = "assets/flutter_assets/.env"
+        for suffix in (".apk", ".zip"):
+            package = self.root / f"fixture{suffix}"
+            for entries, valid in (
+                ([(config, self.public)], True),
+                ([], False),
+                ([(config, self.private)], False),
+                ([(config, self.public), ("other/flutter_assets/.env", self.public)], False),
+                ([(config, self.public), ("assets/key.properties", self.private)], False),
+            ):
+                with self.subTest(suffix=suffix, entries=len(entries), valid=valid):
+                    with zipfile.ZipFile(package, "w") as archive:
+                        for name, data in entries:
+                            archive.writestr(name, data)
+                    if valid:
+                        audit(package, self.public)
+                    else:
+                        with self.assertRaises(ValueError):
+                            audit(package, self.public)
+
+    def test_linux_archive_checks_config_without_extracting(self):
+        package = self.root / "fixture.tar.gz"
+        for data in (self.public, self.private):
+            with tarfile.open(package, "w:gz") as archive:
+                member = tarfile.TarInfo("./data/flutter_assets/.env")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            if data == self.public:
+                audit(package, self.public)
+            else:
+                with self.assertRaises(ValueError):
+                    audit(package, self.public)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -388,18 +388,34 @@ fi
     }
   });
 
-  test('web configuration permits only the public OAuth client ID', () async {
-    final result = await runStep('Configure app environment', environment: {
-      'PLATFORM': 'web',
-      'APP_ENV': 'CLIENT_ID=public-id\nCLIENT_SECRET=private-secret\n'
-          'ACCESS_TOKEN=private-token\nREFRESH_TOKEN=private-refresh\n',
+  test('public workflows block packaging until secure sign-in is available',
+      () async {
+    for (final name in [
+      'public_build_config.py',
+      'public_build_config_test.py'
+    ]) {
+      final path = 'tool/$name';
+      put(path, File(path).readAsStringSync());
+    }
+    final result =
+        await runStep('Configure public app environment', environment: {
+      'ENV': 'CLIENT_SECRET=synthetic-private-value',
+      'WEBEXLITE_PUBLIC_CLIENT_ID': 'fixture-public-id',
     });
-    expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
-    final contents = File('${fixture.path}/.env').readAsStringSync();
-    expect(contents, contains('CLIENT_ID=public-id'));
-    expect(contents, isNot(contains('private-')));
-    expect(contents, isNot(contains('ACCESS_TOKEN')));
-    expect(contents, isNot(contains('REFRESH_TOKEN')));
+    expect(result.exitCode, isNot(0));
+    expect(result.stderr, contains('Public publication is blocked'));
+    expect(result.stderr, isNot(contains('synthetic-private-value')));
+    expect(File('${fixture.path}/.env').existsSync(), isFalse);
+
+    final github = File('.github/workflows/ci.yaml').readAsStringSync();
+    expect(github, isNot(contains('secrets.ENV')));
+    expect(github, contains('public_build_config.py audit dist/*'));
+    expect(github.indexOf('public_build_config.py audit dist/*'),
+        lessThan(github.indexOf('Upload executable packages')));
+    final gitlab = File('.gitlab-ci.yml').readAsStringSync();
+    expect(gitlab, isNot(contains(r'$ENV')));
+    expect(gitlab, contains('public_build_config.py require-signin'));
+    expect(gitlab, contains('public_build_config.py audit public'));
   });
 
   test('Android assets have real generic filenames and matching contents',

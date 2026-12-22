@@ -135,22 +135,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libcurl4-openssl-dev libsecret-1-dev
 
-      - name: Configure app environment
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Configure public app environment
         env:
-          APP_ENV: ${{ secrets.ENV }}
-          PLATFORM: ${{ matrix.platform }}
+          WEBEXLITE_PUBLIC_CLIENT_ID: ${{ vars.WEBEXLITE_PUBLIC_CLIENT_ID }}
         run: |
-          if [[ -n "$APP_ENV" ]]; then
-            printf '%s\n' "$APP_ENV" > .env
-          else
-            cp .env.example .env
-          fi
-          if [[ "$PLATFORM" == web ]]; then
-            # Web assets are plaintext downloads: allowlist public config only.
-            awk '/^CLIENT_ID=/{print; exit}' .env > .env.public
-            printf '\nCLIENT_SECRET=\n' >> .env.public
-            mv .env.public .env
-          fi
+          python -B tool/public_build_config_test.py
+          python tool/public_build_config.py require-signin
+          python tool/public_build_config.py write .env
 
       - name: Configure Android signing
         if: matrix.platform == 'android'
@@ -243,6 +238,11 @@ jobs:
           archive="$PWD/dist/${APP_NAME}-${APP_VERSION}-web-any.zip"
           (cd "${bundles[0]}" && zip -qr "$archive" .)
 
+      - name: Verify public package configuration
+        env:
+          WEBEXLITE_PUBLIC_CLIENT_ID: ${{ vars.WEBEXLITE_PUBLIC_CLIENT_ID }}
+        run: python tool/public_build_config.py audit dist/*
+
       - name: Upload executable packages
         uses: actions/upload-artifact@v4
         with:
@@ -329,11 +329,11 @@ jobs:
           gh release upload "$tag" dist/* --clobber
 
       - name: Upload build diagnostics
-        if: always() && matrix.platform != 'web'
+        if: success() && matrix.platform != 'web'
         uses: actions/upload-artifact@v4
         with:
           name: diagnostics-${{ matrix.platform }}
-          path: .artifacts/releases/
+          path: .artifacts/releases/**/symbols/
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
