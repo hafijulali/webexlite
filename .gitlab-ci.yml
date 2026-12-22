@@ -1,35 +1,9 @@
 workflow:
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG == "v0.2.8"'
+    - when: never
 
-image: ghcr.io/cirruslabs/flutter:latest
-
-variables:
-  FLUTTER_CHANNEL: "stable"
-
-cache:
-  key: ${CI_COMMIT_REF_SLUG}
-  paths:
-    - .pub-cache/
-    - build/
-
-stages:
-  - build
-  - deploy
-
-before_script:
-  - flutter clean
-  - flutter pub get
-  - flutter pub upgrade
-  - echo "$ENV" > .env
-
-pages:
-  stage: build
+verify-source:
+  image: alpine:3.22
   script:
-    - flutter build web --wasm -O4 --release --base-href /${CI_PROJECT_NAME}/
-    - cp -r build/web public
-  artifacts:
-    untracked: false
-    when: on_success
-    paths:
-      - public
+    - sh tool/verify_historical_tag.sh "$CI_COMMIT_TAG"
