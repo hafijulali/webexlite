@@ -1,6 +1,6 @@
 workflow:
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "next" || $CI_COMMIT_TAG == "v0.2.10")'
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "next" || $CI_COMMIT_TAG == "v0.2.10" || $CI_COMMIT_TAG == "v0.2.12")'
     - when: never
 
 verify-source:

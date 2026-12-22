@@ -3,7 +3,7 @@ name: Verify WebexLite source
 on:
   push:
     branches: [next]
-    tags: ['v0.2.10']
+    tags: ['v0.2.10', 'v0.2.12']
 
 permissions:
   contents: read

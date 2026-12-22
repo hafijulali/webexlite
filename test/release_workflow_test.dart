@@ -418,9 +418,11 @@ fi
         lessThan(github.indexOf('Upload executable packages')));
     final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(gitlab, isNot(contains(r'$ENV')));
-    expect(github, contains("branches: [next]\n    tags: ['v0.2.10']"));
+    expect(
+        github, contains("branches: [next]\n    tags: ['v0.2.10', 'v0.2.12']"));
     expect(gitlab, contains(r'$CI_COMMIT_BRANCH == "next"'));
     expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.10"'));
+    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.12"'));
     expect(gitlab, contains('flutter test --no-pub'));
     expect(
         gitlab,
