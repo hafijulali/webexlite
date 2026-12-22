@@ -21,8 +21,7 @@ import 'init.dart'
         accountUnreadSnapshots,
         currentAccountGeneration,
         roomsInboxCache,
-        settingsDatabase,
-        startRestoredLegacySession;
+        settingsDatabase;
 
 class AppShell extends StatelessWidget {
   const AppShell({super.key});
@@ -67,7 +66,6 @@ class AppShell extends StatelessWidget {
                   return;
                 }
                 if (inbox != null) unawaited(inbox.afterInboxPaint());
-                startRestoredLegacySession(webexApis);
                 accountCoordinator?.startActiveConnection(webexApis);
               }));
               rooms.add(const LoadRooms());

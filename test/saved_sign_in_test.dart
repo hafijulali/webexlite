@@ -11,7 +11,7 @@ class _SavedCoordinator extends ChangeNotifier implements AccountCoordinator {
   bool working = false;
   int initializeCalls = 0;
   @override
-  bool get legacyMode => true;
+  bool get pendingCredentialRecovery => true;
   @override
   bool get busy => working;
   @override

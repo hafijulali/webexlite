@@ -528,12 +528,20 @@ class AppSessionRoot extends StatefulWidget {
 
 class _AppSessionRootState extends State<AppSessionRoot> {
   late final Stream<WebexApis?> _credentials;
+  late final AppLifecycleListener _accountLifecycle;
   late final Future<void> Function() _restoreBarrier;
 
   @override
   void initState() {
     super.initState();
-    if (accountCoordinator == null || accountCoordinator!.legacyMode) {
+    _accountLifecycle = AppLifecycleListener(onResume: () {
+      if (databaseRestoreNeedsRecovery || databaseRestoreInProgress.value)
+        return;
+      unawaited(accountCoordinator
+          ?.retryPendingCredential()
+          .catchError((Object _) {}));
+    });
+    if (accountCoordinator == null) {
       activeWebexApi.value = widget.initialWebexApis;
     }
     _restoreBarrier = () async {
@@ -556,6 +564,7 @@ class _AppSessionRootState extends State<AppSessionRoot> {
 
   @override
   void dispose() {
+    _accountLifecycle.dispose();
     if (identical(databaseRestoreUiBarrier, _restoreBarrier)) {
       databaseRestoreUiBarrier = null;
     }
@@ -573,31 +582,25 @@ class _AppSessionRootState extends State<AppSessionRoot> {
 
   Widget _accountRoot(AccountCoordinator accounts) => AnimatedBuilder(
       animation: accounts,
-      builder: (context, _) => StreamBuilder<WebexApis?>(
-          // Legacy migration may be deferred offline. Stop watching the global
-          // token permanently once canonical account ownership is established.
-          stream: accounts.legacyMode ? _credentials : null,
-          builder: (context, _) => ValueListenableBuilder<bool>(
-              valueListenable: databaseRestoreInProgress,
-              builder: (context, transitioning, _) =>
-                  ValueListenableBuilder<WebexApis?>(
-                      valueListenable: activeWebexApi,
-                      builder: (context, api, _) => ValueListenableBuilder<String>(
-                          valueListenable: appThemeNotifier,
-                          builder: (context, setting, _) => MaterialApp(
-                              debugShowCheckedModeBanner: kDebugMode,
-                              scaffoldMessengerKey: rootScaffoldMessengerKey,
-                              theme: AppTheme.lightFor(setting),
-                              darkTheme: AppTheme.darkFor(setting),
-                              themeMode: AppTheme.modeFor(setting),
-                              builder: (context, _) => Overlay.wrap(
-                                  child: AccountOAuthScope(
-                                      controller: widget.oauthController,
-                                      child: _accountNavigator(
-                                          accounts, api, transitioning)))))))));
+      builder: (context, _) => ValueListenableBuilder<bool>(
+          valueListenable: databaseRestoreInProgress,
+          builder: (context, transitioning, _) => ValueListenableBuilder<WebexApis?>(
+              valueListenable: activeWebexApi,
+              builder: (context, api, _) => ValueListenableBuilder<String>(
+                  valueListenable: appThemeNotifier,
+                  builder: (context, setting, _) => MaterialApp(
+                      debugShowCheckedModeBanner: kDebugMode,
+                      scaffoldMessengerKey: rootScaffoldMessengerKey,
+                      theme: AppTheme.lightFor(setting),
+                      darkTheme: AppTheme.darkFor(setting),
+                      themeMode: AppTheme.modeFor(setting),
+                      builder: (context, _) => Overlay.wrap(
+                          child: AccountOAuthScope(
+                              controller: widget.oauthController,
+                              child:
+                                  _accountNavigator(accounts, transitioning))))))));
 
-  Widget _accountNavigator(
-      AccountCoordinator accounts, WebexApis? legacyApi, bool transitioning) {
+  Widget _accountNavigator(AccountCoordinator accounts, bool transitioning) {
     if (transitioning) {
       // No selected Navigator, Settings, or BLoC survives this branch. The
       // registered endOfFrame barrier observes their actual disposal.
@@ -605,21 +608,15 @@ class _AppSessionRootState extends State<AppSessionRoot> {
     }
     final recovering = databaseRestoreNeedsRecovery;
     final owner = recovering ? null : accounts.currentContext;
-    final api = recovering
-        ? null
-        : accounts.legacyMode
-            ? legacyApi
-            : owner?.api;
+    final api = owner?.api;
     final identity = recovering
         ? ('recovery', currentAccountGeneration)
-        : api == null
+        : owner == null
             ? (
                 accounts.accounts.isEmpty ? 'login' : 'chooser',
                 currentAccountGeneration
               )
-            : accounts.legacyMode
-                ? ('legacy', currentAccountGeneration)
-                : (owner!.uid, owner.epoch);
+            : (owner.uid, owner.epoch);
     Widget home(BuildContext context) {
       if (recovering) {
         return Scaffold(
@@ -651,11 +648,7 @@ class _AppSessionRootState extends State<AppSessionRoot> {
         if (custom != null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || !identical(activeWebexApi.value, api)) return;
-            if (accounts.legacyMode) {
-              startRestoredLegacySession(api);
-            } else {
-              accounts.startActiveConnection(api);
-            }
+            accounts.startActiveConnection(api);
           });
           return custom(context, api);
         }

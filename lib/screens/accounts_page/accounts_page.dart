@@ -8,14 +8,9 @@ import '../login_page/login_controller.dart';
 import 'account_action_errors.dart';
 
 class AccountsPage extends StatefulWidget {
-  const AccountsPage(
-      {super.key,
-      this.coordinator,
-      this.chooser = false,
-      this.refreshImportedProfile});
+  const AccountsPage({super.key, this.coordinator, this.chooser = false});
   final AccountCoordinator? coordinator;
   final bool chooser;
-  final Future<void> Function()? refreshImportedProfile;
 
   @override
   State<AccountsPage> createState() => _AccountsPageState();
@@ -75,8 +70,6 @@ class _AccountsPageState extends State<AccountsPage> {
         animation: Listenable.merge([
           accounts,
           if (login != null) login,
-          app.legacyAccountProfile,
-          app.legacyProfileLoading,
         ]),
         builder: (context, _) {
           final busy = accounts.busy || _actionPending;
@@ -94,16 +87,9 @@ class _AccountsPageState extends State<AccountsPage> {
                             const Text(
                                 'Only the selected account is connected. Other accounts keep their saved data; their unread counts are not live.'),
                             const SizedBox(height: 16),
-                            if (accounts.legacyMode)
-                              const Padding(
-                                  padding: EdgeInsets.only(bottom: 16),
-                                  child: Text(
-                                      'Using your imported sign-in. Local chats and favorites stay in their original storage.')),
-                            if (accounts.legacyMode) _importedProfileTile(busy),
                             for (final account in accounts.accounts)
                               _accountTile(account, accounts, login, busy),
-                            if (accounts.accounts.isEmpty &&
-                                !accounts.legacyMode)
+                            if (accounts.accounts.isEmpty)
                               const Padding(
                                   padding: EdgeInsets.symmetric(vertical: 24),
                                   child: Text(
@@ -142,49 +128,6 @@ class _AccountsPageState extends State<AccountsPage> {
                                               .error))),
                           ]))));
         });
-  }
-
-  Widget _importedProfileTile(bool busy) {
-    final profile = app.legacyAccountProfile.value;
-    final loading = app.legacyProfileLoading.value;
-    final name = profile?['displayName'];
-    final emails = profile?['emails'];
-    final email = emails is List
-        ? emails
-            .whereType<String>()
-            .where((item) => item.trim().isNotEmpty)
-            .firstOrNull
-        : null;
-    final title = name is String && name.trim().isNotEmpty
-        ? name
-        : email ?? 'Imported account';
-    return ListTile(
-        key: const ValueKey('imported-account-profile'),
-        leading: const Icon(Icons.account_circle_outlined),
-        title: Text(title),
-        subtitle: Text(loading
-            ? 'Loading account details…'
-            : profile == null
-                ? 'Account details are not loaded. Your imported chats remain available.'
-                : [
-                    if (email != null && email != title) email,
-                    'Connected imported account'
-                  ].join('\n')),
-        trailing: IconButton(
-            key: const ValueKey('refresh-imported-profile'),
-            tooltip: 'Refresh account details',
-            onPressed: busy || loading
-                ? null
-                : () => _run(
-                    widget.refreshImportedProfile ??
-                        app.refreshLegacyAccountProfile,
-                    'Could not load account details. Your imported chats remain available.'),
-            icon: loading
-                ? const SizedBox(
-                    height: 20,
-                    width: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.refresh)));
   }
 
   Widget _accountTile(AccountRecord account, AccountCoordinator accounts,

@@ -318,6 +318,7 @@ void main() {
         AccountRepository(accountsBox: catalog, settingsBox: settings);
     await repository.recover();
     final legacy = await LegacyAccountMigration(
+        verifyCredential: (_) async => throw StateError('offline'),
         repository: repository,
         storage: AccountStorage(),
         legacyBoxes: {
@@ -332,121 +333,4 @@ void main() {
     expect(favorites.get('synthetic-room'), {'id': 'synthetic-room'});
     expect(messages.get('unowned'), {'text': 'Retained imported message'});
   });
-
-  test('malformed self response is never persisted', () async {
-    final refresh = hydrator.refresh();
-    api.reply.complete({'id': '   ', 'displayName': 'Not verified'});
-    await expectLater(refresh, throwsStateError);
-    expect(people.get('me'), {'id': 'untrusted-cached-person'});
-  });
-
-  Future<WebexServiceSession> publishLegacySession() async {
-    app.settingsDatabase = settings;
-    app.accountsDatabase = await Hive.openBox<dynamic>('accounts');
-    app.restoreControlDatabase = await Hive.openBox<dynamic>('restore_control');
-    app.legacyDatabaseBoxes.addAll({
-      'settings': settings,
-      'currentuser': people,
-      'messages': messages,
-      'favorites': favorites
-    });
-    await app.initializeAccountServices(
-        storage: AccountStorage(),
-        verifyCandidate: (_) async =>
-            throw StateError('No separate identity client'),
-        sessionFactory: (_) => throw StateError('No canonical session'));
-    final services = WebexServiceSession(createApi: (token) {
-      api.token = token;
-      return api;
-    });
-    await app.resumeLegacyAccountServices(
-        coordinator: app.accountCoordinator!,
-        expectedCredential: settings.get('Token'),
-        expectedState: app.accountCoordinator!.repository.state,
-        services: services);
-    return services;
-  }
-
-  test(
-      'first-frame connection hook starts profile lookup without waiting or adopting caches',
-      () async {
-    await publishLegacySession();
-    expect(api.requests, 0);
-    expect(app.legacyAccountProfile.value, isNull);
-    expect(app.verifiedLegacyChatIdentity(api), isNull);
-    Map<String, dynamic>? notifiedIdentity;
-    void captureIdentity() {
-      notifiedIdentity = app.verifiedLegacyChatIdentity(api);
-    }
-
-    app.legacyAccountProfile.addListener(captureIdentity);
-    addTearDown(() => app.legacyAccountProfile.removeListener(captureIdentity));
-    app.startRestoredLegacySession(api);
-    expect(api.requests, 1);
-    expect(app.legacyProfileLoading.value, isTrue);
-    expect(people.get('me'), {'id': 'untrusted-cached-person'});
-    expect(app.accountCoordinator!.accounts, isEmpty);
-    api.reply.complete(me);
-    await app.refreshLegacyAccountProfile();
-    expect(app.legacyAccountProfile.value, me);
-    expect(notifiedIdentity, me);
-    expect(app.verifiedLegacyChatIdentity(api), me);
-    expect(people.get(LegacyAccountProfileHydrator.cacheKey), me);
-    expect(people.get('me'), {'id': 'untrusted-cached-person'});
-    expect(app.accountCoordinator!.accounts, isEmpty);
-    expect(app.accountCoordinator!.legacyMode, isTrue);
-    expect(settings.get('legacyImportCompatibility'), isTrue);
-    expect(messages.get('unowned'), {'text': 'Retained imported message'});
-    expect(favorites.get('synthetic-room'), {'id': 'synthetic-room'});
-    expect(app.accountsDatabase!.isEmpty, isTrue);
-    await app.restoreControlDatabase!.put('pending', true);
-    expect(app.verifiedLegacyChatIdentity(api), isNull);
-    await app.restoreControlDatabase!.delete('pending');
-    app.databaseRestoreInProgress.value = true;
-    expect(app.verifiedLegacyChatIdentity(api), isNull);
-  });
-
-  test(
-      'manual retry uses the already-published legacy client without another session',
-      () async {
-    final services = await publishLegacySession();
-    services.connect();
-    final first = app.refreshLegacyAccountProfile();
-    api.reply.complete(me);
-    await first;
-    await Future<void>.delayed(Duration.zero);
-    api.reply = Completer<Map<String, dynamic>>();
-    final retry = app.refreshLegacyAccountProfile();
-    expect(api.requests, 2);
-    api.reply.complete({...me, 'displayName': 'Updated synthetic person'});
-    await retry;
-    expect(app.legacyAccountProfile.value!['displayName'],
-        'Updated synthetic person');
-    expect(api.connections, 1);
-    expect(app.activeWebexApi.value, same(api));
-    expect(app.accountCoordinator!.accounts, isEmpty);
-    app.databaseRestoreInProgress.value = true;
-    expect(app.legacyAccountProfile.value, isNull);
-    app.databaseRestoreInProgress.value = false;
-  });
-  for (final transition in ['api', 'restore', 'coordinator-close']) {
-    test('published legacy $transition transition revokes a pending profile',
-        () async {
-      await publishLegacySession();
-      final pending = app.refreshLegacyAccountProfile();
-      if (transition == 'api') {
-        app.activeWebexApi.value = _ProfileApi(credential('other'));
-      } else if (transition == 'restore') {
-        app.databaseRestoreInProgress.value = true;
-      } else {
-        await app.accountCoordinator!.close();
-      }
-      api.reply.complete(me);
-      await pending;
-      expect(app.legacyAccountProfile.value, isNull);
-      expect(people.get('me'), {'id': 'untrusted-cached-person'});
-      expect(settings.get('legacyImportCompatibility'), isTrue);
-      app.databaseRestoreInProgress.value = false;
-    });
-  }
 }

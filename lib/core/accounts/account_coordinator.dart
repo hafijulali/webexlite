@@ -61,16 +61,17 @@ class AccountCoordinator extends ChangeNotifier {
   final DateTime Function() _now;
   WebexServiceSession? _session;
   bool _connectionStarted = false;
-  Future<void> Function()? _stopLegacySession;
   AccountContext? _context;
-  bool _busy = false, _legacyMode = false, _closed = false;
+  bool _busy = false, _closed = false;
+  // An unbound backup credential awaits recovery. No session owns it yet.
+  bool _pendingCredentialRecovery = false;
   bool _reconcileScheduled = false, _transition = false;
   int _epoch = 0;
   List<AccountRecord> get accounts => repository.accounts;
   String? get activeUid => repository.state.activeUid;
   AccountContext? get currentContext => _context;
   bool get busy => _busy;
-  bool get legacyMode => _legacyMode;
+  bool get pendingCredentialRecovery => _pendingCredentialRecovery;
 
   Future<T> _operation<T>(Future<T> Function() action) async {
     if (_closed) throw StateError('Account coordinator is closed');
@@ -123,10 +124,10 @@ class AccountCoordinator extends ChangeNotifier {
         // the legacy credential still exists. Keep the gate until the entire
         // handoff has explicitly succeeded, including credential retirement.
         if (migrate != null) {
-          _legacyMode = true;
-          _legacyMode = await migrate();
+          _pendingCredentialRecovery = true;
+          _pendingCredentialRecovery = await migrate();
         }
-        if (_legacyMode) return;
+        if (_pendingCredentialRecovery) return;
         final uid = activeUid;
         if (uid != null) await _switch(uid);
       });
@@ -135,7 +136,8 @@ class AccountCoordinator extends ChangeNotifier {
           {String? reauthUid, bool Function()? canActivate}) =>
       _operation(() async {
         _checkAuthority(canActivate);
-        final handoff = _legacyMode ? captureLegacyHandoff?.call() : null;
+        final handoff =
+            _pendingCredentialRecovery ? captureLegacyHandoff?.call() : null;
         if (handoff == null) await _resolveLegacy();
         var ownedSelectionRevision = repository.state.selectionRevision;
         bool authorized() =>
@@ -172,37 +174,17 @@ class AccountCoordinator extends ChangeNotifier {
                   ownedSelectionRevision = revision);
         } catch (_) {
           if (handoff != null) {
-            _legacyMode = await handoff.rollback(ownedSelectionRevision);
+            _pendingCredentialRecovery =
+                await handoff.rollback(ownedSelectionRevision);
           }
           rethrow;
         }
       });
 
-  /// Explicit compatibility entry; raw credential watchers cannot use this gate.
-  Future<T> runLegacySession<T>(
-          Future<T> Function(bool Function() ownsSession) activate,
-          {required bool Function() canActivate,
-          required Future<void> Function() stop}) =>
-      _operation(() async {
-        bool ownsSession() =>
-            !_closed &&
-            _legacyMode &&
-            accounts.isEmpty &&
-            activeUid == null &&
-            _context == null &&
-            canActivate();
-        _checkAuthority(ownsSession);
-        _setTransition(true);
-        try {
-          final result = await activate(ownsSession);
-          _checkAuthority(ownsSession);
-          _stopLegacySession = stop;
-          return result;
-        } catch (_) {
-          await stop();
-          rethrow;
-        }
-      });
+  Future<void> retryPendingCredential() async {
+    if (_closed || _busy || !_pendingCredentialRecovery) return;
+    await initialize();
+  }
 
   Future<void> switchTo(String uid) => _operation(() async {
         await cancelPendingOAuth?.call();
@@ -211,12 +193,12 @@ class AccountCoordinator extends ChangeNotifier {
       });
 
   Future<void> _resolveLegacy() async {
-    if (!_legacyMode) return;
+    if (!_pendingCredentialRecovery) return;
     if (migrateLegacy == null || await migrateLegacy!()) {
       throw StateError('Legacy account migration is still pending');
     }
     // The hook must finish stopping the legacy session before returning false.
-    _legacyMode = false;
+    _pendingCredentialRecovery = false;
   }
 
   Future<AccountRecord> _prepare(String uid,
@@ -245,13 +227,10 @@ class AccountCoordinator extends ChangeNotifier {
     ++_epoch;
     final previous = _session;
     _session = null;
-    final stopLegacy = _stopLegacySession;
-    _stopLegacySession = null;
     try {
       _publish(null);
       await awaitUiDisposed?.call();
     } finally {
-      await stopLegacy?.call();
       await previous?.update(null);
     }
   }
@@ -299,7 +278,7 @@ class AccountCoordinator extends ChangeNotifier {
       _checkAuthority(canActivate);
       await _stabilize();
       _checkAuthority(canActivate);
-      _legacyMode = false;
+      _pendingCredentialRecovery = false;
     } catch (_) {
       databaseRecovery?.checkAccess();
       await _session?.update(null);
@@ -355,7 +334,10 @@ class AccountCoordinator extends ChangeNotifier {
   }
 
   void startActiveConnection(WebexApis api) {
-    if (!_closed && !_busy && !_legacyMode && identical(_context?.api, api)) {
+    if (!_closed &&
+        !_busy &&
+        !_pendingCredentialRecovery &&
+        identical(_context?.api, api)) {
       _connectionStarted = true;
       _session?.connect();
     }
@@ -404,22 +386,22 @@ class AccountCoordinator extends ChangeNotifier {
       });
 
   Future<T> runRestore<T>(Future<T> Function() action,
-          {bool legacyMode = false}) =>
+          {bool pendingCredentialRecovery = false}) =>
       _operation(() async {
         await cancelPendingOAuth?.call();
         await _detach();
         try {
           final result = await action();
-          _legacyMode = legacyMode;
-          if (_legacyMode && migrateLegacy != null) {
-            _legacyMode = await migrateLegacy!();
+          _pendingCredentialRecovery = pendingCredentialRecovery;
+          if (_pendingCredentialRecovery && migrateLegacy != null) {
+            _pendingCredentialRecovery = await migrateLegacy!();
           }
           return result;
         } finally {
           // The restore implementation owns its data rollback. Always resume the
           // final durable selection, never a captured old API or token snapshot.
           await repository.reload();
-          if (!_legacyMode) await _stabilize();
+          if (!_pendingCredentialRecovery) await _stabilize();
         }
       });
 
@@ -429,7 +411,8 @@ class AccountCoordinator extends ChangeNotifier {
   Future<T> runSnapshot<T>(Future<T> Function() action) => _operation(action);
 
   void _repositoryChanged() {
-    if (_closed || _busy || _legacyMode || _reconcileScheduled) return;
+    if (_closed || _busy || _pendingCredentialRecovery || _reconcileScheduled)
+      return;
     final selected = activeUid == null ? null : repository.get(activeUid!);
     notifyListeners();
     if (selected?.uid == _context?.uid &&
@@ -458,8 +441,6 @@ class AccountCoordinator extends ChangeNotifier {
       _publish(null);
     } finally {
       try {
-        await _stopLegacySession?.call();
-        _stopLegacySession = null;
         await _session?.update(null);
       } finally {
         _session = null;

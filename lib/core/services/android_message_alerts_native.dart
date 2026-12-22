@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../accounts/account_model.dart';
+import 'app_logging.dart';
 import 'background_message_alerts.dart';
 import 'notification_tap_payload.dart';
 
@@ -36,6 +37,16 @@ void initializeAndroidAlerts(void Function(Map<String, String?>) onTap) {
 
   _channel.setMethodCallHandler((call) async {
     if (call.method == 'tap') route(call.arguments);
+    final report = call.arguments;
+    if (call.method == 'notificationReport' && report is Map) {
+      final event = report['event'];
+      if (event == 'enable' ||
+          event == 'settings_return' ||
+          event == 'service' ||
+          event == 'registration') {
+        logAndroidNotification(event as String, report);
+      }
+    }
   });
   unawaited(
     _channel
@@ -48,7 +59,8 @@ void initializeAndroidAlerts(void Function(Map<String, String?>) onTap) {
 Future<void> suspendAndroidAlertStartup() async {
   ++_revision;
   try {
-    await _channel.invokeMethod<bool>('pause', true)
+    await _channel
+        .invokeMethod<bool>('pause', true)
         .timeout(const Duration(seconds: 2));
   } catch (_) {
     // Native activity startup already suspended the persisted scope.
@@ -65,10 +77,14 @@ Future<void> clearAndroidDisplayedChat() async {
 
 Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {
   try {
-    await _channel.invokeMethod<bool>(
-      'prepareStartup',
-      account == null ? null : '${account.uid}/${account.notificationEpoch}',
-    ).timeout(const Duration(seconds: 2));
+    await _channel
+        .invokeMethod<bool>(
+          'prepareStartup',
+          account == null
+              ? null
+              : '${account.uid}/${account.notificationEpoch}',
+        )
+        .timeout(const Duration(seconds: 2));
   } catch (_) {
     // The startup fence stays in place until the final publication.
   }
@@ -77,52 +93,99 @@ Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {
 /// Only the foreground account owner publishes access authority. The worker
 /// never opens Hive or receives a refresh token. A foreground refresh renews
 /// this Android Keystore-protected lease.
-void publishAndroidAlertAccount(
+Future<void> publishAndroidAlertAccount(
   AccountRecord? account,
-  Map<String, Object> preferences,
-) {
+  Map<String, Object> preferences, {
+  bool preferencesUnavailable = false,
+  String? unavailableReason,
+}) async {
   if (!_android) return;
   final revision = ++_revision;
   final token = account?.token;
   final stopped = token == null ||
       (preferences['enabled'] == false &&
           !(preferences['rooms'] as Map? ?? const {}).containsValue(true));
+  void report(String reason) {
+    if (revision == _revision) {
+      logAndroidNotification(
+          'schedule', {'job': reason, 'card': 'not_scheduled'});
+    }
+  }
+
   final fence = _channel
       .invokeMethod<bool>(stopped ? 'disable' : 'pause')
-      .onError<PlatformException>((_, stack) => false)
-      .onError<MissingPluginException>((_, stack) => false);
+      .catchError((Object _) => false);
   _publications = _publications.then((_) async {
-    if (await fence != true || revision != _revision) return;
-    if (stopped) {
-      await _alertVault.delete(key: _leaseKey);
+    final fenced = await fence;
+    if (revision != _revision) return;
+    if (fenced != true) {
+      report(stopped ? 'authority_disable_failed' : 'authority_pause_failed');
       return;
     }
-    final scope = await _channel.invokeMethod<String>(
-      'activate',
-      '${account!.uid}/${account.notificationEpoch}',
-    );
-    if (scope == null || revision != _revision) return;
-    await _alertVault.write(
-      key: _leaseKey,
-      value: jsonEncode({
-        'scope': scope,
-        'uid': account.uid,
-        'epoch': account.notificationEpoch,
-        'person': account.userId,
-        'access': token.accessToken,
-        'expiry': token.expiresIn.millisecondsSinceEpoch,
-        'preferences': preferences,
-      }),
-    );
-    if (revision == _revision) {
-      await _channel.invokeMethod<bool>('schedule', {
+    if (stopped) {
+      try {
+        await _alertVault.delete(key: _leaseKey);
+        report(unavailableReason ??
+            (preferencesUnavailable
+                ? 'preferences_unavailable'
+                : token == null
+                    ? 'account_unavailable'
+                    : 'alerts_disabled'));
+      } catch (_) {
+        report('lease_clear_failed');
+      }
+      return;
+    }
+    String? scope;
+    try {
+      scope = await _channel.invokeMethod<String>(
+        'activate',
+        '${account!.uid}/${account.notificationEpoch}',
+      );
+    } catch (_) {
+      report('authority_activate_failed');
+      return;
+    }
+    if (revision != _revision) return;
+    if (scope == null) {
+      report('authority_activate_failed');
+      return;
+    }
+    try {
+      await _alertVault.write(
+        key: _leaseKey,
+        value: jsonEncode({
+          'scope': scope,
+          'uid': account.uid,
+          'epoch': account.notificationEpoch,
+          'person': account.userId,
+          'access': token.accessToken,
+          'expiry': token.expiresIn.millisecondsSinceEpoch,
+          'preferences': preferences,
+        }),
+      );
+    } catch (_) {
+      report('lease_write_failed');
+      return;
+    }
+    if (revision != _revision) return;
+    try {
+      final result =
+          await _channel.invokeMapMethod<Object?, Object?>('schedule', {
         'scope': scope,
         'expiry': token.expiresIn.millisecondsSinceEpoch,
       });
+      if (revision != _revision) return;
+      if (result == null) {
+        report('schedule_bridge_failed');
+      } else {
+        logAndroidNotification('schedule', result);
+      }
+    } catch (_) {
+      report('schedule_bridge_failed');
     }
-  }).catchError((Object _) {
-    // Optional delivery cannot affect sign-in, restore, or foreground alerts.
-  });
+  }).catchError((Object _) => report('schedule_bridge_failed'));
+  await _publications;
 }
 
 /// Null on other platforms. Zero means an alert was already reserved.

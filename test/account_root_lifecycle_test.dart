@@ -93,7 +93,7 @@ class _Coordinator extends ChangeNotifier implements AccountCoordinator {
   @override
   String? get activeUid => selected?.uid;
   @override
-  bool get legacyMode => legacy;
+  bool get pendingCredentialRecovery => legacy;
   @override
   bool get busy => false;
 

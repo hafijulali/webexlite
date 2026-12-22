@@ -170,7 +170,7 @@ class _SettingsPageState extends State<SettingsPage> {
             context.mounted &&
             generation == currentAccountGeneration) {
           try {
-            if (accounts != null && !accounts.legacyMode) {
+            if (accounts != null) {
               if (uid != null) {
                 await accounts.signOut(uid);
               }

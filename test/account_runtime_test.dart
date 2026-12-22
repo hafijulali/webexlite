@@ -157,10 +157,14 @@ void main() {
       accessToken: value,
       refreshToken: 'refresh-$value',
       expiresIn: DateTime.utc(2035));
-  Future<VerifiedAccount> verify(Token value) async => VerifiedAccount(
-      token: value,
-      userId: value.accessToken,
-      userEmail: '${value.accessToken}@example.invalid');
+  Future<VerifiedAccount> verify(Token value) async {
+    if (value.accessToken == 'old-legacy') throw StateError('offline');
+    return VerifiedAccount(
+        token: value,
+        userId: value.accessToken,
+        userEmail: '${value.accessToken}@example.invalid');
+  }
+
   Future<void> initialize() => app.initializeAccountServices(
       storage: storage,
       verifyCandidate: verify,
@@ -210,7 +214,9 @@ void main() {
       if (call.method == 'publish') {
         final lease = call.arguments;
         publications.add(lease);
-        if (lease is Map && lease['access'] == 'renewed' && !refreshed.isCompleted) {
+        if (lease is Map &&
+            lease['access'] == 'renewed' &&
+            !refreshed.isCompleted) {
           refreshed.complete(lease);
         }
       }
@@ -257,16 +263,20 @@ void main() {
         hasLength(1));
     expect(publications.length, greaterThan(beforeEnable));
 
-    expect(await coordinator.repository.persistRefresh(
-        active.uid, active.credentialRevision, token('renewed')), isTrue);
+    expect(
+        await coordinator.repository.persistRefresh(
+            active.uid, active.credentialRevision, token('renewed')),
+        isTrue);
     final renewed = await refreshed.future.timeout(const Duration(seconds: 5));
     expect(renewed['uid'], active.uid);
     expect(renewed['epoch'], active.notificationEpoch);
 
-    await app.chatNotificationPreferences.setGlobalEnabled(active.userId, false);
+    await app.chatNotificationPreferences
+        .setGlobalEnabled(active.userId, false);
     await Future<void>.delayed(Duration.zero);
     expect(publications.last, isNull);
-    await app.chatNotificationPreferences.setRoomEnabled(active.userId, 'room', true);
+    await app.chatNotificationPreferences
+        .setRoomEnabled(active.userId, 'room', true);
     await Future<void>.delayed(Duration.zero);
     expect((publications.last as Map)['rooms'], {'room': true});
     app.databaseRestoreInProgress.value = true;
@@ -280,10 +290,12 @@ void main() {
     expect(publications.last, isNull);
   });
 
-  test("Android cold startup without a canonical account revokes old work", () async {
+  test("Android cold startup without a canonical account revokes old work",
+      () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     const channel = MethodChannel("webexlite/message_alert_work");
-    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final calls = <String>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
@@ -299,7 +311,9 @@ void main() {
     expect(calls, contains("disable"));
   });
 
-  test("Android cold startup suspends old work while account activation is unresolved", () async {
+  test(
+      "Android cold startup suspends old work while account activation is unresolved",
+      () async {
     final repository = AccountRepository(
         accountsBox: app.accountsDatabase!, settingsBox: app.settingsDatabase!);
     await repository.recover();
@@ -313,7 +327,8 @@ void main() {
 
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     const channel = MethodChannel("webexlite/message_alert_work");
-    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final calls = <String>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
@@ -325,11 +340,14 @@ void main() {
     });
     final session = _HoldingSession();
     final startup = app.initializeAccountServices(
-        storage: storage, verifyCandidate: verify, sessionFactory: (_) => session);
+        storage: storage,
+        verifyCandidate: verify,
+        sessionFactory: (_) => session);
     await session.entered.future.timeout(const Duration(seconds: 5));
     addTearDown(() => TestWidgetsFlutterBinding.instance
         .handleAppLifecycleStateChanged(AppLifecycleState.resumed));
-    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(AppLifecycleState.paused);
     final callsWhilePending = List<String>.of(calls);
     session.release.complete();
     await startup;
@@ -339,10 +357,12 @@ void main() {
     expect(calls, contains("disable"));
     expect(calls, isNot(contains("schedule")));
 
-    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   });
 
-  test('Android account recovery failure revokes suspended alert work', () async {
+  test('Android account recovery failure revokes suspended alert work',
+      () async {
     await app.settingsDatabase!.put(AccountRepository.stateKey, 'invalid');
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     const channel = MethodChannel('webexlite/message_alert_work');
@@ -380,7 +400,8 @@ void main() {
     messenger.setMockMethodCallHandler(alerts, (call) async {
       calls.add(call);
       if (call.method == 'activate') return 'test-scope';
-      if (call.method == 'schedule' && !scheduled.isCompleted) scheduled.complete();
+      if (call.method == 'schedule' && !scheduled.isCompleted)
+        scheduled.complete();
       return true;
     });
     addTearDown(() {
@@ -392,7 +413,8 @@ void main() {
     await scheduled.future.timeout(const Duration(seconds: 5));
     expect(calls.map((call) => call.method), isNot(contains('disable')));
     expect(calls.first.method, 'pause');
-    expect(calls.singleWhere((call) => call.method == 'prepareStartup').arguments,
+    expect(
+        calls.singleWhere((call) => call.method == 'prepareStartup').arguments,
         '${saved.uid}/${saved.notificationEpoch}');
 
     app.databaseRestoreInProgress.value = true;
@@ -401,6 +423,82 @@ void main() {
     calls.clear();
     await app.accountCoordinator!.signOut(saved.uid);
     expect(calls.map((call) => call.method), contains('disable'));
+  });
+
+  test('Android revokes for a mismatched API and reenrolls the canonical API',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    FlutterSecureStorage.setMockInitialValues({});
+    const alerts = MethodChannel('webexlite/message_alert_work');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(alerts, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'activate' => 'test-scope',
+        'schedule' => {'job': 'registered', 'card': 'inactive'},
+        _ => true,
+      };
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(alerts, null);
+    });
+
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('canonical'));
+    final context = coordinator.currentContext!;
+    final other = _Api(token('unbound'));
+    calls.clear();
+    app.activeWebexApi.value = other;
+    expect(calls.map((call) => call.method), contains('disable'));
+
+    calls.clear();
+    app.activeWebexApi.value = context.api;
+    expect(calls.first.method, 'pause');
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.singleWhere((call) => call.method == 'activate').arguments,
+        '${context.uid}/${context.account.notificationEpoch}');
+    expect(calls.map((call) => call.method), contains('schedule'));
+  });
+
+  test(
+      'Android enrolls a recovered backup through the ordinary account session',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    FlutterSecureStorage.setMockInitialValues({});
+    const alerts = MethodChannel('webexlite/message_alert_work');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    final scheduled = Completer<void>();
+    messenger.setMockMethodCallHandler(alerts, (call) async {
+      calls.add(call);
+      if (call.method == 'activate') return 'test-scope';
+      if (call.method == 'schedule') {
+        scheduled.complete();
+        return {'job': 'registered', 'card': 'inactive'};
+      }
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(alerts, null);
+    });
+
+    await app.settingsDatabase!.put('Token', token('saved').toJson());
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await scheduled.future.timeout(const Duration(seconds: 5));
+    final context = coordinator.currentContext!;
+    expect(app.activeWebexApi.value, same(context.api));
+    expect(coordinator.pendingCredentialRecovery, isFalse);
+    expect(context.account.userId, 'saved');
+    expect(app.settingsDatabase!.get('Token'), isNull);
+    expect(calls.singleWhere((call) => call.method == 'activate').arguments,
+        '${context.uid}/${context.account.notificationEpoch}');
   });
 
   test('switch publishes only its UID stores and leaves global settings intact',
@@ -536,7 +634,7 @@ void main() {
       verifyCandidate: (_) async => throw StateError('offline'),
       sessionFactory: (_) => throw StateError('Unverified session'),
     );
-    expect(app.accountCoordinator!.legacyMode, isTrue);
+    expect(app.accountCoordinator!.pendingCredentialRecovery, isTrue);
     expect(app.accountCoordinator!.currentContext, isNull);
     var connections = 0;
     final legacyServices = WebexServiceSession(createApi: (value) {
@@ -559,11 +657,16 @@ void main() {
     await tester.runAsync(() async {
       final messages = await Hive.openBox<dynamic>('messages');
       await messages.put('cached', 'restored conversation');
-      app.legacyDatabaseBoxes['messages'] = messages;
+      final person = await Hive.openBox<dynamic>('currentuser');
+      await person.put('me', {'id': 'saved'});
+      app.legacyDatabaseBoxes
+          .addAll({'messages': messages, 'currentuser': person});
       await app.settingsDatabase!.put('Token', token('saved').toJson());
-      final services = WebexServiceSession(createApi: (token) => _Api(token));
       await initialize();
-      api = await app.initServices(services: services) as _Api;
+      api = app.accountCoordinator!.currentContext!.api as _Api;
+    });
+    addTearDown(() {
+      app.databaseRestoreUiBarrier = null;
     });
     final login = LoginController(gateway: MemoryLoginGateway());
     var builds = 0;
@@ -587,196 +690,25 @@ void main() {
     login.dispose();
   });
 
-  for (final cachedPerson in [false, true]) {
-    test(
-        'cold restored legacy session mounts caches before network: $cachedPerson',
-        () async {
-      final messages = await Hive.openBox<dynamic>('messages');
-      final currentuser = await Hive.openBox<dynamic>('currentuser');
-      await messages.put('cached', 'original');
-      if (cachedPerson) await currentuser.put('me', {'id': 'legacy-person'});
-      app.legacyDatabaseBoxes
-          .addAll({'messages': messages, 'currentuser': currentuser});
-      await app.settingsDatabase!.put('legacyImportCompatibility', true);
-      await app.settingsDatabase!.put('Token', token('saved').toJson());
-      final services = WebexServiceSession(createApi: (token) => _Api(token));
-      final api = await app.initServices(services: services) as _Api;
-      expect(app.accountCoordinator!.accounts, isEmpty);
-      expect(app.accountCoordinator!.currentContext, isNull);
-      expect(app.messagesDatabase, same(messages));
-      expect(app.messagesDatabase!.get('cached'), 'original');
-      expect(app.accountPreferencesDatabase, same(app.settingsDatabase));
-      expect(api.connections, 0);
-      app.startRestoredLegacySession(api);
-      expect(api.connections, 1);
-      app.startRestoredLegacySession(api);
-      expect(api.connections, 1);
-      await app.accountCoordinator!.close();
-      expect(api.stopped, isTrue);
-      expect(app.accountPreferencesDatabase, isNull);
-      app.accountCoordinator = null;
-      final restarted = WebexServiceSession(createApi: (token) => _Api(token));
-      final next = await app.initServices(services: restarted) as _Api;
-      expect(next, isNot(same(api)));
-      expect(next.connections, 0);
-      expect(app.messagesDatabase!.get('cached'), 'original');
-      expect(app.accountPreferencesDatabase, same(app.settingsDatabase));
-      expect(app.accountCoordinator!.accounts, isEmpty);
-    });
-  }
-
-  for (final replaceSelection in [false, true]) {
-    test('legacy setup rejects concurrent ownership change: $replaceSelection',
-        () async {
-      final saved = token('saved').toJson();
-      await app.settingsDatabase!.put('Token', saved);
-      await initialize();
-      final coordinator = app.accountCoordinator!;
-      final services = _HoldingSession();
-      final opening = app.resumeLegacyAccountServices(
-          coordinator: coordinator,
-          expectedCredential: saved,
-          expectedState: coordinator.repository.state,
-          services: services);
-      final rejected = expectLater(opening, throwsStateError);
-      await services.entered.future;
-      await expectLater(
-          coordinator.addAccount(token('OAuth')), throwsStateError);
-      if (replaceSelection) {
-        await coordinator.repository.replaceRecords(
-            {},
-            AccountState(
-                selectionRevision:
-                    coordinator.repository.state.selectionRevision + 1));
-      } else {
-        await app.settingsDatabase!.put('Token', token('replacement').toJson());
-      }
-      services.release.complete();
-      await rejected;
-      expect(app.activeWebexApi.value, isNull);
-      expect(services.current, isNull);
-      expect(coordinator.accounts, isEmpty);
-    });
-  }
-
-  test('busy listener cannot replace credential before legacy setup', () async {
-    final saved = token('saved').toJson();
-    await app.settingsDatabase!.put('Token', saved);
-    await initialize();
-    final coordinator = app.accountCoordinator!;
-    final replacement = token('replacement').toJson();
-    Future<void>? changed;
-    void replace() {
-      if (coordinator.busy && changed == null) {
-        changed = app.settingsDatabase!.put('Token', replacement);
-      }
-    }
-
-    coordinator.addListener(replace);
-    var created = 0;
-    final services = WebexServiceSession(createApi: (token) {
-      created++;
-      return _Api(token);
-    });
-    try {
-      await expectLater(
-          app.resumeLegacyAccountServices(
-              coordinator: coordinator,
-              expectedCredential: saved,
-              expectedState: coordinator.repository.state,
-              services: services),
-          throwsStateError);
-      await changed;
-      expect(created, 0);
-      expect(app.settingsDatabase!.get('Token'), replacement);
-    } finally {
-      coordinator.removeListener(replace);
-    }
-  });
-
-  test(
-      'credential replacement before first open cannot release stale transport',
-      () async {
-    final saved = token('saved').toJson();
-    await app.settingsDatabase!.put('Token', saved);
-    await initialize();
-    final services = WebexServiceSession(createApi: (token) => _Api(token));
-    final api = await app.initServices(services: services) as _Api;
-    await app.settingsDatabase!.put('Token', token('replacement').toJson());
-    app.startRestoredLegacySession(api);
-    expect(api.connections, 0);
-  });
-
-  test('superseded coordinator cleanup leaves newer runtime untouched',
-      () async {
-    final saved = token('saved').toJson();
-    await app.settingsDatabase!.put('Token', saved);
-    await initialize();
-    final coordinator = app.accountCoordinator!;
-    final services = _HoldingSession();
-    final opening = app.resumeLegacyAccountServices(
-        coordinator: coordinator,
-        expectedCredential: saved,
-        expectedState: coordinator.repository.state,
-        services: services);
-    final rejected = expectLater(opening, throwsStateError);
-    await services.entered.future;
-    final newerApi = _Api(token('new-owner'));
-    app.accountCoordinator = null;
-    app.activeWebexApi.value = newerApi;
-    services.release.complete();
-    try {
-      await rejected;
-      expect(app.activeWebexApi.value, same(newerApi));
-      expect(services.current, isNull);
-    } finally {
-      app.accountCoordinator = coordinator;
-    }
-  });
-
-  test('legacy cached person resumes without remote identity initialization',
-      () async {
-    final currentuser = await Hive.openBox<dynamic>('currentuser');
-    await currentuser.put('me', {
-      'id': 'saved-A',
-      'emails': ['saved@example.invalid']
-    });
-    app.legacyDatabaseBoxes['currentuser'] = currentuser;
+  test('recovered session reopens matching cache after restart', () async {
+    final messages = await Hive.openBox<dynamic>('messages');
+    final person = await Hive.openBox<dynamic>('currentuser');
+    await messages.put('cached', 'retained');
+    await person.put('me', {'id': 'saved'});
+    app.legacyDatabaseBoxes
+        .addAll({'messages': messages, 'currentuser': person});
+    await app.settingsDatabase!.put('legacyImportCompatibility', true);
     await app.settingsDatabase!.put('Token', token('saved').toJson());
-    await app.initializeAccountServices(
-      storage: storage,
-      verifyCandidate: (_) async => throw StateError('No saved preflight'),
-      sessionFactory: (_) =>
-          WebexServiceSession(createApi: (value) => _Api(value)),
-    );
-    expect(app.accountCoordinator!.currentContext!.account.userId, 'saved-A');
-    expect(app.currentUserEmail, 'saved@example.invalid');
-    expect(app.settingsDatabase!.get('Token'), isNull);
-    expect(app.currentUserDatabase!.get('me'), isNull,
-        reason: 'Unbound cached profile rows are not copied into the new UID');
-  });
 
-  test(
-      'new OAuth recovers missing legacy identity without clearing unbound data',
-      () async {
-    final saved = token('old-legacy');
-    await app.settingsDatabase!.put('Token', saved.toJson());
-    await app.settingsDatabase!.put('unbound-draft', 'keep');
     await initialize();
-    expect(app.accountCoordinator!.legacyMode, isTrue);
-    final legacyServices =
-        WebexServiceSession(createApi: (token) => _Api(token));
-    final legacyApi = await app.initServices(services: legacyServices) as _Api;
-    expect(legacyApi.connections, 0);
-    app.startRestoredLegacySession(legacyApi);
-    expect(legacyApi.connections, 1);
-    await app.accountCoordinator!.addAccount(token('new-OAuth'));
-    expect(legacyApi.stopped, isTrue);
-    expect(app.activeWebexApi.value, same(apis.last));
-    expect(app.accountCoordinator!.legacyMode, isFalse);
-    expect(app.accountCoordinator!.currentContext!.account.userId, 'new-OAuth');
+    final account = app.accountCoordinator!.currentContext!.account;
+    expect(app.messagesDatabase!.get('cached'), 'retained');
     expect(app.settingsDatabase!.get('Token'), isNull);
-    expect(app.settingsDatabase!.get('unbound-draft'), 'keep');
+    await app.accountCoordinator!.close();
+    app.accountCoordinator = null;
+    await initialize();
+    expect(app.accountCoordinator!.currentContext!.uid, account.uid);
+    expect(app.messagesDatabase!.get('cached'), 'retained');
   });
 
   test('canceled new OAuth preserves the exact pending legacy credential',
@@ -787,7 +719,9 @@ void main() {
     final entered = Completer<void>();
     await app.initializeAccountServices(
         storage: storage,
-        verifyCandidate: (value) {
+        verifyCandidate: (value) async {
+          if (value.accessToken == saved.accessToken)
+            throw StateError('offline');
           entered.complete();
           return result.future;
         },
@@ -827,7 +761,7 @@ void main() {
         throwsStateError);
     expect(app.accountCoordinator!.currentContext, isNull);
     expect(app.accountCoordinator!.activeUid, isNull);
-    expect(app.accountCoordinator!.legacyMode, isTrue);
+    expect(app.accountCoordinator!.pendingCredentialRecovery, isTrue);
     expect(app.settingsDatabase!.get('Token'), saved.toJson());
   });
 
@@ -840,7 +774,9 @@ void main() {
     final entered = Completer<void>();
     await app.initializeAccountServices(
         storage: storage,
-        verifyCandidate: (_) {
+        verifyCandidate: (value) async {
+          if (value.accessToken == saved.accessToken)
+            throw StateError('offline');
           entered.complete();
           return result.future;
         },
@@ -1106,38 +1042,5 @@ void main() {
     final opened = await storage.openAll(uid);
     expect(await readBoxValue(opened['people']!, email), person);
     expect(await readBoxValue(opened['search']!, 'stored'), isA<List>());
-  });
-
-  test('compatible legacy runtime defers retained people and search', () async {
-    final old = await Hive.openBox<dynamic>('people');
-    const email = 'legacy@example.invalid';
-    final person = {
-      'id': 'retained-person',
-      'displayName': 'Retained person',
-      'emails': [email],
-    };
-    await old.put(email, person);
-    await old.close();
-    final recent = await Hive.openBox<dynamic>('search');
-    await recent.put('legacy query', const []);
-    await recent.close();
-    await app.openStartupDatabases(
-      directory: directory.path,
-      catalogOpener: () => Hive.openBox<dynamic>('accounts'),
-    );
-    await app.settingsDatabase!.put('Token', token('legacy').toJson());
-    await initialize();
-    final legacy = WebexServiceSession(createApi: (value) => _Api(value));
-    final api = await app.initServices(services: legacy);
-    expect(api, isNotNull);
-    expect(app.accountCoordinator!.legacyMode, isTrue);
-    expect(Hive.isBoxOpen('people'), isFalse);
-    expect(Hive.isBoxOpen('search'), isFalse);
-    expect((await PersonCache(api!).readDeferred(email: email))?.data, person);
-    expect(Hive.lazyBox<dynamic>('people').lazy, isTrue);
-    expect(Hive.isBoxOpen('search'), isFalse);
-    final backup = await app.openLegacyBackupBoxes();
-    expect(await readBoxValue(backup['people']!, email), person);
-    expect(await readBoxValue(backup['search']!, 'legacy query'), isEmpty);
   });
 }

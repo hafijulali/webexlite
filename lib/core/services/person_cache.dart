@@ -71,7 +71,6 @@ class PersonCache {
     final coordinator = app.accountCoordinator;
     final context = coordinator?.currentContext;
     return context != null &&
-            coordinator?.legacyMode == false &&
             coordinator?.activeUid == context.uid &&
             context.account.uid == context.uid &&
             identical(context.api, api)

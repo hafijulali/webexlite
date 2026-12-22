@@ -1067,11 +1067,12 @@ void main() {
           'title': 'Maya Chen',
           'type': 'direct',
         },
-        RoomInboxCache.fullRoomKey('group-maya'): {
-          'id': 'group-maya',
-          'title': 'Maya Design Review',
-          'type': 'group',
-        },
+      });
+      app.peopleDatabase = _MemoryCacheBox();
+      await app.peopleDatabase!.put('person-maya', {
+        'id': 'person-maya',
+        'displayName': 'Maya Rios',
+        'title': 'Design Operations Lead',
       });
       app.messagesDatabase = _MemoryCacheBox();
       await app.messagesDatabase!.put('direct-maya', [
@@ -1102,7 +1103,8 @@ void main() {
 
       await tester.enterText(field, 'kepler');
       await tester.pumpAndSettle();
-      expect(find.text('No matches on this device'), findsOneWidget);
+      expect(find.text('No matches'), findsOneWidget);
+      expect(find.text('Try a different search.'), findsOneWidget);
       await capture('empty');
       await tester.enterText(field, 'maya');
       await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -1110,7 +1112,14 @@ void main() {
       expect(api.searchedQueries, isEmpty);
       expect(find.text('Maya Chen'), findsOneWidget);
       expect(find.text('Direct message'), findsOneWidget);
-      expect(find.text('Maya Design Review'), findsOneWidget);
+      expect(find.text('Maya Rios'), findsOneWidget);
+      expect(find.text('Person'), findsOneWidget);
+      expect(find.text('Design Operations Lead'), findsNothing);
+      expect(find.text('Search results'), findsNothing);
+      expect(find.text('On this device'), findsNothing);
+      final firstRow = find.widgetWithText(MenuItemButton, 'Maya Chen');
+      expect(tester.getTopLeft(firstRow).dy,
+          closeTo(tester.getBottomLeft(field).dy, 2));
       expect(find.text('Maya, the revised draft is ready.'), findsOneWidget);
       await capture('cached');
 
@@ -1120,12 +1129,13 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(api.searchedQueries, ['maya']);
-      expect(find.text('Loading from Webex…'), findsOneWidget);
+      expect(find.text('Loading more…'), findsOneWidget);
       expect(find.text('Maya Chen'), findsOneWidget);
       await capture('loading');
       pending.completeError(StateError('internal network detail'));
       await tester.pumpAndSettle();
       expect(find.text('Try again'), findsOneWidget);
+      expect(find.text('Couldn’t load more results.'), findsOneWidget);
       expect(find.text('Maya Chen'), findsOneWidget);
       expect(find.textContaining('internal network detail'), findsNothing);
       await capture('failed');
@@ -1138,6 +1148,62 @@ void main() {
       expect(find.text('Maya, the revised draft is ready.', findRichText: true),
           findsOneWidget);
       expect(api.resolvedPeople, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('remote Person results use names at $width', (tester) async {
+      api.searchResponse = (_) async => {
+            'items': [
+              {
+                'type': 'person',
+                'data': {
+                  'id': 'preferred-name',
+                  'displayName': 'Maya Chen',
+                  'firstName': 'Different',
+                  'title': 'Design Operations Lead',
+                },
+              },
+              {
+                'type': 'person',
+                'data': {
+                  'id': 'name-parts',
+                  'displayName': '  ',
+                  'firstName': ' Maya ',
+                  'lastName': ' Rios ',
+                  'email': 'maya.rios@example.com',
+                  'title': 'Designer',
+                },
+              },
+              {
+                'type': 'person',
+                'data': {
+                  'id': 'no-name',
+                  'email': 'maya@example.com',
+                  'title': 'Engineer',
+                },
+              },
+            ],
+          };
+      await mount(tester, width);
+      final field = find.byType(TextField).first;
+      await tester.enterText(field, 'maya');
+      await tester.pumpAndSettle();
+      expect(api.searchedQueries, isEmpty);
+      await tester.tap(find.text('Load more'));
+      await tester.pumpAndSettle();
+      expect(api.searchedQueries, ['maya']);
+      for (final name in ['Maya Chen', 'Maya Rios', 'Unknown person']) {
+        expect(find.widgetWithText(MenuItemButton, name), findsOneWidget);
+      }
+      for (final label in [
+        'Search results',
+        'On this device',
+        'Design Operations Lead',
+        'Designer',
+        'Engineer',
+      ]) {
+        expect(find.text(label), findsNothing);
+      }
       expect(tester.takeException(), isNull);
     });
   }
@@ -1210,10 +1276,10 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.pumpAndSettle();
     expect(api.searchedQueries, isEmpty);
-    expect(find.text('No matches on this device'), findsOneWidget);
+    expect(find.text('No matches'), findsOneWidget);
     await tester.tap(find.byTooltip('Clear search'));
     await tester.pumpAndSettle();
-    expect(find.text('No matches on this device'), findsNothing);
+    expect(find.text('No matches'), findsNothing);
   });
 
   testWidgets('selecting a person opens only their verified direct room',
@@ -1348,7 +1414,7 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('Stale old result'), findsNothing);
-    expect(find.text('No matches on this device'), findsOneWidget);
+    expect(find.text('No matches'), findsOneWidget);
   });
 
   testWidgets('rapid edits search only the final query', (tester) async {
@@ -1378,7 +1444,7 @@ void main() {
     await tester.pump();
     pending.complete({'items': <dynamic>[]});
     await tester.pumpAndSettle();
-    expect(find.text('No matches on this device'), findsNothing);
+    expect(find.text('No matches'), findsNothing);
   });
 
   test('saved search content is filtered locally without an implicit refresh',

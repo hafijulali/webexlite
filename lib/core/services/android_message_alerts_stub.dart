@@ -4,10 +4,12 @@ Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {}
 Future<void> suspendAndroidAlertStartup() async {}
 Future<void> clearAndroidDisplayedChat() async {}
 
-void publishAndroidAlertAccount(
+Future<void> publishAndroidAlertAccount(
   AccountRecord? account,
-  Map<String, Object> preferences,
-) {}
+  Map<String, Object> preferences, {
+  bool preferencesUnavailable = false,
+  String? unavailableReason,
+}) async {}
 void initializeAndroidAlerts(void Function(Map<String, String?>) onTap) {}
 Future<int?> reserveAndroidAlert(String key) async => null;
 Future<void> runMessageAlertWorker() async {}

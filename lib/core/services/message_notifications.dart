@@ -9,6 +9,7 @@ import 'notification_platform.dart';
 import 'chat_notification_preferences.dart';
 import 'notification_tap_payload.dart';
 import 'android_message_alerts.dart';
+import 'app_logging.dart';
 import 'apple_message_alerts.dart';
 import 'desktop_message_alerts.dart';
 
@@ -601,9 +602,17 @@ class MessageNotifications extends ChangeNotifier {
 
   Future<NotificationDelivery> _submit(
       NotificationContent content, _NotificationSession? session,
-      {String? visibleRoom, String? accountId, String? deliveryKey, VoidCallback? onSuppressed}) {
+      {String? visibleRoom, String? accountId, String? deliveryKey, VoidCallback? onSuppressed, bool test = false}) {
+    void report(NotificationDelivery delivery) {
+      if (!test &&
+          delivery != NotificationDelivery.submitted &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        logAndroidNotification('messages', {'result': delivery.name});
+      }
+    }
     final result = _platformWork.then((_) async {
-      if (!identical(_session, session) || session == null) {
+      if (!identical(_session, session) || (session == null && !test)) {
         return NotificationDelivery.failed;
       }
       if (visibleRoom != null &&
@@ -622,11 +631,13 @@ class MessageNotifications extends ChangeNotifier {
       }
       try {
         final delivery = await platform.show(content).timeout(_timeout);
+        report(delivery);
         if (delivery == NotificationDelivery.failed) {
           _diagnose('Notification submission failed');
         }
         return delivery;
       } catch (_) {
+        report(NotificationDelivery.failed);
         _diagnose('Notification submission failed');
         return NotificationDelivery.failed;
       }
@@ -650,27 +661,29 @@ class MessageNotifications extends ChangeNotifier {
 
   Future<NotificationDelivery> sendTest() async {
     final session = _session;
+    NotificationDelivery delivery;
     try {
       final permission = await platform.getPermission().timeout(_timeout);
-      switch (permission) {
-        case NotificationPermission.denied:
-          return NotificationDelivery.denied;
-        case NotificationPermission.unsupported:
-          return NotificationDelivery.unsupported;
-        case NotificationPermission.notRequested:
-          return NotificationDelivery.permissionRequired;
-        case NotificationPermission.granted:
-          return await _submit(
-              const NotificationContent(
-                  title: 'WebexLite test notification',
-                  body: 'Notifications are enabled for this app.'),
-              session);
-      }
+      delivery = switch (permission) {
+        NotificationPermission.denied => NotificationDelivery.denied,
+        NotificationPermission.unsupported => NotificationDelivery.unsupported,
+        NotificationPermission.notRequested => NotificationDelivery.permissionRequired,
+        NotificationPermission.granted => await _submit(
+            const NotificationContent(
+                title: 'WebexLite test notification',
+                body: 'Notifications are enabled for this app.'),
+            session, test: true),
+      };
     } catch (_) {
       _diagnose('Notification permission check failed');
-      return NotificationDelivery.failed;
+      delivery = NotificationDelivery.failed;
     }
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      logAndroidNotification('test', {'result': delivery.name});
+    }
+    return delivery;
   }
+
 }
 
 String _clip(String value, int limit) =>

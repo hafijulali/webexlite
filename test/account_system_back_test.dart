@@ -61,7 +61,7 @@ class _Accounts extends ChangeNotifier implements AccountCoordinator {
   @override
   List<AccountRecord> get accounts => const [];
   @override
-  bool get legacyMode => false;
+  bool get pendingCredentialRecovery => false;
   @override
   String get activeUid => owner.uid;
   @override

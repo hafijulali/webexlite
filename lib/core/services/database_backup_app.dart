@@ -421,9 +421,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       }
     }
 
-    AccountState? restoredState;
-    final originalState = repository.state;
-    final previousLegacyMode = coordinator.legacyMode;
+    final previousPendingCredentialRecovery = coordinator.pendingCredentialRecovery;
     final pendingLegacy = !v2 && replacement['settings']!['Token'] != null;
     final control = app.restoreControlDatabase;
     if (control == null || !control.isOpen) {
@@ -434,23 +432,20 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     final recovering = fence.isPending;
     final legacy = await _legacyBoxes();
     checkOriginal();
-    if (previousLegacyMode != coordinator.legacyMode ||
+    if (previousPendingCredentialRecovery != coordinator.pendingCredentialRecovery ||
         !identical(app.accountCoordinator, coordinator) ||
         recovering != fence.isPending) {
       throw StateError('The account changed while preparing the restore.');
     }
     app.messageNotifications.discardPendingIntents();
     app.databaseRestoreInProgress.value = true;
-    var enteredRestore = false;
-    var attemptedFence = false;
     try {
       await app.chatNotificationPreferences.drain;
       // Let already-started lazy writes finish before reading rollback inputs.
       // New history work is fenced by databaseRestoreInProgress above.
       await app.runHistorySnapshot(() async {});
       await coordinator.runRestore(() async {
-        enteredRestore = true;
-        if (previousLegacyMode) {
+        if (previousPendingCredentialRecovery) {
           await app.pauseServicesForDatabaseRestore(services: _services);
         }
         try {
@@ -511,7 +506,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                 catalogRevision: math.max(oldState.catalogRevision,
                         archivedState.catalogRevision) +
                     1);
-            restoredState = state;
             final records = <dynamic, dynamic>{};
             for (final entry in incoming.entries) {
               final record = AccountRecord.fromMap(entry.value as Map);
@@ -544,10 +538,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               ..remove('code_verifier')
               ..['accountState'] = state.toMap()
               ..remove(LegacyAccountMigration.importCompatibilityKey);
-            if (pendingLegacy) {
-              restoredSettings[LegacyAccountMigration.importCompatibilityKey] =
-                  true;
-            }
             if (v2) {
               restoredSettings.remove('Token');
               restoredSettings[DatabaseBackupV2.quarantineSettingsKey] =
@@ -576,7 +566,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             await app.invalidateRoomsInboxForRestore(uids,
                 accountStorage: coordinator.storage.historyStorage);
             checkOriginal();
-            attemptedFence = true;
             await fence.begin(uids);
             checkOriginal();
             try {
@@ -597,39 +586,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
           rethrow;
         }
         await fence.clear();
-      }, legacyMode: pendingLegacy);
-      if (pendingLegacy && coordinator.legacyMode) {
-        await app.resumeLegacyAccountServices(
-            coordinator: coordinator,
-            expectedCredential: replacement['settings']!['Token'],
-            expectedState: restoredState!,
-            services: _services);
-      }
-    } catch (error) {
-      // A failed read-only preflight or a verified rollback can resume the
-      // same legacy runtime. An uncertain write or a new owner cannot.
-      final storageUnchanged = enteredRestore && !attemptedFence;
-      final rolledBack = error is DatabaseRestoreFailure && error.rolledBack;
-      if ((storageUnchanged || rolledBack) &&
-          previousLegacyMode &&
-          coordinator.legacyMode &&
-          originalState.activeUid == null &&
-          !fence.isPending &&
-          identical(app.accountCoordinator, coordinator) &&
-          equality.equals(rawOwner, _critical(coordinator)) &&
-          equality.equals(repositoryOwner, _repositoryIdentity(coordinator))) {
-        try {
-          await app.resumeLegacyAccountServices(
-              coordinator: coordinator,
-              expectedCredential: rawOwner['settings']!['Token'],
-              expectedState: originalState,
-              services: _services);
-        } catch (_) {
-          // Keep the original restore failure; never replace it with a failed
-          // resume or activate a credential whose ownership changed meanwhile.
-        }
-      }
-      rethrow;
+      }, pendingCredentialRecovery: pendingLegacy);
     } finally {
       if (databaseRecovery?.requested != true) _refreshSettings();
       app.databaseRestoreInProgress.value = false;

@@ -1,10 +1,12 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:awesome_notifications/awesome_notifications.dart' as awesome;
 
 import 'notification_platform.dart';
 import 'notification_platform_macos.dart';
 import 'notification_tap_payload.dart';
 import 'android_message_alerts.dart';
+import 'app_logging.dart';
 import 'apple_message_alerts.dart';
 import 'background_message_alerts.dart' show MessageAlertPost;
 import 'desktop_message_alerts_native.dart';
@@ -39,6 +41,15 @@ class NativeNotificationPlatform
       channelName: 'Messages',
       channelDescription: 'WebexLite incoming messages',
       androidIcon: 'resource://drawable/res_notification_icon');
+
+  static const _androidAlerts = MethodChannel('webexlite/message_alert_work');
+
+  awesome.NotificationChannel _messagesChannel() => awesome.NotificationChannel(
+        channelKey: options.channelKey,
+        channelName: options.channelName,
+        channelDescription: options.channelDescription,
+        importance: awesome.NotificationImportance.High,
+      );
 
   final _plugin = awesome.AwesomeNotifications();
   final _routedIds = <int>{};
@@ -86,18 +97,15 @@ class NativeNotificationPlatform
         .contains(defaultTargetPlatform)) {
       return;
     }
+    initializeAndroidAlerts((raw) {
+      final target = NotificationTapPayload.parse(raw);
+      if (target != null) _receive(target);
+    });
     final initialized = await _plugin.initialize(
         defaultTargetPlatform == TargetPlatform.android
             ? options.androidIcon
             : null,
-        [
-          awesome.NotificationChannel(
-            channelKey: options.channelKey,
-            channelName: options.channelName,
-            channelDescription: options.channelDescription,
-            importance: awesome.NotificationImportance.High,
-          )
-        ]);
+        [_messagesChannel()]);
     if (!initialized) {
       return;
     }
@@ -105,10 +113,6 @@ class NativeNotificationPlatform
     _available = await _plugin.setListeners(
         onActionReceivedMethod: notificationActionReceived);
     if (!_available) return;
-    initializeAndroidAlerts((raw) {
-      final target = NotificationTapPayload.parse(raw);
-      if (target != null) _receive(target);
-    });
     // Consume startup explicitly; some native versions also deliver it through
     // the listener. The coordinator deduplicates both using the durable event ID.
     final initial = await _plugin.getInitialNotificationAction(
@@ -138,6 +142,36 @@ class NativeNotificationPlatform
   @override
   Future<NotificationPermission> requestPermission() async {
     if (isDesktopMessageAlertTarget) return getPermission();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      var failure = 'enable_prepare_failed';
+      try {
+        await initialize();
+        final missingMessages = await _androidAlerts
+            .invokeMethod<bool>('prepareNotificationChannels');
+        if (missingMessages == true) {
+          failure = 'messages_registration_failed';
+          await _plugin.setChannel(_messagesChannel());
+        }
+        failure = 'enable_bridge_failed';
+        final outcome = await _androidAlerts
+            .invokeMethod<String>('enableNotificationChannels');
+        if (outcome == 'granted') {
+          _permission = NotificationPermission.granted;
+        } else if (outcome == 'denied' &&
+            !await _plugin.isNotificationAllowed()) {
+          _permission = NotificationPermission.denied;
+        }
+        return switch (outcome) {
+          'granted' => NotificationPermission.granted,
+          'denied' => NotificationPermission.denied,
+          'notRequested' => NotificationPermission.notRequested,
+          _ => NotificationPermission.unsupported,
+        };
+      } catch (_) {
+        logAndroidNotification('enable', {'result': failure});
+        return NotificationPermission.unsupported;
+      }
+    }
     await initialize();
     if (!_available) return NotificationPermission.unsupported;
     _permission = await _plugin.requestPermissionToSendNotifications()
@@ -174,7 +208,8 @@ class NativeNotificationPlatform
       }
       final result = await postDesktopMessageAlert(deliveryKey, content.target,
           createdAt: content.createdAt);
-      return generation != _routeGeneration || result == MessageAlertPost.rejected
+      return generation != _routeGeneration ||
+              result == MessageAlertPost.rejected
           ? NotificationDelivery.failed
           : NotificationDelivery.submitted;
     }
@@ -185,7 +220,12 @@ class NativeNotificationPlatform
           : await reserveAndroidAlert(deliveryKey);
     }
     if (generation != _routeGeneration) return NotificationDelivery.failed;
-    if (reserved == 0) return NotificationDelivery.submitted;
+    if (reserved == 0) {
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        logAndroidNotification('messages', {'result': 'deduplicated'});
+      }
+      return NotificationDelivery.submitted;
+    }
     if (reserved != null && reserved < 0) return NotificationDelivery.failed;
     final id = reserved ?? ++_nextRoutedId;
     if (id > 2147483647) {
@@ -216,6 +256,10 @@ class NativeNotificationPlatform
       if (!accepted) {
         _legacyClicks.remove('$id');
         return NotificationDelivery.failed;
+      }
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          deliveryKey != null) {
+        logAndroidNotification('messages', {'result': 'submitted'});
       }
       _routedIds.add(id);
       if (_routedIds.length > 64) {

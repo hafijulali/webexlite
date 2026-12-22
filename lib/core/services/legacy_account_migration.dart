@@ -3,19 +3,25 @@ import 'package:webexapis/core/apicontract.dart';
 import 'package:uuid/uuid.dart';
 
 import '../accounts/accounts.dart';
+import 'chat_notification_preferences.dart';
+import 'chat_sections.dart';
+import 'history_storage.dart';
 
-/// Adopts saved credentials without an online preflight. Legacy cache rows stay
-/// quarantined; a cached person ID only seeds a new, empty account namespace.
+/// Converts an unbound backup credential to an ordinary account using its API identity.
 class LegacyAccountMigration {
   LegacyAccountMigration(
       {required this.repository,
       required this.storage,
       required this.legacyBoxes,
+      required this.verifyCredential,
+      this.openLegacyBoxes,
       this.beforePublish});
 
   final AccountRepository repository;
   final AccountStorage storage;
   final Map<String, Box<dynamic>> legacyBoxes;
+  final Future<VerifiedAccount> Function(Token) verifyCredential;
+  final Future<Map<String, BoxBase<dynamic>>> Function()? openLegacyBoxes;
   final Future<void> Function()? beforePublish;
   static const _tokenKey = 'Token';
   static const importCompatibilityKey = 'legacyImportCompatibility';
@@ -95,88 +101,107 @@ class LegacyAccountMigration {
       return false;
     }
 
-    // Explicit legacy imports retain their original caches across restarts.
-    // This marker never grants authority over any canonical account namespace.
-    if (settings.get(importCompatibilityKey) == true &&
-        repository.accounts.isEmpty &&
-        repository.state.activeUid == null) {
-      return true;
-    }
     final identityBox = legacyBoxes['currentuser'];
     final savedPerson = _clone(identityBox?.get('me'));
-    final userId = savedPerson is Map ? savedPerson['id'] : null;
-    // A token alone cannot supply a Webex identity. Preserve it for explicit
-    // new sign-in rather than inventing an ID or automatically calling /me.
-    if (userId is! String || userId.trim().isEmpty) return true;
-    final selectionRevision = repository.state.selectionRevision;
+    var selectionRevision = repository.state.selectionRevision;
+    var catalogRevision = repository.state.catalogRevision;
     bool canPublish() =>
         ownsCredential() &&
         _equal(savedPerson, identityBox?.get('me')) &&
-        repository.state.selectionRevision == selectionRevision;
+        repository.state.selectionRevision == selectionRevision &&
+        repository.state.catalogRevision == catalogRevision;
     void checkOwner() {
       if (!canPublish()) {
         throw StateError('Legacy account changed during migration');
       }
     }
 
-    final savedHandoff = settings.get(_handoffKey);
-    String? uid;
+    VerifiedAccount verified;
     try {
-      if (savedHandoff is Map && savedHandoff['userId'] == userId) {
-        final stagedUid = savedHandoff['uid'] as String;
-        validateAccountUid(stagedUid);
-        // A marker without its matching catalog row is unbound input (including
-        // old archives), not permission to reopen an arbitrary on-disk UID.
-        if (repository.get(stagedUid) != null) uid = stagedUid;
-      }
+      verified = await verifyCredential(token);
     } catch (_) {
-      // Ignore malformed stale handoff metadata, never use it as an identity.
-    }
-    if (repository.accounts.any((account) =>
-        account.userId == userId &&
-        account.webexEnvironment == 'public' &&
-        account.uid != uid)) {
+      checkOwner();
       return true;
     }
-    uid ??= const Uuid().v4();
-    final handoff = {'uid': uid, 'userId': userId};
-    await settings.put(_handoffKey, handoff);
-    await settings.flush();
     checkOwner();
-    final emails = savedPerson['emails'];
-    final email = emails is List
-        ? emails.whereType<String>().firstOrNull
-        : emails is String
-            ? emails
-            : null;
-    final account = await repository.adoptSavedCredential(
-        AccountRecord(
-            uid: uid,
-            userId: userId,
-            userEmail: email,
-            displayName: savedPerson['displayName'] is String
-                ? savedPerson['displayName'] as String
-                : null,
-            token: token,
-            credentialRevision: 1,
-            authState: AccountAuthState.signedIn),
-        canWrite: canPublish);
-    checkOwner();
-    // This UID belongs only to this staged handoff. Never copy unbound rows.
-    await storage.open(account.uid);
+
+    final existing = repository.accounts
+        .where((account) =>
+            account.userId == verified.userId &&
+            account.webexEnvironment == verified.webexEnvironment)
+        .firstOrNull;
+    late final AccountRecord account;
+    if (existing != null) {
+      // Existing namespaces retain their own data. An unbound backup is never
+      // merged into them, even when the credential verifies to the same person.
+      account = await repository.upsertVerified(verified, canWrite: canPublish);
+    } else {
+      final uid = const Uuid().v4();
+      if (repository.get(uid) != null)
+        throw StateError('Account UID collision');
+      if (savedPerson is Map &&
+          savedPerson['id'] == verified.userId &&
+          verified.webexEnvironment == 'public') {
+        final sources = await (openLegacyBoxes?.call() ??
+            Future.value(<String, BoxBase<dynamic>>{...legacyBoxes}));
+        final targets = await storage.openAll(uid);
+        final preferences = targets['preferences']!;
+        final sections = settings.get(ChatSections.storageKey);
+        final notifications =
+            settings.get(ChatNotificationPreferences.storageKey);
+        final ownPolicy =
+            notifications is Map ? notifications[verified.userId] : null;
+        checkOwner();
+        await preferences.putAll({
+          if (sections is Map) ChatSections.storageKey: sections,
+          if (ownPolicy is Map)
+            ChatNotificationPreferences.storageKey: {
+              verified.userId: ownPolicy
+            },
+        });
+        await preferences.flush();
+        checkOwner();
+        final history = HistorySnapshotBudget();
+        for (final entry in targets.entries) {
+          final source = sources[entry.key];
+          if (source == null || !source.isOpen) continue;
+          final values = await history.read(source);
+          checkOwner();
+          if (entry.value.isNotEmpty)
+            throw StateError('Account store collision');
+          await HistorySnapshotBudget.putAll(entry.value, values);
+          await entry.value.flush();
+          checkOwner();
+        }
+      }
+      account = await repository.adoptSavedCredential(
+          AccountRecord(
+              uid: uid,
+              userId: verified.userId,
+              webexEnvironment: verified.webexEnvironment,
+              userEmail: verified.userEmail,
+              displayName: verified.displayName,
+              token: verified.token,
+              credentialRevision: 1,
+              authState: AccountAuthState.signedIn),
+          canWrite: canPublish);
+    }
+    catalogRevision++;
     checkOwner();
     await beforePublish?.call();
     checkOwner();
+    final changedSelection = repository.state.activeUid != account.uid;
     await repository.select(account.uid, canWrite: canPublish);
-    if (!ownsCredential()) throw StateError('Legacy credential changed');
-    // The caller has already stopped the legacy client. If retirement fails,
-    // propagate instead of reporting success and starting a second session.
-    await settings.delete(_tokenKey);
-    await settings.flush();
-    if (_equal(settings.get(_handoffKey), handoff)) {
-      await settings.delete(_handoffKey);
+    if (changedSelection) selectionRevision++;
+    await repository.runExclusive(() async {
+      checkOwner();
+      // Retire the exact input only after the canonical selection is durable.
+      await settings.delete(_tokenKey);
       await settings.flush();
-    }
+      await settings.delete(_handoffKey);
+      await settings.delete(importCompatibilityKey);
+      await settings.flush();
+    });
     return false;
   }
 

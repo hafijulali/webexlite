@@ -43,7 +43,7 @@ Future<void> prepareForAppUpdateHandoff() async {
     if (app.settingsDatabase != null) app.settingsDatabase!,
     if (app.accountsDatabase != null) app.accountsDatabase!,
     if (context != null) ...context.storage.boxes.values,
-    if (app.accountCoordinator == null || app.accountCoordinator!.legacyMode)
+    if (context == null)
       ...app.legacyDatabaseBoxes.values,
   };
   for (final box in boxes) {

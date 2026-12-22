@@ -118,7 +118,6 @@ class _MessagesPageState extends State<MessagesPage>
     super.initState();
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
-    legacyAccountProfile.addListener(_legacyIdentityChanged);
     _notifications = widget.notifications ?? messageNotifications;
     _boundApi = context.read<WebexApis>();
     _notifications.trackVisibleRoom(
@@ -271,19 +270,6 @@ class _MessagesPageState extends State<MessagesPage>
     unawaited(_loadAccount());
   }
 
-  void _legacyIdentityChanged() {
-    final api = _boundApi;
-    if (!mounted || _identityKnown || api == null) return;
-    final identity = verifiedLegacyChatIdentity(api);
-    if (identity == null) return;
-    setState(() {
-      _account = identity;
-      _identityAccountGeneration = currentAccountGeneration;
-      _accountError = false;
-      _renderMarkdown = _readMarkdownPreference();
-    });
-  }
-
   String? _credentialFingerprint(WebexApis api) {
     try {
       final accessToken = api.token?.accessToken;
@@ -319,14 +305,12 @@ class _MessagesPageState extends State<MessagesPage>
     final coordinator = accountCoordinator;
     final canonical = coordinator?.currentContext;
     final localOwner = canonical != null &&
-            coordinator?.legacyMode == false &&
             coordinator?.activeUid == canonical.uid &&
             canonical.uid == canonical.account.uid &&
             identical(canonical.api, api) &&
             canonical.account.userId.trim().isNotEmpty
         ? canonical
         : null;
-    final legacy = localOwner == null ? verifiedLegacyChatIdentity(api) : null;
     if (localOwner != null) {
       // Seed ownership synchronously before the first timeline frame.
       // Optional metadata refresh does not gate the saved account.
@@ -339,13 +323,11 @@ class _MessagesPageState extends State<MessagesPage>
       };
       _identityAccountGeneration = generation;
       _renderMarkdown = _readMarkdownPreference();
-    } else if (legacy != null || remembered != null) {
-      _account = Map<String, dynamic>.of(legacy ?? remembered!.account);
+    } else if (remembered != null) {
+      _account = Map<String, dynamic>.of(remembered.account);
       _identityAccountGeneration = generation;
       _renderMarkdown = _readMarkdownPreference();
     }
-    // The legacy profile is already verified for this exact live credential.
-    if (legacy != null) return;
     final expectedId = localOwner?.account.userId ?? remembered?.account['id'];
     bool isCurrent() =>
         mounted &&
@@ -368,7 +350,6 @@ class _MessagesPageState extends State<MessagesPage>
       if (!isCurrent()) return;
       if (localOwner == null &&
           _credentialFingerprint(api) != credentialFingerprint) {
-        _legacyIdentityChanged();
         if (!_identityKnown) setState(() => _accountError = true);
         return;
       }
@@ -610,7 +591,6 @@ class _MessagesPageState extends State<MessagesPage>
     _clearTargetContext();
     _notifications.untrackVisibleRoom(this);
     WidgetsBinding.instance.removeObserver(this);
-    legacyAccountProfile.removeListener(_legacyIdentityChanged);
     _unread?.removeListener(_unreadChanged);
     _mercurySubscription?.cancel();
     _threads.dispose();

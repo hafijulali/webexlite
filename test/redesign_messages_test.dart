@@ -42,7 +42,7 @@ class _CanonicalAccounts extends Fake implements AccountCoordinator {
   @override
   String get activeUid => currentContext.uid;
   @override
-  bool get legacyMode => false;
+  bool get pendingCredentialRecovery => false;
 }
 
 class TestMercury implements MercuryClient {

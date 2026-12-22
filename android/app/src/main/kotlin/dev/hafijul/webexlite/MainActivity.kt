@@ -13,6 +13,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    internal val notificationEnable by lazy {
+        NotificationEnable(this) { alertChannel?.invokeMethod("notificationReport", it) }
+    }
     private var alertChannel: MethodChannel? = null
     private var startupChannel: MethodChannel? = null
     private var updateChannel: MethodChannel? = null
@@ -20,6 +23,7 @@ class MainActivity : FlutterActivity() {
     private val recoveryDocuments by lazy { RecoveryDocuments(this) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        BackgroundWorkerNotification.hide(this)
         MessageAlertWork.suspendStartup(this)
         super.configureFlutterEngine(flutterEngine)
         alertChannel = MessageAlertWork.uiChannel(this, flutterEngine)
@@ -137,14 +141,24 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Uses the Android document picker activity result.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (!recoveryDocuments.onResult(requestCode, resultCode, data)) {
+        if (!notificationEnable.onSettingsResult(requestCode) &&
+            !recoveryDocuments.onResult(requestCode, resultCode, data)) {
             super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        if (!notificationEnable.onPermissionResult(requestCode, grantResults)) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         }
     }
 
     override fun onResume() {
         super.onResume()
         MessageAlertWork.foreground = true
+        notificationEnable.resume()
     }
 
     override fun onPause() {
@@ -159,6 +173,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        notificationEnable.cancelLaunch()
         alertChannel?.setMethodCallHandler(null)
         recoveryDocuments.dispose()
         super.onDestroy()
