@@ -23,6 +23,8 @@ import 'core/constants/constants.dart';
 import 'core/accounts/accounts.dart';
 import 'core/services/chat_notification_preferences.dart';
 import 'core/services/android_message_alerts.dart';
+import 'core/services/apple_message_alerts.dart';
+import 'core/services/desktop_message_alerts.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
 import 'core/services/legacy_account_migration.dart';
@@ -341,19 +343,59 @@ final chatNotificationPreferences = ChatNotificationPreferences(
   },
 );
 
-void syncAndroidMessageAlerts({bool restoring = false}) {
-  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+int _appleAlertPublication = 0;
+
+void syncMessageAlerts({bool restoring = false}) {
+  if (kIsWeb) return;
+  final target = defaultTargetPlatform;
+  if (target != TargetPlatform.android &&
+      target != TargetPlatform.iOS &&
+      !isDesktopMessageAlertTarget) {
+    return;
+  }
   final context = accountCoordinator?.currentContext;
-  final account = restoring || databaseRestoreInProgress.value ||
-      databaseRestoreNeedsRecovery || !identical(context?.api, activeWebexApi.value)
-      ? null : context?.account;
-  publishAndroidAlertAccount(account, account == null
-      ? const {} : chatNotificationPreferences.accountSnapshot(account.userId));
+  final account = restoring ||
+          databaseRestoreInProgress.value ||
+          databaseRestoreNeedsRecovery ||
+          !identical(context?.api, activeWebexApi.value)
+      ? null
+      : context?.account;
+  final preferences = account == null
+      ? <String, Object>{}
+      : chatNotificationPreferences.accountSnapshot(account.userId);
+  if (target == TargetPlatform.android) {
+    publishAndroidAlertAccount(account, preferences);
+    return;
+  }
+  if (isDesktopMessageAlertTarget) {
+    publishDesktopMessageAlerts(account, preferences);
+    return;
+  }
+
+  final publication = ++_appleAlertPublication;
+  if (account?.token == null ||
+      (preferences['enabled'] == false &&
+          !(preferences['rooms'] as Map? ?? const {}).containsValue(true))) {
+    publishAppleMessageAlerts(null, const {});
+    return;
+  }
+
+  // The native publisher checks authorization against the registered Messages
+  // channel. This initialization does not request permission.
+  unawaited(messageNotifications.platform.initialize().then((_) {
+    if (publication == _appleAlertPublication) {
+      publishAppleMessageAlerts(account, preferences);
+    }
+  }).catchError((Object _) {
+    if (publication == _appleAlertPublication) {
+      publishAppleMessageAlerts(null, const {});
+    }
+  }));
 }
 
 final messageNotifications = MessageNotifications(
   platform: createNotificationPlatform(),
-  onPermissionGranted: syncAndroidMessageAlerts,
+  onPermissionGranted: syncMessageAlerts,
   preferences: chatNotificationPreferences,
   onDiagnostic: (message) => unawaited(
       logger?.warn(message, source: 'notifications').catchError((Object _) {})),
@@ -439,14 +481,21 @@ void _observeLegacyProfileAuthority() {
   if (_legacyProfileObserversAttached) return;
   _legacyProfileObserversAttached = true;
   activeWebexApi.addListener(_legacyProfiles.invalidate);
-  activeWebexApi.addListener(() {
-    if (activeWebexApi.value == null) syncAndroidMessageAlerts();
-  });
-  chatNotificationPreferences.addListener(syncAndroidMessageAlerts);
   databaseRestoreInProgress.addListener(() {
     if (databaseRestoreInProgress.value) _legacyProfiles.invalidate();
-    syncAndroidMessageAlerts();
   });
+  _observeMessageAlertAuthority();
+}
+
+bool _messageAlertObserversAttached = false;
+void _observeMessageAlertAuthority() {
+  if (_messageAlertObserversAttached) return;
+  _messageAlertObserversAttached = true;
+  activeWebexApi.addListener(() {
+    if (activeWebexApi.value == null) syncMessageAlerts();
+  });
+  chatNotificationPreferences.addListener(syncMessageAlerts);
+  databaseRestoreInProgress.addListener(syncMessageAlerts);
 }
 
 Future<void> Function()? databaseRestoreUiBarrier;
@@ -859,6 +908,7 @@ Future<void> initializeAccountServices({
   WebexServiceSession Function(AccountRecord)? sessionFactory,
 }) async {
   if (accountCoordinator != null) return;
+  _observeMessageAlertAuthority();
   final catalog = accountsDatabase;
   final settings = settingsDatabase;
   if (catalog == null || settings == null) {
@@ -1077,7 +1127,7 @@ void _publishAccountContext(AccountContext? context) {
         accountUid: context.uid,
         ownPersonId: context.account.userId,
         notificationEpoch: context.account.notificationEpoch);
-    syncAndroidMessageAlerts();
+    syncMessageAlerts();
     return;
   }
   ++currentAccountGeneration;
@@ -1111,7 +1161,7 @@ void _publishAccountContext(AccountContext? context) {
     messageNotifications.endSession();
   }
   activeWebexApi.value = api;
-  syncAndroidMessageAlerts(restoring: context == null);
+  syncMessageAlerts(restoring: context == null);
 }
 
 bool get _canonicalAccounts =>

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -11,6 +12,7 @@ import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/services/message_notifications.dart';
 import 'package:webexlite/core/services/notification_platform.dart';
+import 'package:webexlite/core/services/notification_platform_native.dart';
 import 'package:webexlite/screens/home_page/home_page.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
@@ -81,7 +83,13 @@ void main() {
                       appBar: AppBar(), body: const Text('Covering Settings')),
                 }))));
     await tester.pumpAndSettle();
+    // The inbox starts on Favorites. Use the All filter for this unstarred room.
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
   }
+
+  Finder railSettings() => find.descendant(
+      of: find.byType(NavigationRail), matching: find.byTooltip('Settings'));
 
   Future<void> click() async {
     await notifications.handleEvent(fixture.event());
@@ -114,7 +122,7 @@ void main() {
     await mount(tester, 1440);
     await tester.tap(find.text('Calls'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Settings'));
+    await tester.tap(railSettings());
     await tester.pumpAndSettle();
     expect(find.text('Covering Settings'), findsOneWidget);
     await click();
@@ -134,6 +142,60 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(MessagesPage), findsOneWidget);
     expect(notifications.pending, isNull);
+  });
+  testWidgets('early Linux cold tap opens the room once after account bind',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    const uid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const channel = MethodChannel('webexlite/desktop_message_alerts');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final now = DateTime.utc(2026, 12, 1);
+    final envelope = {
+      'tap': {
+        'version': '1',
+        'roomId': fixture.roomId,
+        'accountUid': uid,
+        'notificationEpoch': '2',
+        'eventId': 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+      'expiresAt': now.add(const Duration(minutes: 1)).millisecondsSinceEpoch,
+    };
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'capability' || 'permission' => true,
+        'initialTap' => envelope,
+        _ => null,
+      };
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      channel.setMethodCallHandler(null);
+    });
+    try {
+      notifications = MessageNotifications(
+          platform: NativeNotificationPlatform(), clock: () => now);
+      await notifications.initialize();
+      await mount(tester, 1440, queued: true);
+      expect(find.byType(MessagesPage), findsNothing);
+
+      notifications.bind(api, accountUid: uid, notificationEpoch: 2);
+      await tester.pumpAndSettle();
+      expect(tester.widget<MessagesPage>(find.byType(MessagesPage)).roomTitle,
+          'Verified space');
+      expect(notifications.pending, isNull);
+
+      await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec()
+              .encodeMethodCall(MethodCall('tap', envelope)),
+          (_) {});
+      await tester.pumpAndSettle();
+      expect(api.requestedRooms.where((room) => room == fixture.roomId),
+          hasLength(1));
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
   testWidgets('manual room selection wins over slow notification lookup',
       (tester) async {
@@ -200,7 +262,7 @@ void main() {
     await notifications
         .handleEvent(fixture.event(id: '44444444-4444-4444-8444-444444444444'));
     expect(platform.shown, hasLength(1));
-    await tester.tap(find.byTooltip('Settings'));
+    await tester.tap(railSettings());
     await tester.pumpAndSettle();
     await notifications
         .handleEvent(fixture.event(id: '55555555-5555-4555-8555-555555555555'));

@@ -3,6 +3,9 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'package:awesome_notifications/awesome_notifications_platform_interface.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
 import 'package:webexlite/main.dart' as root;
@@ -186,6 +189,93 @@ void main() {
     app.databaseRestoreInProgress.value = false;
     await Hive.close();
     await directory.delete(recursive: true);
+  });
+
+  test('iOS account publication follows channel readiness, prefs and restore',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    AwesomeNotificationsPlatform.operatingSystem = 'ios';
+    AwesomeNotificationsPlatform.resetInstance();
+    const alerts = MethodChannel('webexlite/apple_message_alert_ui_v1');
+    const notifications = MethodChannel('awesome_notifications');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final ready = Completer<bool>();
+    final refreshed = Completer<Map>();
+    final publications = <Object?>[];
+    final pluginCalls = <String>[];
+    messenger.setMockMethodCallHandler(alerts, (call) async {
+      if (call.method == 'publish') {
+        final lease = call.arguments;
+        publications.add(lease);
+        if (lease is Map && lease['access'] == 'renewed' && !refreshed.isCompleted) {
+          refreshed.complete(lease);
+        }
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(notifications, (call) async {
+      pluginCalls.add(call.method);
+      return switch (call.method) {
+        'getLocalTimeZoneIdentifier' || 'getUtcTimeZoneIdentifier' => 'UTC',
+        'getInitialAction' => null,
+        'initialize' => ready.future,
+        'requestNotifications' => <String>[],
+        _ => true,
+      };
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      AwesomeNotificationsPlatform.resetInstance();
+      messenger.setMockMethodCallHandler(alerts, null);
+      messenger.setMockMethodCallHandler(notifications, null);
+    });
+
+    await initialize();
+    final coordinator = app.accountCoordinator!;
+    await coordinator.addAccount(token('A'));
+    await coordinator.addAccount(token('B'));
+    expect(publications.whereType<Map>(), isEmpty);
+    ready.complete(true);
+    await app.messageNotifications.initialize();
+    await Future<void>.delayed(Duration.zero);
+    final active = coordinator.currentContext!.account;
+    final published = publications.whereType<Map>().toList();
+    expect(published, isNotEmpty);
+    expect(published.every((lease) => lease['uid'] == active.uid), isTrue);
+    expect(published.last['epoch'], active.notificationEpoch);
+    expect(published.last['access'], 'B');
+    expect(published.last.keys.toSet(),
+        {'uid', 'epoch', 'person', 'access', 'expiry', 'enabled', 'rooms'});
+    expect(pluginCalls, isNot(contains('requestNotifications')));
+    final beforeEnable = publications.length;
+    await app.messageNotifications.enable();
+    await Future<void>.delayed(Duration.zero);
+    expect(pluginCalls.where((call) => call == 'requestNotifications'),
+        hasLength(1));
+    expect(publications.length, greaterThan(beforeEnable));
+
+    expect(await coordinator.repository.persistRefresh(
+        active.uid, active.credentialRevision, token('renewed')), isTrue);
+    final renewed = await refreshed.future.timeout(const Duration(seconds: 5));
+    expect(renewed['uid'], active.uid);
+    expect(renewed['epoch'], active.notificationEpoch);
+
+    await app.chatNotificationPreferences.setGlobalEnabled(active.userId, false);
+    await Future<void>.delayed(Duration.zero);
+    expect(publications.last, isNull);
+    await app.chatNotificationPreferences.setRoomEnabled(active.userId, 'room', true);
+    await Future<void>.delayed(Duration.zero);
+    expect((publications.last as Map)['rooms'], {'room': true});
+    app.databaseRestoreInProgress.value = true;
+    await Future<void>.delayed(Duration.zero);
+    expect(publications.last, isNull);
+    app.databaseRestoreInProgress.value = false;
+    await Future<void>.delayed(Duration.zero);
+    expect((publications.last as Map)['uid'], active.uid);
+    app.activeWebexApi.value = null;
+    await Future<void>.delayed(Duration.zero);
+    expect(publications.last, isNull);
   });
 
   test('switch publishes only its UID stores and leaves global settings intact',

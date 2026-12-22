@@ -11,6 +11,7 @@ class NotificationTapPayload {
     required this.accountUid,
     required this.notificationEpoch,
     required this.eventId,
+    this.expiresAt,
   }) {
     validateAccountUid(accountUid);
     validateAccountUid(eventId);
@@ -23,6 +24,9 @@ class NotificationTapPayload {
   final String accountUid;
   final int notificationEpoch;
   final String eventId;
+  /// Native deadline for a cold launch, in UTC Unix milliseconds. It is not
+  /// part of the persisted five-field tap payload.
+  final int? expiresAt;
 
   Map<String, String> toMap() => {
         'version': '1',
@@ -32,7 +36,8 @@ class NotificationTapPayload {
         'eventId': eventId,
       };
 
-  static NotificationTapPayload? parse(Map<String, String?>? value) {
+  static NotificationTapPayload? parse(Map<String, String?>? value,
+      {int? expiresAt}) {
     if (value == null || value.length != 5 || value['version'] != '1') {
       return null;
     }
@@ -44,6 +49,7 @@ class NotificationTapPayload {
         accountUid: value['accountUid']!,
         notificationEpoch: epoch,
         eventId: value['eventId']!,
+        expiresAt: expiresAt,
       );
     } catch (_) {
       return null;
@@ -69,11 +75,14 @@ class RoutedNotificationContent extends NotificationContent {
     required super.body,
     required this.target,
     this.deliveryKey,
+    this.createdAt,
     super.onClick,
   });
 
   final NotificationTapPayload target;
   final String? deliveryKey;
+  /// Verified Webex message creation time in UTC Unix milliseconds.
+  final int? createdAt;
 }
 
 abstract interface class NotificationIntentSource {

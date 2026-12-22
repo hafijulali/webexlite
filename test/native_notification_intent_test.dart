@@ -15,6 +15,7 @@ import 'message_notifications_test.dart' as fixture;
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('awesome_notifications');
+  const workerChannel = MethodChannel('webexlite/message_alert_work');
   final calls = <MethodCall>[];
   const uid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const otherUid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -58,6 +59,10 @@ void main() {
         _ => true,
       };
     });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(workerChannel, (call) async {
+      return call.method == 'reserve' ? 42 : null;
+    });
     platform = NativeNotificationPlatform();
     notifications = MessageNotifications(platform: platform);
   });
@@ -69,6 +74,8 @@ void main() {
     AwesomeNotificationsPlatform.resetInstance();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(workerChannel, null);
   });
 
   test('Android message payload retains canonical target without a closure',

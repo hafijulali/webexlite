@@ -5,6 +5,9 @@ import 'notification_platform.dart';
 import 'notification_platform_macos.dart';
 import 'notification_tap_payload.dart';
 import 'android_message_alerts.dart';
+import 'apple_message_alerts.dart';
+import 'background_message_alerts.dart' show MessageAlertPost;
+import 'desktop_message_alerts_native.dart';
 
 NativeNotificationPlatform? _activePlatform;
 int _nextRoutedId = 1000000000;
@@ -75,6 +78,10 @@ class NativeNotificationPlatform
   Future<void> initialize() => _initialization ??= _initialize();
 
   Future<void> _initialize() async {
+    if (isDesktopMessageAlertTarget) {
+      await initializeDesktopMessageAlerts(_receive);
+      return;
+    }
     if (!const [TargetPlatform.android, TargetPlatform.iOS]
         .contains(defaultTargetPlatform)) {
       return;
@@ -112,6 +119,14 @@ class NativeNotificationPlatform
   @override
   Future<NotificationPermission> getPermission() async {
     await initialize();
+    if (isDesktopMessageAlertTarget) {
+      if (!await desktopMessageAlertCapability()) {
+        return NotificationPermission.unsupported;
+      }
+      return await desktopMessageAlertPermission()
+          ? NotificationPermission.granted
+          : NotificationPermission.denied;
+    }
     if (!_available) return NotificationPermission.unsupported;
     return await _plugin.isNotificationAllowed()
         ? NotificationPermission.granted
@@ -122,6 +137,7 @@ class NativeNotificationPlatform
 
   @override
   Future<NotificationPermission> requestPermission() async {
+    if (isDesktopMessageAlertTarget) return getPermission();
     await initialize();
     if (!_available) return NotificationPermission.unsupported;
     _permission = await _plugin.requestPermissionToSendNotifications()
@@ -135,7 +151,9 @@ class NativeNotificationPlatform
     final generation = _routeGeneration;
     await initialize();
     if (generation != _routeGeneration) return NotificationDelivery.failed;
-    if (!_available) return NotificationDelivery.unsupported;
+    if (!_available && !isDesktopMessageAlertTarget) {
+      return NotificationDelivery.unsupported;
+    }
     final permission = await getPermission();
     if (generation != _routeGeneration) return NotificationDelivery.failed;
     switch (permission) {
@@ -150,10 +168,25 @@ class NativeNotificationPlatform
     }
     final deliveryKey =
         content is RoutedNotificationContent ? content.deliveryKey : null;
-    final reserved = deliveryKey == null ? null : await reserveAndroidAlert(deliveryKey);
+    if (isDesktopMessageAlertTarget) {
+      if (content is! RoutedNotificationContent || deliveryKey == null) {
+        return NotificationDelivery.unsupported;
+      }
+      final result = await postDesktopMessageAlert(deliveryKey, content.target,
+          createdAt: content.createdAt);
+      return generation != _routeGeneration || result == MessageAlertPost.rejected
+          ? NotificationDelivery.failed
+          : NotificationDelivery.submitted;
+    }
+    int? reserved;
+    if (deliveryKey != null) {
+      reserved = defaultTargetPlatform == TargetPlatform.iOS
+          ? await reserveAppleMessageAlert(deliveryKey)
+          : await reserveAndroidAlert(deliveryKey);
+    }
     if (generation != _routeGeneration) return NotificationDelivery.failed;
     if (reserved == 0) return NotificationDelivery.submitted;
-    if (reserved == -1) return NotificationDelivery.failed;
+    if (reserved != null && reserved < 0) return NotificationDelivery.failed;
     final id = reserved ?? ++_nextRoutedId;
     if (id > 2147483647) {
       return NotificationDelivery.failed;

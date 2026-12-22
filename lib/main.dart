@@ -10,6 +10,8 @@ import 'package:hive_ce/hive.dart';
 
 import 'app_shell.dart';
 import 'core/services/android_message_alerts.dart' as android_alerts;
+import 'core/services/apple_message_alerts.dart';
+import 'core/services/desktop_message_alerts.dart';
 import 'init.dart';
 import 'screens/login_page/login_page.dart';
 import 'screens/login_page/login_controller.dart';
@@ -62,7 +64,22 @@ Future<void> configureContextMenus() async {
 @pragma("vm:entry-point")
 Future<void> messageAlertWorker() => android_alerts.runMessageAlertWorker();
 
-void main() {
+@pragma('vm:entry-point')
+Future<void> appleMessageAlertWorker() => runAppleMessageAlertWorker();
+
+@pragma('vm:entry-point')
+Future<void> desktopMessageAlertWorker() => runDesktopMessageAlertWorker();
+
+Future<void> main([List<String> arguments = const []]) async {
+  // GTK can pass Dart argv before startup. Native still grants the worker run.
+  if (!kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.linux &&
+      arguments.length == 1 &&
+      arguments.single == '--message-alert-worker') {
+    await desktopMessageAlertWorker();
+    return;
+  }
+
   WidgetsFlutterBinding.ensureInitialized();
   final route = WidgetsBinding.instance.platformDispatcher.defaultRouteName;
   runApp(selectStartupAppForRoute(

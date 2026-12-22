@@ -9,11 +9,14 @@ import 'notification_platform.dart';
 import 'chat_notification_preferences.dart';
 import 'notification_tap_payload.dart';
 import 'android_message_alerts.dart';
+import 'apple_message_alerts.dart';
+import 'desktop_message_alerts.dart';
 
 class NotificationIntent {
-  const NotificationIntent._(this.roomId, this._session);
+  const NotificationIntent._(this.roomId, this._session, this._expiresAt);
   final String roomId;
   final _NotificationSession _session;
+  final int? _expiresAt;
 }
 
 class _NotificationSession {
@@ -42,11 +45,44 @@ class _NotificationVerification {
   final completed = Completer<void>();
 }
 
+final _webexCreatedTime = RegExp(
+  r'^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  r'T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+  r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$',
+);
+
+int? _webexCreatedAt(Object? value) {
+  if (value is! String) return null;
+  final match = _webexCreatedTime.firstMatch(value);
+  if (match == null || match.end != value.length) return null;
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  // DateTime.parse rolls impossible calendar dates into the next month.
+  if (day > DateTime.utc(year, month + 1, 0).day) return null;
+  final time = DateTime.tryParse(value)?.millisecondsSinceEpoch;
+  return time != null && time > 0 ? time : null;
+}
+
+Future<void> _rememberVisibleAlert(String key, {int? createdAt}) {
+  if (isDesktopMessageAlertTarget) {
+    return rememberVisibleDesktopMessageAlert(key, createdAt: createdAt);
+  }
+  return defaultTargetPlatform == TargetPlatform.iOS
+      ? rememberVisibleAppleMessageAlert(key)
+      : rememberVisibleAndroidAlert(key);
+}
+
 /// Mercury is only an invalidation signal. Content, identity and click targets
 /// must be verified through REST and are scoped to this in-memory login session.
 class MessageNotifications extends ChangeNotifier {
   MessageNotifications(
-      {required this.platform, this.onDiagnostic, this.preferences, this.onPermissionGranted}) {
+      {required this.platform,
+      this.onDiagnostic,
+      this.preferences,
+      this.onPermissionGranted,
+      DateTime Function()? clock})
+      : _clock = clock ?? DateTime.now {
     final source = platform;
     if (source is NotificationIntentSource) {
       (source as NotificationIntentSource).setIntentHandler(_receiveIntent);
@@ -56,17 +92,23 @@ class MessageNotifications extends ChangeNotifier {
   final VoidCallback? onPermissionGranted;
   final ChatNotificationPreferences? preferences;
   final void Function(String message)? onDiagnostic;
+  final DateTime Function() _clock;
   static const _timeout = Duration(seconds: 8);
   static const _maxVerifications = 8;
   static const _maxQueuedVerifications = 128;
   _NotificationSession? _session;
   WebexApis? _pendingRestFallback;
   NotificationIntent? _pending;
+  NotificationIntent? _routedColdIntent;
   final _waitingIntents = <NotificationTapPayload>[];
   final _receivedIntents = <String>{};
   final _visibleRooms = <Object, String? Function()>{};
   Future<void> _platformWork = Future.value();
-  NotificationIntent? get pending => _pending;
+  bool _expired(int? expiresAt) =>
+      expiresAt != null && _clock().millisecondsSinceEpoch >= expiresAt;
+
+  NotificationIntent? get pending =>
+      _expired(_pending?._expiresAt) ? null : _pending;
   bool isBoundTo(WebexApis api) => identical(_session?.api, api);
 
   Future<Map<String, dynamic>> _identityFor(_NotificationSession session) =>
@@ -147,6 +189,7 @@ class MessageNotifications extends ChangeNotifier {
   void discardPendingIntents() {
     _waitingIntents.clear();
     _pending = null;
+    _routedColdIntent = null;
     notifyListeners();
   }
 
@@ -162,6 +205,7 @@ class MessageNotifications extends ChangeNotifier {
       session.queued.clear();
     }
     _pending = null;
+    _routedColdIntent = null;
     // Startup and account switches both detach before binding their account.
     // Keep bounded durable targets until that account is ready; UID/epoch
     // matching rejects targets revoked by logout, re-login or backup restore.
@@ -189,6 +233,16 @@ class MessageNotifications extends ChangeNotifier {
     if (_receivedIntents.length > 256) {
       _receivedIntents.remove(_receivedIntents.first);
     }
+    if (target.expiresAt != null) {
+      final session = _session;
+      if (_expired(target.expiresAt) ||
+          (session?.accountUid != null &&
+              (session?.accountUid != target.accountUid ||
+                  session?.notificationEpoch != target.notificationEpoch))) {
+        return;
+      }
+      _waitingIntents.removeWhere((target) => target.expiresAt != null);
+    }
     if (_waitingIntents.length == 16) _waitingIntents.removeAt(0);
     _waitingIntents.add(target);
     _drainIntents();
@@ -199,14 +253,19 @@ class MessageNotifications extends ChangeNotifier {
     if (session == null || session.accountUid == null) return;
     NotificationTapPayload? latest;
     _waitingIntents.removeWhere((target) {
-      if (target.accountUid != session.accountUid) return false;
+      if (_expired(target.expiresAt)) return true;
+      if (target.accountUid != session.accountUid) {
+        return target.expiresAt != null;
+      }
       if (target.notificationEpoch == session.notificationEpoch) {
         latest = target;
       }
       // The matching account is ready: an obsolete login must never navigate.
       return true;
     });
-    if (latest != null) _clicked(latest!.roomId, session);
+    if (latest != null) {
+      _clicked(latest!.roomId, session, expiresAt: latest!.expiresAt);
+    }
   }
 
   @override
@@ -342,7 +401,10 @@ class MessageNotifications extends ChangeNotifier {
   }
 
   bool isCurrent(NotificationIntent intent, WebexApis api) =>
-      identical(_session, intent._session) && identical(_session?.api, api);
+      identical(_session, intent._session) &&
+      identical(_session?.api, api) &&
+      (intent._expiresAt == null ||
+          (identical(_routedColdIntent, intent) && !_expired(intent._expiresAt)));
 
   void consume(NotificationIntent intent) {
     if (identical(_pending, intent)) _pending = null;
@@ -356,9 +418,11 @@ class MessageNotifications extends ChangeNotifier {
       platform.isForeground &&
       _visibleRooms.values.any((visible) => visible() == roomId);
 
-  void _clicked(String roomId, _NotificationSession session) {
+  void _clicked(String roomId, _NotificationSession session, {int? expiresAt}) {
     if (!identical(_session, session)) return;
-    _pending = NotificationIntent._(roomId, session);
+    final intent = NotificationIntent._(roomId, session, expiresAt);
+    _pending = intent;
+    _routedColdIntent = expiresAt == null ? null : intent;
     notifyListeners();
   }
 
@@ -478,8 +542,17 @@ class MessageNotifications extends ChangeNotifier {
         handled = sender != null;
         return;
       }
+      // Both live events and the REST fallback reach this validated message
+      // read. Only the message's creation time is suitable for retirement.
+      final createdAt = isDesktopMessageAlertTarget &&
+              defaultTargetPlatform == TargetPlatform.linux &&
+              deliveryKey != null
+          ? _webexCreatedAt(message['created'])
+          : null;
       if (_isVisible(canonicalRoom.id)) {
-        if (deliveryKey != null) await rememberVisibleAndroidAlert(deliveryKey);
+        if (deliveryKey != null) {
+          await _rememberVisibleAlert(deliveryKey, createdAt: createdAt);
+        }
         handled = true;
         return;
       }
@@ -493,6 +566,7 @@ class MessageNotifications extends ChangeNotifier {
           session.accountUid != null && session.notificationEpoch != null
               ? RoutedNotificationContent(
                   deliveryKey: deliveryKey,
+                  createdAt: createdAt,
                   title: _clip(room['title'], 120),
                   body: _clip(body, 240),
                   target: NotificationTapPayload(
@@ -538,7 +612,10 @@ class MessageNotifications extends ChangeNotifier {
                   !(preferences?.effectiveEnabled(accountId, visibleRoom) ??
                       true)))) {
         if (deliveryKey != null && _isVisible(visibleRoom)) {
-          await rememberVisibleAndroidAlert(deliveryKey);
+          await _rememberVisibleAlert(deliveryKey,
+              createdAt: content is RoutedNotificationContent
+                  ? content.createdAt
+                  : null);
         }
         onSuppressed?.call();
         return NotificationDelivery.failed;
