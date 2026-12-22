@@ -120,6 +120,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: subosito/flutter-action@v2
+        id: flutter
+        continue-on-error: ${{ runner.os == 'macOS' }}
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Retry Apple runner Flutter setup
+        if: runner.os == 'macOS' && steps.flutter.outcome == 'failure'
+        uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -177,6 +186,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: subosito/flutter-action@v2
+        id: flutter
+        continue-on-error: ${{ runner.os == 'macOS' }}
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Retry Apple runner Flutter setup
+        if: runner.os == 'macOS' && steps.flutter.outcome == 'failure'
+        uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
