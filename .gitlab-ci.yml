@@ -46,16 +46,30 @@ publish-pages:
         cd "$source_dir"
       fi
       printf 'Pages source commit %s\n' "$release_commit"
-      echo "$ENV" > .env
-      WEBEXLITE_PUBLIC_CLIENT_ID=$(sed -n 's/^CLIENT_ID=//p' .env)
+      set +x
+      WEBEXLITE_PUBLIC_CLIENT_ID=$(
+        python3 - <<'PY'
+      import os
+      import re
+
+      assignments = []
+      for line in os.environ.get("ENV", "").splitlines():
+          key, separator, value = line.partition("=")
+          if separator and key.strip() == "CLIENT_ID":
+              assignments.append(value.strip())
+      if len(assignments) != 1:
+          raise SystemExit("Pages ENV must contain exactly one CLIENT_ID.")
+      client_id = assignments[0]
+      if len(client_id) >= 2 and client_id[0] in {"'", '"'} and client_id[-1] == client_id[0]:
+          client_id = client_id[1:-1]
+      if not re.fullmatch(r"[A-Za-z0-9_-]+", client_id):
+          raise SystemExit("Invalid public client ID.")
+      print(client_id)
+      PY
+      )
+      unset ENV
       export WEBEXLITE_PUBLIC_CLIENT_ID
-      expected_config=$(mktemp)
-      python3 "$config_tool" write "$expected_config"
-      if ! cmp -s "$expected_config" .env; then
-        echo 'Pages ENV must contain only CLIENT_ID and a blank CLIENT_SECRET.'
-        exit 1
-      fi
-      rm "$expected_config"
+      python3 "$config_tool" write .env
     - flutter pub get --enforce-lockfile
     - flutter build web --no-pub --wasm -O4 --release --base-href "/${CI_PROJECT_NAME}/" --output "$CI_PROJECT_DIR/public"
     - python3 "$config_tool" audit "$CI_PROJECT_DIR/public"

@@ -424,8 +424,7 @@ fi
     expect(github, contains("branches: [next]\n    tags: ['v*']"));
   });
 
-  test('GitLab Pages builds audited public config only on version tag pushes',
-      () {
+  test('GitLab Pages normalizes ENV and audits the public bundle', () async {
     final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(
         gitlab,
@@ -446,13 +445,40 @@ fi
         contains(
             r'$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "next" && $PAGES_RELEASE == "v0.2.13"'));
     expect(pages, contains(r'git archive "$release_commit"'));
-    expect(r'$ENV'.allMatches(gitlab), hasLength(1));
-    expect(pages, contains(r'echo "$ENV" > .env'));
-    expect(
-        pages,
-        contains(r'python3 "$config_tool" write "$expected_config"'
-            '\n'
-            r'      if ! cmp -s "$expected_config" .env; then'));
+    final setup = pages
+        .split('    - |\n')[1]
+        .split('\n    - flutter pub get')[0]
+        .split('\n')
+        .map((line) => line.replaceFirst(RegExp(r'^ {6}'), ''))
+        .join('\n');
+    put('tool/public_build_config.py',
+        File('tool/public_build_config.py').readAsStringSync());
+    Future<ProcessResult> pagesConfig(String input, String afterSetup) =>
+        Process.run('bash', ['-e', '-c', '$setup\n$afterSetup'],
+            workingDirectory: fixture.path,
+            environment: {
+              'CI_PIPELINE_SOURCE': 'push',
+              'CI_PROJECT_DIR': fixture.path,
+              'ENV': input,
+            });
+
+    const privateFields = 'CLIENT_SECRET=private-marker\nOTHER=extra-marker\n';
+    const publicConfig = 'CLIENT_ID=fixture-id\nCLIENT_SECRET=\n';
+    final config = File('${fixture.path}/.env');
+    final audit = pages.trimRight().split('\n').last.substring(6);
+    for (final quotedId in ['"fixture-id"', "'fixture-id'"]) {
+      final result = await pagesConfig('CLIENT_ID=$quotedId\n$privateFields',
+          'mkdir -p public/assets\ncp .env public/assets/.env\n$audit');
+      expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+      expect(config.readAsStringSync(), publicConfig);
+      expect('${result.stdout}${result.stderr}', isNot(contains('-marker')));
+    }
+    final rejected = await pagesConfig(
+        'CLIENT_ID="fixture-id"\n$privateFields',
+        'printf "%s" "private-marker" >> public/assets/.env\n$audit');
+    expect(rejected.exitCode, isNot(0));
+    expect(rejected.stderr, contains('approved public configuration'));
+    expect(rejected.stderr, isNot(contains('private-marker')));
     expect(pages, contains('flutter pub get --enforce-lockfile'));
     expect(
         pages,
