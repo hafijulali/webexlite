@@ -208,13 +208,29 @@ void main() {
 
   test('only the Android Linux runner builds release packages', () {
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
-    expect(workflow,
+    final release = workflow.split('\n  build:\n').last;
+    expect(release,
         contains('- platform: android\n            os: ubuntu-latest'));
     expect(
         RegExp(r'^\s*- platform: (\w+)$', multiLine: true)
-            .allMatches(workflow)
+            .allMatches(release)
             .map((match) => match.group(1)),
         ['android']);
+  });
+
+  test('CI builds all platforms without release credentials or uploads', () {
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    final checks =
+        workflow.split('\n  build-checks:\n').last.split('\n  build:\n').first;
+    expect(
+        RegExp(r'^\s*- platform: (\w+)$', multiLine: true)
+            .allMatches(checks)
+            .map((match) => match.group(1)),
+        ['android', 'ios', 'macos', 'linux', 'windows', 'web']);
+    expect(checks, isNot(contains('secrets.')));
+    expect(checks, isNot(contains('upload')));
+    expect(checks, contains('flutter build apk --debug --no-pub'));
+    expect(checks, contains('make build-ios BUILD_ARGS=--no-pub'));
   });
 
   test('macOS artifact builds disable certificate signing only for that build',
