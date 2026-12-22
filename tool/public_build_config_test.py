@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from public_build_config import android_config, audit
+from public_build_config import android_config, audit, main
 
 
 class PublicBuildConfigTest(unittest.TestCase):
@@ -134,6 +134,16 @@ class PublicBuildConfigTest(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             audit(package, None, android=True)
+
+    def test_web_preview_copies_only_client_id_from_approved_pair(self):
+        target = self.root / ".env"
+        with patch.dict(os.environ, {
+            "APP_ENV": self.private.decode() + "PRIVATE_TOKEN=extra\n",
+        }), patch("public_build_config.ANDROID_CONFIG_SHA256",
+                  hashlib.sha256(self.private).hexdigest()), patch(
+                      "sys.argv", ["public_build_config", "write-pinned-web", str(target)]):
+            main()
+        self.assertEqual(target.read_bytes(), self.public)
 
     def test_native_archive_pins_config_and_rejects_android_package(self):
         archive_path = self.root / "desktop.zip"

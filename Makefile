@@ -215,7 +215,7 @@ build-web: ## Build isolated release web bundle without source maps
 		echo "ERROR: Missing web runtime environment asset; release is not safe to publish." >&2; exit 1; \
 	fi; \
 	awk '/^CLIENT_ID=/{print; exit}' "$$runtime_env" > "$$release_dir/web.env.public"; \
-	printf '\nCLIENT_SECRET=\n' >> "$$release_dir/web.env.public"; \
+	printf 'CLIENT_SECRET=\n' >> "$$release_dir/web.env.public"; \
 	mv "$$release_dir/web.env.public" "$$runtime_env"; \
 	echo "Release build complete: $$release_dir/bundle (no upload or deployment)."
 

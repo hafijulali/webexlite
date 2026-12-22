@@ -109,6 +109,7 @@ def main():
     commands.add_parser("require-signin")
     commands.add_parser("write").add_argument("path", type=Path)
     commands.add_parser("audit").add_argument("paths", type=Path, nargs="+")
+    commands.add_parser("write-pinned-web").add_argument("path", type=Path)
     commands.add_parser("write-android").add_argument("path", type=Path)
     commands.add_parser("audit-android").add_argument("paths", type=Path, nargs="+")
     commands.add_parser("audit-native").add_argument("paths", type=Path, nargs="+")
@@ -118,6 +119,10 @@ def main():
             raise ValueError("Public publication is blocked pending credential-free sign-in and refresh.")
         if args.command == "write-android":
             args.path.write_bytes(android_config(os.environ.get("APP_ENV", "")))
+        elif args.command == "write-pinned-web":
+            native_config = android_config(os.environ.get("APP_ENV", ""))
+            client_id = native_config.splitlines()[0]
+            args.path.write_bytes(client_id + b"\nCLIENT_SECRET=\n")
         elif args.command == "write":
             args.path.write_bytes(public_config())
         else:
