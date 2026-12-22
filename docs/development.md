@@ -326,6 +326,25 @@ browser assets. GitHub publishes
 with the workflow's scoped `GITHUB_TOKEN`. Separate seven-day diagnostics
 contain build symbols only.
 
+### Release tag check
+
+Git does not activate tracked hooks on clone. In an independent checkout
+without an existing hook setup, enable the release-tag check with
+`git config --local core.hooksPath .github/hooks`. For one push, use
+`git -c core.hooksPath=.github/hooks push <remote> <refspec>`. If the checkout
+already runs hooks, keep its configuration and have its pre-push hook invoke
+`.github/hooks/pre-push` with the same arguments and input.
+
+Use the `version:` field in `pubspec.yaml` for both the display version and
+build number. Increment its `+build` segment for a new build and use the
+normal Flutter build command without version overrides. The hook derives
+the expected tag from the exact outgoing commit's display version. For
+`next`, it compares against the nearest reachable release tag in local Git
+history. Fetch release tags and relevant history if none is reachable. To
+advance the display version, create the matching tag on the new commit and
+push the branch and tag together. A build-only increment keeps the existing
+tag. Other branches, ordinary tags and deletions are unaffected.
+
 ## Tests
 
 To run all tests:
