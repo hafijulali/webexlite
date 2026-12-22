@@ -153,6 +153,75 @@ esac
     expect(calls, isNot(contains('release upload')));
   });
 
+  test('manual preview publisher appends notes and refuses mismatched assets',
+      () async {
+    final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
+    expect(workflow, contains('!inputs.publish_previews'));
+    expect(
+        workflow,
+        contains(
+            "if: github.event_name == 'workflow_dispatch' && inputs.publish_previews && inputs.artifact_run != ''"));
+    for (final entry in {'ios': 'arm64', 'web': 'any'}.entries) {
+      final stem = 'packages/dist-${entry.key}/sample_app-1.2.3-${entry.key}';
+      put('$stem-source.sha', '$currentSource\n');
+      put('$stem-${entry.value}.zip', '${entry.key} fixture bytes');
+    }
+    put('notes', 'Existing notes\n');
+    put('bin/python3', '#!/bin/bash\nexit 0\n');
+    put('bin/unzip', r'''#!/bin/bash
+if [[ "$1" == "-Z1" ]]; then
+  echo 'Runner.app/Frameworks/App.framework/flutter_assets/.env'
+else
+  echo CLIENT_ID=fixture
+fi
+''');
+    put('bin/gh', r'''#!/bin/bash
+set -e
+case "$1 $2" in
+  'api '*) echo ahead ;;
+  'release view')
+    assets='[]'
+    for file in published/*.zip; do
+      [[ -f "$file" ]] || continue
+      digest=$(shasum -a 256 "$file" | cut -d' ' -f1)
+      assets=$(jq -c --arg name "${file##*/}" --arg digest "sha256:$digest" '. + [{name:$name,digest:$digest}]' <<< "$assets")
+    done
+    jq -n --rawfile body notes --argjson assets "$assets" '{body:$body,assets:$assets,isDraft:false,isPrerelease:false}' ;;
+  'release upload')
+    shift 3
+    mkdir -p published
+    for file in "$@"; do
+      [[ ! -e "published/${file##*/}" ]]
+      cp "$file" published/
+    done ;;
+  'release edit')
+    [[ $# -eq 5 && "$4" == --notes-file ]]
+    cp "$5" notes ;;
+  *) exit 1 ;;
+esac
+''');
+    final path = '${fixture.path}/bin';
+    await Process.run(
+        'chmod', ['+x', '$path/gh', '$path/python3', '$path/unzip']);
+    Future<ProcessResult> preview() =>
+        runStep('Publish iOS and web previews', environment: {
+          'PATH': '$path:${Platform.environment['PATH']}',
+          'ARTIFACT_RUN': '123',
+        });
+
+    final first = await preview();
+    expect(first.exitCode, 0, reason: '${first.stdout}${first.stderr}');
+    final notes = File('${fixture.path}/notes').readAsStringSync();
+    expect(notes, startsWith('Existing notes\n\n\n### Previews'));
+    expect(notes, contains(currentSource));
+    final retry = await preview();
+    expect(retry.exitCode, 0, reason: '${retry.stdout}${retry.stderr}');
+    expect(File('${fixture.path}/notes').readAsStringSync(), notes);
+    put('published/sample_app-1.2.3-web-any-preview.zip', 'conflict');
+    expect((await preview()).exitCode, isNot(0));
+    expect(File('${fixture.path}/notes').readAsStringSync(), notes);
+  });
+
   test('macOS artifact builds disable certificate signing only for that build',
       () async {
     put('bin/make', r'''#!/usr/bin/env bash

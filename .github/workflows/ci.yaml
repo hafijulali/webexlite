@@ -9,6 +9,10 @@ on:
       artifact_run:
         description: Publish missing assets from a successful run without rebuilding
         type: string
+      publish_previews:
+        description: Publish unsigned iOS and web UI previews from artifact_run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -316,6 +320,7 @@ jobs:
           run-id: ${{ inputs.artifact_run || github.run_id }}
 
       - name: Publish platform packages
+        if: ${{ !inputs.publish_previews }}
         run: |
           tag="v$APP_VERSION"
           relation=$(gh api "repos/$GH_REPO/compare/$tag...$PACKAGE_SOURCE" --jq '.status')
@@ -369,3 +374,68 @@ jobs:
             done
           fi
           gh release edit "$tag" --title "$tag"
+
+      - name: Publish iOS and web previews
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_previews && inputs.artifact_run != ''
+        run: |
+          tag="v$APP_VERSION"
+          relation=$(gh api "repos/$GH_REPO/compare/$tag...$PACKAGE_SOURCE" --jq '.status')
+          [[ "$relation" == identical || "$relation" == ahead ]] || { echo 'Preview source is outside the release tag history'; exit 1; }
+          release=$(gh release view "$tag" --json assets,body,isDraft,isPrerelease)
+          jq -e '(.isDraft or .isPrerelease) | not' <<< "$release" >/dev/null
+
+          ios="$APP_NAME-$APP_VERSION-ios-arm64"
+          web="$APP_NAME-$APP_VERSION-web-any"
+          for platform in ios web; do
+            marker="packages/dist-$platform/$APP_NAME-$APP_VERSION-$platform-source.sha"
+            [[ "$(cat "$marker")" == "$PACKAGE_SOURCE" ]] || { echo "Unexpected $platform source"; exit 1; }
+          done
+          ios_archive="packages/dist-ios/$ios.zip"
+          web_archive="packages/dist-web/$web.zip"
+          python3 tool/public_build_config.py audit-native "$ios_archive"
+          ios_config=$(unzip -Z1 "$ios_archive" | grep '/flutter_assets/\.env$')
+          WEBEXLITE_PUBLIC_CLIENT_ID=$(unzip -p "$ios_archive" "$ios_config" | sed -n 's/^CLIENT_ID=//p')
+          WEBEXLITE_PUBLIC_CLIENT_ID="$WEBEXLITE_PUBLIC_CLIENT_ID" python3 tool/public_build_config.py audit "$web_archive"
+
+          mkdir -p previews
+          cp "$ios_archive" "previews/$ios-preview.zip"
+          cp "$web_archive" "previews/$web-preview.zip"
+
+          jq -jr '.body // ""' <<< "$release" > previews/notes.before
+          printf '%s\n' \
+            '### Previews' '' \
+            '- **iOS ARM64 preview** – Unsigned build archive. It requires Apple signing and provisioning before installation.' \
+            '- **Web UI preview** – UI-only archive. Webex sign-in was not verified.' '' \
+            "Preview build: [Actions run $ARTIFACT_RUN](https://github.com/$GH_REPO/actions/runs/$ARTIFACT_RUN) at $PACKAGE_SOURCE." > previews/notes.section
+          if grep -Fxq '### Previews' previews/notes.before; then
+            tail -c "$(wc -c < previews/notes.section)" previews/notes.before | cmp - previews/notes.section
+            cp previews/notes.before previews/notes.after
+          else
+            cat previews/notes.before > previews/notes.after
+            if [[ -s previews/notes.before ]]; then printf '\n\n' >> previews/notes.after; fi
+            cat previews/notes.section >> previews/notes.after
+          fi
+
+          files=()
+          for file in previews/*.zip; do
+            name=${file##*/}
+            existing=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")
+            expected="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+            if [[ -z "$existing" ]]; then
+              files+=("$file")
+            else
+              [[ "$existing" == "$expected" ]] || { echo "Existing preview differs: $name"; exit 1; }
+            fi
+          done
+          if (( ${#files[@]} )); then gh release upload "$tag" "${files[@]}"; fi
+
+          assets=$(gh release view "$tag" --json assets)
+          for file in previews/*.zip; do
+            digest=$(jq -r --arg name "${file##*/}" '.assets[] | select(.name == $name) | .digest' <<< "$assets")
+            [[ "$digest" == "sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)" ]]
+          done
+          if ! cmp -s previews/notes.before previews/notes.after; then
+            jq -jr '.body // ""' <<< "$(gh release view "$tag" --json body)" > previews/notes.current
+            cmp previews/notes.before previews/notes.current
+            gh release edit "$tag" --notes-file previews/notes.after
+          fi
