@@ -23,8 +23,8 @@ class StoredMessageDraft {
   final Map<String, dynamic> snapshot;
 }
 
-/// Account publication owns this binding. No timer or dispose callback writes
-/// storage: every accepted mutation reaches Hive before the caller returns.
+/// Account publication owns this binding. Accepted mutations are queued to
+/// storage in call order, and the lease exposes them before the queue drains.
 class MessageDrafts {
   DraftLease? _lease;
   final _pending = <Future<void>>{};
@@ -79,6 +79,7 @@ class DraftLease {
   final String accountUid;
   final Box<dynamic> _box;
   final _cleared = StreamController<String>.broadcast();
+  final _pendingMutations = <String, _DraftMutation>{};
   bool get isCurrent => identical(_owner._lease, this) && _box.isOpen;
 
   Stream<StoredMessageDraft?> watch(DraftTarget target) => _cleared.stream
@@ -87,7 +88,9 @@ class DraftLease {
 
   StoredMessageDraft? read(DraftTarget target) {
     if (!isCurrent) return null;
-    final value = _box.get(target.key);
+    final key = target.key;
+    final mutation = _pendingMutations[key];
+    final value = mutation == null ? _box.get(key) : mutation.value;
     if (value is! Map ||
         value['version'] != 1 ||
         value['revision'] is! String ||
@@ -116,15 +119,43 @@ class DraftLease {
             [previous.snapshot['text'], previous.snapshot['mentions'] ?? []],
             [copy['text'], copy['mentions'] ?? []]);
     final revision = sameContent ? previous.revision : const Uuid().v4();
-    _owner._track(_box.put(
-        target.key, {'version': 1, 'revision': revision, 'snapshot': copy}));
+    _mutate(target.key, {'version': 1, 'revision': revision, 'snapshot': copy});
     return revision;
   }
 
   bool clearIfRevision(DraftTarget target, String revision) {
     if (!isCurrent || read(target)?.revision != revision) return false;
-    _owner._track(_box.delete(target.key));
-    _cleared.add(target.key);
+    _mutate(target.key, null);
     return true;
   }
+
+  void _mutate(String key, Map<String, dynamic>? value) {
+    final mutation = _DraftMutation(value);
+    _pendingMutations[key] = mutation;
+
+    Future<void> persist() async {
+      try {
+        if (value == null) {
+          // A protected box can defer deletion until its write queue is free.
+          // Publish once deletion succeeds; readers may already have a newer
+          // accepted draft queued behind it.
+          await _box.delete(key);
+          if (isCurrent) _cleared.add(key);
+        } else {
+          await _box.put(key, value);
+        }
+      } finally {
+        if (identical(_pendingMutations[key], mutation)) {
+          _pendingMutations.remove(key);
+        }
+      }
+    }
+
+    _owner._track(persist());
+  }
+}
+
+class _DraftMutation {
+  _DraftMutation(this.value);
+  final Map<String, dynamic>? value;
 }

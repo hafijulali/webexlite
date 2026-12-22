@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/message_drafts.dart';
 import 'package:webexlite/core/accounts/account_storage.dart';
+import 'package:webexlite/core/services/protected_database_box.dart';
 
 class _FailingDraftBox extends Fake implements Box<dynamic> {
   _FailingDraftBox(this.delegate);
@@ -18,6 +20,34 @@ class _FailingDraftBox extends Fake implements Box<dynamic> {
   @override
   Future<void> put(dynamic key, dynamic value) =>
       Future.error(StateError('Private synthetic disk diagnostic'));
+}
+
+class _GatedDraftBox extends Fake implements Box<dynamic> {
+  _GatedDraftBox(this.delegate);
+  final Box<dynamic> delegate;
+  Completer<void>? putGate;
+  Completer<void>? deleteGate;
+
+  @override
+  String get name => delegate.name;
+  @override
+  bool get isOpen => delegate.isOpen;
+  @override
+  String? get path => null;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      delegate.get(key, defaultValue: defaultValue);
+  @override
+  Future<void> put(dynamic key, dynamic value) async {
+    await putGate?.future;
+    await delegate.put(key, value);
+  }
+
+  @override
+  Future<void> delete(dynamic key) async {
+    await deleteGate?.future;
+    await delegate.delete(key);
+  }
 }
 
 void main() {
@@ -71,6 +101,83 @@ void main() {
     expect(lease.clearIfRevision(room, newer), isTrue);
     expect(lease.read(room), isNull);
     await drafts.drain;
+  });
+
+  test('a deferred delete cannot publish or reload the submitted draft',
+      () async {
+    final gated = _GatedDraftBox(boxA);
+    final box = ProtectedDatabaseBox(gated, byteLimit: 64 * 1024 * 1024);
+    final lease = drafts.bind(accountUid: uidA, box: box);
+    final sent = lease.write(room, {'text': 'Submitted'})!;
+    await drafts.drain;
+    final changes = <StoredMessageDraft?>[];
+    final reported = Completer<void>();
+    final subscription = lease.watch(room).listen((draft) {
+      changes.add(draft);
+      if (!reported.isCompleted) reported.complete();
+    });
+    addTearDown(subscription.cancel);
+    final delete = gated.deleteGate = Completer<void>();
+    try {
+      expect(lease.clearIfRevision(room, sent), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(boxA.get(room.key)['revision'], sent);
+      expect(changes.map((draft) => draft?.snapshot['text']), isEmpty);
+      expect(lease.read(room), isNull, reason: 'A remount reads the lease');
+    } finally {
+      delete.complete();
+      await drafts.drain;
+    }
+    await reported.future.timeout(const Duration(seconds: 3));
+    expect(changes, [null]);
+    expect(boxA.containsKey(room.key), isFalse);
+  });
+
+  test('a later draft survives a queued clear even before its write lands',
+      () async {
+    final gated = _GatedDraftBox(boxA);
+    final box = ProtectedDatabaseBox(gated, byteLimit: 64 * 1024 * 1024);
+    final lease = drafts.bind(accountUid: uidA, box: box);
+    final sent = lease.write(room, {'text': 'Repeated text'})!;
+    await drafts.drain;
+    final delete = gated.deleteGate = Completer<void>();
+    final put = gated.putGate = Completer<void>();
+    late final String newer;
+    try {
+      expect(lease.clearIfRevision(room, sent), isTrue);
+      newer = lease.write(room, {'text': 'Repeated text'})!;
+      expect(newer, isNot(sent));
+      expect(lease.read(room)?.revision, newer);
+      final change = lease.watch(room).first;
+      delete.complete();
+      expect(
+          (await change.timeout(const Duration(seconds: 3)))?.revision, newer);
+      expect(boxA.containsKey(room.key), isFalse);
+    } finally {
+      if (!delete.isCompleted) delete.complete();
+      put.complete();
+      await drafts.drain;
+    }
+    expect(boxA.get(room.key)['revision'], newer);
+  });
+
+  test('a failed queued delete reports the failure and keeps the stored draft',
+      () async {
+    final gated = _GatedDraftBox(boxA);
+    final box = ProtectedDatabaseBox(gated, byteLimit: 64 * 1024 * 1024);
+    final lease = drafts.bind(accountUid: uidA, box: box);
+    final sent = lease.write(room, {'text': 'Submitted'})!;
+    await drafts.drain;
+    final changes = <StoredMessageDraft?>[];
+    final subscription = lease.watch(room).listen(changes.add);
+    addTearDown(subscription.cancel);
+    final delete = gated.deleteGate = Completer<void>();
+    expect(lease.clearIfRevision(room, sent), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    delete.completeError(StateError('Private synthetic delete failure'));
+    await expectLater(drafts.drain, throwsStateError);
+    expect(changes, isEmpty);
+    expect(lease.read(room)?.revision, sent);
   });
 
   test('caret updates persist without advancing the submitted content revision',
