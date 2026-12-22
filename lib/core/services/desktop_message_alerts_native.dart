@@ -194,6 +194,7 @@ class _DesktopPort implements MessageAlertPort {
       since: value['since'] as int,
       cursor: value['cursor'] as String?,
       deferUntil: value['deferUntil'] as int,
+      lastCompleted: value['lastCompleted'] as int? ?? 0,
     );
   }
 

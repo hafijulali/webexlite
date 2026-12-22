@@ -55,6 +55,14 @@ Future<void> suspendAndroidAlertStartup() async {
   }
 }
 
+Future<void> clearAndroidDisplayedChat() async {
+  try {
+    await _channel.invokeMethod<void>('clearDisplayedChat');
+  } on MissingPluginException {
+    // Older runners still clear the plugin's chat channel.
+  }
+}
+
 Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {
   try {
     await _channel.invokeMethod<bool>(
@@ -187,6 +195,7 @@ MessageAlertStart _start(Map value) => (
       since: value['since'] as int,
       cursor: value['cursor'] as String?,
       deferUntil: value['defer'] as int? ?? 0,
+      lastCompleted: value['lastCompleted'] as int? ?? 0,
     );
 
 MessageAlertLease _lease(Map value) {
@@ -226,6 +235,11 @@ Future<void> runMessageAlertWorker({HttpClientAdapter? adapter}) async {
       timeLimit: _timeLimit,
       scanBudget: _scanBudget,
       adapter: adapter,
+      diagnostic: (record) => unawaited(
+        _channel
+            .invokeMethod<void>('diagnostic', record)
+            .catchError((Object _) {}),
+      ),
     ),
   );
 }
@@ -238,17 +252,19 @@ Future<void> scanAndroidMessageAlerts(
   DateTime now,
 ) =>
     _withAndroidRun(
-      (port, authority) => scanMessageAlerts(
-        api,
-        _lease(lease),
-        _start(start),
-        now,
-        port: port,
-        authority: authority,
-        timeLimit: _timeLimit,
-        scanBudget: _scanBudget,
-        clock: DateTime.now,
-      ),
+      (port, authority) async {
+        await scanMessageAlerts(
+          api,
+          _lease(lease),
+          _start(start),
+          now,
+          port: port,
+          authority: authority,
+          timeLimit: _timeLimit,
+          scanBudget: _scanBudget,
+          clock: DateTime.now,
+        );
+      },
     );
 
 Future<void> rememberVisibleAndroidAlert(String key) async {

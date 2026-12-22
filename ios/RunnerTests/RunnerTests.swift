@@ -16,6 +16,7 @@ class RunnerTests: XCTestCase {
     var state = AppleAlertState()
     state.replacePrincipal(lease().principal, now: 100)
     state.cursor = "synthetic page"
+    state.lastCompleted = 105
     let key = "\(uid)/1/\(room)/\(message)"
     XCTAssertGreaterThan(state.reserve(key, now: 110), 0)
     let data = try JSONEncoder().encode(state)
@@ -26,6 +27,7 @@ class RunnerTests: XCTestCase {
     XCTAssertNotEqual(restored.scope, oldScope)
     XCTAssertEqual(restored.cursor, "synthetic page")
     XCTAssertEqual(restored.since, 100)
+    XCTAssertEqual(restored.lastCompleted, 105)
     XCTAssertEqual(restored.reserve(key, now: 121), 0)
   }
 
@@ -34,6 +36,7 @@ class RunnerTests: XCTestCase {
     state.replacePrincipal(lease().principal, now: 100)
     state.cursor = "old page"
     state.deferUntil = 123
+    state.lastCompleted = 105
     let key = "\(uid)/1/\(room)/\(message)"
     let roomID = Data("ciscospark://us/ROOM/\(room)".utf8).base64EncodedString()
     let tap = ["version": "1", "roomId": roomID, "accountUid": uid,
@@ -44,6 +47,7 @@ class RunnerTests: XCTestCase {
     XCTAssertNil(state.cursor)
     XCTAssertEqual(state.since, 200)
     XCTAssertEqual(state.deferUntil, 0)
+    XCTAssertNil(state.lastCompleted)
     XCTAssertFalse(AppleMessageAlerts.validKey(key, principal: lease(epoch: 2).principal))
     XCTAssertFalse(AppleMessageAlerts.validTap(tap, for: lease(epoch: 2), key: key))
   }

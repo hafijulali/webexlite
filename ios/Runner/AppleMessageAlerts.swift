@@ -34,6 +34,7 @@ struct AppleAlertState: Codable {
   var since: Int64 = 0
   var cursor: String?
   var deferUntil: Int64 = 0
+  var lastCompleted: Int64?
   var retries = 0
   var nextID = 1_500_000_000
   var ledger: [String: Int64] = [:]
@@ -55,6 +56,7 @@ struct AppleAlertState: Codable {
       cursor = nil
       since = now
       deferUntil = 0
+      lastCompleted = nil
       retries = 0
       ledger.removeAll()
       backgroundIDs.removeAll()
@@ -396,7 +398,8 @@ final class AppleMessageAlerts {
       switch call.method {
       case "start":
         var fields: [String: Any] = ["scope": state.scope, "since": state.since,
-                                     "deferUntil": state.deferUntil]
+                                     "deferUntil": state.deferUntil,
+                                     "lastCompleted": state.lastCompleted ?? 0]
         fields["cursor"] = state.cursor
         reply(fields)
       case "readLease":
@@ -407,8 +410,12 @@ final class AppleMessageAlerts {
         guard let input = call.arguments as? [String: Any],
               let since = input["since"] as? Int64, since >= state.since,
               since <= self.now else { return reply(false) }
+        let cursor = input["cursor"] as? String
+        if cursor == nil, state.cursor != nil, since > state.since {
+          state.lastCompleted = self.now
+        }
         state.since = since
-        state.cursor = input["cursor"] as? String
+        state.cursor = cursor
         reply(AppleAlertStore.save(state))
       case "defer":
         if let until = call.arguments as? Int64 {

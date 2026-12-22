@@ -230,6 +230,7 @@ FlValue* Reply(Worker& worker, const char* method, FlValue* args) {
     fl_value_set_string_take(data, "cursor", current.cursor.empty() ? fl_value_new_null()
                               : fl_value_new_string(current.cursor.c_str()));
     fl_value_set_string_take(data, "deferUntil", fl_value_new_int(current.defer_until));
+    fl_value_set_string_take(data, "lastCompleted", fl_value_new_int(current.last_completed));
     return data;
   }
   if (worker.scope.empty()) return fl_value_new_null();

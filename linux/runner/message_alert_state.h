@@ -15,6 +15,7 @@ struct AlertAuthority {
   gint64 since = 0;
   std::string cursor;
   gint64 defer_until = 0;
+  gint64 last_completed = 0;
 };
 
 enum class AlertReservation { kReserved, kHandled, kRejected };

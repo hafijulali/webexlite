@@ -223,6 +223,7 @@ void main() {
           'start' => {...start, 'scope': 'scope', 'defer': 0},
           'checkpoint' || 'valid' => true,
           'defer' => (deferred = call.arguments as int) > 0,
+          'diagnostic' => null,
           'finish' => successful = call.arguments as bool,
           _ => throw StateError('Unexpected call'),
         };
@@ -253,6 +254,7 @@ void main() {
       if (call.method == 'start') {
         return {...start, 'scope': 'scope', 'defer': 0};
       }
+      if (call.method == 'diagnostic') return null;
       if (call.method == 'finish') return successful = call.arguments as bool;
       throw StateError('Unexpected call');
     });
@@ -280,6 +282,7 @@ void main() {
         'start' => {...start, 'scope': 'scope', 'defer': 0},
         'valid' => true,
         'checkpoint' => ++checkpoints == 1,
+        'diagnostic' => null,
         'finish' => successful = call.arguments as bool,
         _ => throw StateError('Unexpected call after expiry'),
       };
@@ -313,11 +316,13 @@ void main() {
     });
     var checkpoints = 0;
     bool? successful;
+    final diagnostics = <Object?>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       return switch (call.method) {
         'start' => {...start, 'scope': 'scope', 'defer': 0},
         'valid' => fence,
         'checkpoint' => ++checkpoints == 1,
+        'diagnostic' => diagnostics.add(call.arguments),
         'finish' => successful = call.arguments as bool,
         _ => throw StateError('Unexpected call after scope revocation'),
       };
@@ -334,6 +339,12 @@ void main() {
     await transport.cancelled.future.timeout(const Duration(seconds: 2));
     transport.response.complete(ResponseBody.fromString('{"items":[]}', 200));
     await job;
+    expect(
+        diagnostics.where((record) => record.toString().startsWith('api_')), [
+      'api_start endpoint=rooms',
+      matches(
+          r'^api_result endpoint=rooms status=cancelled duration_ms=[0-9]+$'),
+    ]);
     expect(checkpoints, 1);
     expect(successful, isTrue);
   });

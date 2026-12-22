@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpDate;
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:uuid/uuid.dart';
 
 import '../accounts/account_model.dart' show validateAccountUid;
 import 'notification_tap_payload.dart';
+import 'polling_strategy.dart';
 import 'webex_rest_transport.dart';
 
 typedef MessageAlertStart = ({
@@ -14,6 +16,7 @@ typedef MessageAlertStart = ({
   int since,
   String? cursor,
   int deferUntil,
+  int lastCompleted,
 });
 
 typedef MessageAlertLease = ({
@@ -51,9 +54,11 @@ Future<void> runBackgroundMessageAlerts(
   required Duration timeLimit,
   required Duration scanBudget,
   HttpClientAdapter? adapter,
+  void Function(String)? diagnostic,
   DateTime Function()? clock,
 }) async {
   final now = clock ?? DateTime.now;
+  final cadence = PollingStrategy(PollingStrategy.defaultRanges, clock: now);
   var result = MessageAlertResult.stopped;
   MessageAlertLease? lease;
   bool live() =>
@@ -64,9 +69,20 @@ Future<void> runBackgroundMessageAlerts(
   try {
     final start = await port.start();
     final upper = now().toUtc();
-    if (start == null ||
-        start.deferUntil > upper.millisecondsSinceEpoch ||
-        authority.isCancelled) {
+    if (start == null || authority.isCancelled) {
+      diagnostic?.call('skip=authority_unavailable');
+      return;
+    }
+    if (start.deferUntil > upper.millisecondsSinceEpoch) {
+      diagnostic?.call('skip=server_defer');
+      return;
+    }
+    if (!cadence.isDue(
+        lastCompleted: start.lastCompleted > 0
+            ? DateTime.fromMillisecondsSinceEpoch(start.lastCompleted, isUtc: true)
+            : null,
+        hasContinuation: start.cursor != null)) {
+      diagnostic?.call('skip=poll_interval');
       return;
     }
     final published = await port.readLease(start);
@@ -77,14 +93,24 @@ Future<void> runBackgroundMessageAlerts(
         published.epoch < 0 ||
         published.access.trim().isEmpty ||
         !live()) {
+      diagnostic?.call('skip=lease_unavailable');
       return;
     }
     validateAccountUid(published.uid);
-    if (webexAlertResourceId(published.person, 'PEOPLE') == null) return;
+    if (webexAlertResourceId(published.person, 'PEOPLE') == null) {
+      diagnostic?.call('skip=invalid_identity');
+      return;
+    }
 
     final dio = createWebexRestDio(adapter: adapter, logResponses: false);
+    if (diagnostic != null) {
+      dio.httpClientAdapter = _BackgroundRequestDiagnostics(
+        dio.httpClientAdapter,
+        diagnostic,
+      );
+    }
     try {
-      await scanMessageAlerts(
+      final complete = await scanMessageAlerts(
         createWebexBackgroundPageReader(dio, published.access),
         published,
         start,
@@ -95,6 +121,7 @@ Future<void> runBackgroundMessageAlerts(
         scanBudget: scanBudget,
         clock: now,
       );
+      diagnostic?.call(complete ? 'scan=completed' : 'scan=incomplete');
       if (live()) result = MessageAlertResult.completed;
     } finally {
       dio.close(force: true);
@@ -102,7 +129,10 @@ Future<void> runBackgroundMessageAlerts(
   } on DioException catch (error) {
     if (!live()) return;
     final status = error.response?.statusCode;
-    if (status == 401 || status == 403) return;
+    if (status == 401 || status == 403) {
+      diagnostic?.call('scan=authorization_rejected');
+      return;
+    }
     result = MessageAlertResult.retry;
     if (status == 429 || status == 503) {
       try {
@@ -139,7 +169,7 @@ DateTime? _retryDate(String? value) {
   }
 }
 
-Future<void> scanMessageAlerts(
+Future<bool> scanMessageAlerts(
   WebexSearchReader api,
   MessageAlertLease lease,
   MessageAlertStart start,
@@ -156,7 +186,7 @@ Future<void> scanMessageAlerts(
       ? <String, dynamic>{'upper': now.millisecondsSinceEpoch}
       : Map<String, dynamic>.from(jsonDecode(saved) as Map);
   final upper = cursor['upper'] as int;
-  if (upper < since) return;
+  if (upper < since) return false;
   final before = DateTime.fromMillisecondsSinceEpoch(upper, isUtc: true);
   final own = webexAlertResourceId(lease.person, 'PEOPLE');
   if (own == null) throw const FormatException('Invalid account identity');
@@ -195,17 +225,17 @@ Future<void> scanMessageAlerts(
     for (var requests = 0;
         requests < 25 && budget.elapsed < scanBudget;
         requests++) {
-      if (!await checkpoint()) return;
+      if (!await checkpoint()) return false;
       final rooms = cursor['rooms'] as List?;
       if (rooms == null) {
-        if (!await valid()) return;
+        if (!await valid()) return false;
         final page = await api.searchPage(
           'rooms',
           '',
           next: _uri(cursor['roomPage']),
           cancelToken: cancellation,
         );
-        if (!await valid()) return;
+        if (!await valid()) return false;
         if (page.next != null && !pages.add(page.next!)) {
           throw const FormatException('Repeated room page');
         }
@@ -216,15 +246,14 @@ Future<void> scanMessageAlerts(
       }
       if (rooms.isEmpty) {
         if (cursor['roomPage'] == null) {
-          await checkpoint(complete: true);
-          return;
+          return await checkpoint(complete: true);
         }
         cursor.remove('rooms');
         continue;
       }
       final room = rooms.first as String;
       if (lease.rooms[room] ?? lease.enabled) {
-        if (!await valid()) return;
+        if (!await valid()) return false;
         final page = await api.searchPage(
           'messages',
           '',
@@ -233,7 +262,7 @@ Future<void> scanMessageAlerts(
           before: before,
           cancelToken: cancellation,
         );
-        if (!await valid()) return;
+        if (!await valid()) return false;
         if (page.next != null && !pages.add(page.next!)) {
           throw const FormatException('Repeated message page');
         }
@@ -263,16 +292,16 @@ Future<void> scanMessageAlerts(
             notificationEpoch: lease.epoch,
             eventId: const Uuid().v4(),
           );
-          if (!await valid()) return;
+          if (!await valid()) return false;
           final outcome = await port.post(
             '${lease.uid}/${lease.epoch}/$roomKey/$message',
             tap,
           );
-          if (outcome == MessageAlertPost.rejected) return;
+          if (outcome == MessageAlertPost.rejected) return false;
           if (outcome == MessageAlertPost.posted && ++posted >= 12) {
             // Keep this page pending. Its already posted IDs are deduplicated
             // on the next tick, so the page can finish without dropping rows.
-            return;
+            return false;
           }
         }
         if (!reachedStart && page.next != null) {
@@ -291,6 +320,67 @@ Future<void> scanMessageAlerts(
     lifetime.cancel();
     timeout.cancel();
   }
+  return false;
+}
+
+class _BackgroundRequestDiagnostics implements HttpClientAdapter {
+  _BackgroundRequestDiagnostics(this._delegate, this._log);
+
+  final HttpClientAdapter _delegate;
+  final void Function(String) _log;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    final endpoint = switch (options.uri.path) {
+      '/v1/rooms' => 'rooms',
+      '/v1/messages' => 'messages',
+      _ => null,
+    };
+    if (endpoint == null || options.method != 'GET') {
+      return _delegate.fetch(options, requestStream, cancelFuture);
+    }
+
+    _log('api_start endpoint=$endpoint');
+    final elapsed = Stopwatch()..start();
+    var status = 'transport_error';
+    var recorded = false;
+    void result(String outcome) {
+      if (recorded) return;
+      recorded = true;
+      _log('api_result endpoint=$endpoint status=$outcome '
+          'duration_ms=${elapsed.elapsedMilliseconds}');
+    }
+
+    if (cancelFuture != null) {
+      unawaited(cancelFuture.then((_) => result('cancelled')));
+    }
+    try {
+      final response =
+          await _delegate.fetch(options, requestStream, cancelFuture);
+      status = response.statusCode.toString();
+      return response;
+    } on DioException catch (error) {
+      status = error.response?.statusCode?.toString() ??
+          switch (error.type) {
+            DioExceptionType.cancel => 'cancelled',
+            DioExceptionType.connectionTimeout ||
+            DioExceptionType.sendTimeout ||
+            DioExceptionType.receiveTimeout =>
+              'timeout',
+            _ => 'transport_error',
+          };
+      rethrow;
+    } finally {
+      result(status);
+    }
+  }
+
+  @override
+  void close({bool force = false}) => _delegate.close(force: force);
 }
 
 Uri? _uri(dynamic value) => value is String ? Uri.parse(value) : null;

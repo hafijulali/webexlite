@@ -104,7 +104,8 @@ AlertAuthority AlertState::Read() const {
   if (!ready_) return {};
   return {Text(data_, kAuthority, "scope"), Text(data_, kAuthority, "uid"),
           Number(data_, "epoch", -1), Number(data_, "since"),
-          Text(data_, kAuthority, "cursor"), Number(data_, "defer")};
+          Text(data_, kAuthority, "cursor"), Number(data_, "defer"),
+          Number(data_, "last-completed")};
 }
 
 std::string AlertState::Activate(const std::string& uid, gint64 epoch, gint64 now) {
@@ -170,6 +171,7 @@ bool AlertState::Checkpoint(const std::string& scope, gint64 since,
   g_key_file_set_string(data_, kAuthority, "cursor", cursor.c_str());
   if (cursor.empty() && !current.cursor.empty() && since > current.since) {
     g_key_file_set_int64(data_, kAuthority, "completed-watermark", since);
+    g_key_file_set_int64(data_, kAuthority, "last-completed", g_get_real_time() / 1000);
   }
   return Save();
 }

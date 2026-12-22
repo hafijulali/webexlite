@@ -216,4 +216,26 @@ void main() {
     expect(
         calls.where((call) => call.method == 'createNewNotification'), isEmpty);
   });
+
+  test('Android clear targets Messages and leaves the native status card alone',
+      () async {
+    final native = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(workerChannel, (call) async {
+      native.add(call.method);
+      return null;
+    });
+
+    await platform.clear();
+
+    expect(
+        calls
+            .where((call) => call.method == 'cancelNotificationsByChannelKey')
+            .single
+            .arguments,
+        'basic_channel');
+    expect(calls.map((call) => call.method),
+        isNot(contains('cancelAllNotifications')));
+    expect(native, contains('clearDisplayedChat'));
+  });
 }

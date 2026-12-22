@@ -239,7 +239,12 @@ class NativeNotificationPlatform
     await initialize();
     if (!_available) return;
     // Unlike the callback adapter, this also removes OS items from prior runs.
-    await _plugin.cancelAll();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await _plugin.cancelNotificationsByChannelKey(options.channelKey);
+      await clearAndroidDisplayedChat();
+    } else {
+      await _plugin.cancelAll();
+    }
     _routedIds.clear();
   }
 }

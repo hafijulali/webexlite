@@ -31,6 +31,7 @@ void State() {
     g_assert_false(scope.empty());
     g_assert_false(AlertState(directory).ready());
     g_assert_true(state.Checkpoint(scope, now - 1000, "cursor"));
+    g_assert_cmpint(state.Read().last_completed, ==, 0);
     g_assert_false(state.Checkpoint(scope, now - 500, "partial"));
     g_assert_true(state.Defer(scope, now + 1000));
     GVariantBuilder builder;
@@ -77,11 +78,17 @@ void State() {
                   AlertReservation::kHandled);
     g_autoptr(GVariant) retained = reopened.Resolve(reference);
     g_assert_nonnull(retained);
+    g_assert_true(reopened.Checkpoint(renewed, now, ""));
+    const auto completed = reopened.Read().last_completed;
+    g_assert_cmpint(completed, >=, now);
+    reopened.Activate(kUid, 2, now);
+    g_assert_cmpint(reopened.Read().last_completed, ==, completed);
     reopened.Activate(kSecond, 3, now);
     g_assert_null(reopened.Resolve(reference));
     g_assert_true(reopened.Read().cursor.empty());
     g_assert_cmpint(reopened.Read().since, ==, now);
     g_assert_cmpint(reopened.Read().defer_until, ==, 0);
+    g_assert_cmpint(reopened.Read().last_completed, ==, 0);
   }
   for (const char* name : {"/lock", "/state"}) {
     g_assert_cmpint(unlink((std::string(directory) + name).c_str()), ==, 0);

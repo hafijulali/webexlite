@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit
 class MessageAlertWork(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = withContext(Dispatchers.Main.immediate) {
+        Log.i(LOG_TAG, "worker_entry")
         val store = store(applicationContext)
         if (store.getBoolean("startupSuspended", false) && store.contains("account")) {
             Log.i(LOG_TAG, "retry=startup_suspended")
@@ -42,13 +43,14 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
         val expiry = store.getLong("expiry", 0)
         val skip = when {
             scope == null -> "no_scope"
-            foreground -> "foreground"
             System.currentTimeMillis() >= expiry -> "lease_expired"
             channelId(applicationContext) == null -> "channel_unavailable"
+            foreground -> "foreground"
             else -> null
         }
         if (skip != null) {
             Log.i(LOG_TAG, "skip=$skip")
+            if (skip != "foreground") BackgroundWorkerNotification.hide(applicationContext)
             return@withContext Result.success()
         }
 
@@ -69,13 +71,23 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                         "scope" to scope,
                         "cursor" to store.getString("cursor", null),
                         "since" to store.getLong("since", 0),
-                        "defer" to store.getLong("defer", 0)
+                        "defer" to store.getLong("defer", 0),
+                        "lastCompleted" to store.getLong("lastCompleted", 0)
                     ) else null)
                     "valid" -> reply.success(valid)
-                    "checkpoint" -> reply.success(valid && store.edit()
-                        .putString("cursor", call.argument<String>("cursor"))
-                        .putLong("since", call.argument<Number>("since")!!.toLong())
-                        .commit())
+                    "checkpoint" -> {
+                        if (!valid) {
+                            reply.success(false)
+                        } else {
+                            val cursor = call.argument<String>("cursor")
+                            val since = call.argument<Number>("since")!!.toLong()
+                            val edit = store.edit().putString("cursor", cursor).putLong("since", since)
+                            if (cursor == null && store.getString("cursor", null) != null &&
+                                since > store.getLong("since", 0)
+                            ) edit.putLong("lastCompleted", System.currentTimeMillis())
+                            reply.success(edit.commit())
+                        }
+                    }
                     "defer" -> {
                         reply.success(valid && store.edit()
                             .putLong("defer", (call.arguments as Number).toLong()).commit())
@@ -88,6 +100,10 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                     System.currentTimeMillis() < expiry && !foreground && !isStopped &&
                                     channelId(applicationContext) == resolved
                             }) else null)
+                    }
+                    "diagnostic" -> {
+                        Log.i(LOG_TAG, call.arguments as String)
+                        reply.success(null)
                     }
                     "finish" -> {
                         reply.success(null)
@@ -104,6 +120,12 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             if (completed == true && !store.getBoolean("startupSuspended", false)) {
                 Result.success()
             } else {
+                val reason = when {
+                    store.getBoolean("startupSuspended", false) -> "startup_suspended"
+                    completed == null -> "worker_timeout"
+                    else -> "worker_result"
+                }
+                Log.i(LOG_TAG, "retry=$reason")
                 Result.retry()
             }
         } finally {
@@ -156,6 +178,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             val committed = store(context).edit().putBoolean("startupSuspended", true)
                 .remove("scope").remove("expiry").commit()
             invalidateActiveRun?.invoke()
+            BackgroundWorkerNotification.hide(context)
             return committed
         }
 
@@ -171,9 +194,11 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             pendingScope = null
             invalidateActiveRun?.invoke()
             store(context).edit().remove("startupSuspended").remove("scope").remove("expiry")
-                .remove("account").remove("cursor").remove("since").remove("defer").commit()
+                .remove("account").remove("cursor").remove("since").remove("defer")
+                .remove("lastCompleted").commit()
             runCatching { WorkManager.getInstance(context).cancelUniqueWork(JOB) }
             runCatching { cancelPosted(context) }
+            BackgroundWorkerNotification.hide(context, revoke = true)
         }
 
         fun takeTap(activity: MainActivity): Map<String, String>? {
@@ -220,8 +245,9 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             val edit = store.edit().remove("scope").remove("expiry")
                             if (key != previous) {
                                 cancelPosted(activity)
+                                BackgroundWorkerNotification.hide(activity, revoke = true)
                                 edit.putString("account", key).putLong("since", System.currentTimeMillis())
-                                    .remove("cursor").remove("defer")
+                                    .remove("cursor").remove("defer").remove("lastCompleted")
                             }
                             pendingScope = if (edit.commit()) scope else null
                             reply.success(pendingScope)
@@ -243,6 +269,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                 }.getOrNull()
                                 if (operation == null) {
                                     store.edit().remove("scope").commit()
+                                    BackgroundWorkerNotification.hide(activity)
                                     reply.success(false)
                                     return@setMethodCallHandler
                                 }
@@ -250,10 +277,18 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                     try {
                                         operation.get()
                                         Log.i(LOG_TAG, "schedule_registered")
+                                        if (store.getString("scope", null) == scope) {
+                                            if (System.currentTimeMillis() < expiry && channelId(activity) != null) {
+                                                BackgroundWorkerNotification.show(activity)
+                                            } else {
+                                                BackgroundWorkerNotification.hide(activity)
+                                            }
+                                        }
                                         reply.success(true)
                                     } catch (_: Exception) {
                                         if (store.getString("scope", null) == scope) {
                                             store.edit().remove("scope").commit()
+                                            BackgroundWorkerNotification.hide(activity)
                                         }
                                         reply.success(false)
                                     }
@@ -269,9 +304,11 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             invalidateActiveRun?.invoke()
                             val edit = store.edit().remove("scope").remove("expiry")
                             if (call.method == "disable") {
-                                edit.remove("startupSuspended").remove("account").remove("cursor").remove("since").remove("defer")
+                                edit.remove("startupSuspended").remove("account").remove("cursor").remove("since")
+                                    .remove("defer").remove("lastCompleted")
                                 runCatching { WorkManager.getInstance(activity).cancelUniqueWork(JOB) }
                                 runCatching { cancelPosted(activity) }
+                                BackgroundWorkerNotification.hide(activity, revoke = true)
                             }
                             reply.success(edit.commit())
                         }
@@ -281,6 +318,10 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                         }
                         "rememberVisible" -> {
                             reserve(store, deliveryKey(call.arguments as String))
+                            reply.success(null)
+                        }
+                        "clearDisplayedChat" -> {
+                            runCatching { clearDisplayedChat(activity) }
                             reply.success(null)
                         }
                         "initialTap" -> reply.success(takeTap(activity))
@@ -316,6 +357,17 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
 
         private fun notificationId(key: String): Int =
             (key.substring(5, 13).toLong(16).toInt() and 0x1fffffff) + 1
+
+        internal fun clearDisplayedChat(context: Context) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.activeNotifications.filter {
+                it.tag?.startsWith("sent.") == true ||
+                    (android.os.Build.VERSION.SDK_INT >= 26 &&
+                        it.notification.channelId?.let { channel ->
+                            channel == CHANNEL_ID || channel.startsWith("${CHANNEL_ID}_")
+                        } == true)
+            }.forEach { manager.cancel(it.tag, it.id) }
+        }
 
         private fun cancelPosted(context: Context) {
             val store = store(context)

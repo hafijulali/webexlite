@@ -702,6 +702,11 @@ class _MessagesPageState extends State<MessagesPage>
         showDragHandle: true,
         builder: (sheetContext) {
           _unreadRoute = ModalRoute.of(sheetContext);
+          bool canMarkRead() =>
+              sheetContext.mounted &&
+              isCurrentConversation() &&
+              widget.isActive;
+
           return SafeArea(
             child: SizedBox(
               height: MediaQuery.sizeOf(sheetContext).height * .65,
@@ -713,51 +718,130 @@ class _MessagesPageState extends State<MessagesPage>
                 Expanded(
                   child: ListenableBuilder(
                     listenable: unread,
-                    builder: (_, __) {
+                    builder: (context, _) {
                       final messages = unread.unreadPreviews(room);
                       if (messages.isEmpty) {
                         return const Center(child: Text('No unread messages'));
                       }
-                      return ListView.builder(
-                        itemCount: messages.length,
-                        itemBuilder: (_, index) {
-                          final message = messages.elementAt(index);
-                          if (message == null) return const SizedBox.shrink();
-                          final preview = MessageBody.plainText(
-                              text: message.text,
-                              markdown: message.markdown,
-                              html: message.html);
-                          return ListTile(
-                            key: ValueKey(message.id),
-                            leading:
-                                const Icon(Icons.mark_chat_unread_outlined),
-                            title: Text(
-                                preview.isEmpty ? 'Attachment' : preview,
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis),
-                            subtitle: Text([
-                              message.personEmail ?? 'Message',
-                              if (message.parentId?.isNotEmpty == true) 'Reply',
-                              if (message.updated != null) 'Edited',
-                              if (message.created != null)
-                                '${_date(message.created!.toLocal())} ${_time(message.created!.toLocal())}',
-                            ].join(' · ')),
-                            trailing: IconButton(
-                              tooltip: 'Mark as read',
-                              icon: const Icon(Icons.mark_chat_read_outlined),
-                              onPressed: () {
-                                if (!sheetContext.mounted ||
-                                    !isCurrentConversation() ||
-                                    !widget.isActive) {
-                                  return;
-                                }
-                                unread.acknowledgeRendered(room, [message]);
-                              },
-                            ),
-                            onTap: () => Navigator.pop(sheetContext, message),
+                      Widget buildList(double bottomPadding) =>
+                          ListView.builder(
+                            padding: EdgeInsets.only(bottom: bottomPadding),
+                            itemCount: messages.length,
+                            itemBuilder: (_, index) {
+                              final message = messages.elementAt(index);
+                              if (message == null) {
+                                return const SizedBox.shrink();
+                              }
+                              final preview = MessageBody.plainText(
+                                  text: message.text,
+                                  markdown: message.markdown,
+                                  html: message.html);
+                              return ListTile(
+                                key: ValueKey(message.id),
+                                leading:
+                                    const Icon(Icons.mark_chat_unread_outlined),
+                                title: Text(
+                                    preview.isEmpty ? 'Attachment' : preview,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis),
+                                subtitle: Text([
+                                  message.personEmail ?? 'Message',
+                                  if (message.parentId?.isNotEmpty == true)
+                                    'Reply',
+                                  if (message.updated != null) 'Edited',
+                                  if (message.created != null)
+                                    '${_date(message.created!.toLocal())} ${_time(message.created!.toLocal())}',
+                                ].join(' · ')),
+                                trailing: IconButton(
+                                  tooltip: 'Mark as read',
+                                  icon:
+                                      const Icon(Icons.mark_chat_read_outlined),
+                                  onPressed: () {
+                                    if (!canMarkRead()) return;
+                                    unread.acknowledgeRendered(room, [message]);
+                                  },
+                                ),
+                                onTap: () =>
+                                    Navigator.pop(sheetContext, message),
+                              );
+                            },
                           );
-                        },
-                      );
+
+                      const bottomGap = 16.0;
+                      const rowClearance = 12.0;
+                      const sideGap = 16.0;
+                      const horizontalPadding = 16.0;
+                      const verticalPadding = 12.0;
+                      const iconSize = 18.0;
+                      const iconGap = 8.0;
+                      const readLabel = 'Mark as read';
+                      final labelStyle = Theme.of(context).textTheme.labelLarge;
+                      return LayoutBuilder(builder: (context, constraints) {
+                        // Leave room for the button even when its label wraps.
+                        final label = TextPainter(
+                          text: TextSpan(text: readLabel, style: labelStyle),
+                          textDirection: Directionality.of(context),
+                          textScaler: MediaQuery.textScalerOf(context),
+                        )..layout(
+                            maxWidth: (constraints.maxWidth -
+                                    2 * (sideGap + horizontalPadding) -
+                                    iconSize -
+                                    iconGap)
+                                .clamp(0.0, double.infinity));
+                        final buttonHeight =
+                            (label.height + 2 * verticalPadding)
+                                .clamp(48.0, double.infinity);
+                        label.dispose();
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            buildList(bottomGap + buttonHeight + rowClearance),
+                            Positioned(
+                              bottom: bottomGap,
+                              left: sideGap,
+                              right: sideGap,
+                              child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Semantics(
+                                  hint: 'Marks the unread messages listed in '
+                                      'this conversation as read',
+                                  child: FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      fixedSize: Size.fromHeight(buttonHeight),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: horizontalPadding,
+                                          vertical: verticalPadding),
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      elevation: 3,
+                                    ),
+                                    onPressed: () {
+                                      if (!canMarkRead()) return;
+                                      // Use the sheet's listed versions, including
+                                      // offscreen rows, even if a newer observation
+                                      // has arrived and the sheet has yet to rebuild.
+                                      final snapshot = messages
+                                          .whereType<Message>()
+                                          .toList();
+                                      unread.acknowledgeRendered(
+                                          room, snapshot);
+                                    },
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.mark_chat_read_outlined,
+                                            size: iconSize),
+                                        SizedBox(width: iconGap),
+                                        Flexible(child: Text(readLabel)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      });
                     },
                   ),
                 ),

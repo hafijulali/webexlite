@@ -54,6 +54,10 @@ void main() {
   late List<MethodCall> calls;
   late DateTime lower;
 
+  Iterable<Object?> diagnostics() => calls
+      .where((call) => call.method == 'diagnostic')
+      .map((call) => call.arguments);
+
   void publish(String? raw) {
     FlutterSecureStorage.setMockInitialValues({
       if (raw != null) _leaseKey: raw,
@@ -89,7 +93,7 @@ void main() {
         'start' => start,
         'checkpoint' || 'defer' || 'valid' => true,
         'post' => 'posted',
-        'finish' => null,
+        'finish' || 'diagnostic' => null,
         _ => throw StateError('Unexpected worker call'),
       };
     });
@@ -145,8 +149,59 @@ void main() {
       'since': upper.millisecondsSinceEpoch,
       'cursor': null,
     });
+    expect(diagnostics(), [
+      'api_start endpoint=rooms',
+      matches(r'^api_result endpoint=rooms status=200 duration_ms=[0-9]+$'),
+      'api_start endpoint=messages',
+      matches(r'^api_result endpoint=messages status=200 duration_ms=[0-9]+$'),
+      'scan=completed',
+    ]);
     expect(calls.last.method, 'finish');
     expect(http.closed, isTrue);
+  });
+
+  test('a refused checkpoint after a request reports an incomplete scan',
+      () async {
+    var checkpoints = 0;
+    final http = _SyntheticHttp((_) => _page([
+          {'id': room, 'title': 'Synthetic room', 'type': 'group'},
+        ]));
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'start' => start,
+        'valid' => true,
+        'checkpoint' => ++checkpoints == 1,
+        'diagnostic' || 'finish' => null,
+        _ => throw StateError('Unexpected worker call'),
+      };
+    });
+
+    await runMessageAlertWorker(adapter: http);
+
+    expect(http.requests, hasLength(1));
+    expect(diagnostics(), [
+      'api_start endpoint=rooms',
+      matches(r'^api_result endpoint=rooms status=200 duration_ms=[0-9]+$'),
+      'scan=incomplete',
+    ]);
+  });
+
+  test('transport failure records a category without the original error',
+      () async {
+    final http = _SyntheticHttp((options) => throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.connectionTimeout,
+          message: 'Private fixture error',
+        ));
+
+    await runMessageAlertWorker(adapter: http);
+
+    expect(diagnostics(), [
+      'api_start endpoint=rooms',
+      matches(r'^api_result endpoint=rooms status=timeout duration_ms=[0-9]+$'),
+    ]);
+    expect(calls.last.arguments, isFalse);
   });
 
   test('off-origin continuation is rejected before a second request', () async {
@@ -196,6 +251,11 @@ void main() {
       } else {
         expect(deferrals, isEmpty);
       }
+      expect(
+          diagnostics(),
+          contains(matches(
+            '^api_result endpoint=rooms status=$status duration_ms=[0-9]+\$',
+          )));
       expect(calls.last.method, 'finish');
       expect(http.closed, isTrue);
     });
@@ -204,6 +264,7 @@ void main() {
   for (final invalid in [
     'ineligible',
     'deferred',
+    'cadence',
     'missing',
     'malformed',
     'foreign'
@@ -214,6 +275,8 @@ void main() {
           start = null;
         case 'deferred':
           start!['defer'] = DateTime.utc(2099).millisecondsSinceEpoch;
+        case 'cadence':
+          start!['lastCompleted'] = DateTime.now().millisecondsSinceEpoch;
         case 'missing':
           publish(null);
         case 'malformed':
@@ -226,7 +289,31 @@ void main() {
       await runMessageAlertWorker(adapter: http);
 
       expect(http.requests, isEmpty);
-      expect(calls.map((call) => call.method), ['start', 'finish']);
+      expect(
+          calls
+              .where((call) => call.method != 'diagnostic')
+              .map((call) => call.method),
+          ['start', 'finish']);
+      expect(
+          diagnostics().where((record) => record.toString().startsWith('api_')),
+          isEmpty);
+      if (invalid == 'cadence') {
+        expect(diagnostics(), contains('skip=poll_interval'));
+        expect(calls.last.arguments, isTrue);
+      }
     });
   }
+
+  test('a pending cursor resumes without waiting for the next cadence band',
+      () async {
+    final now = DateTime.now();
+    start!['lastCompleted'] = now.millisecondsSinceEpoch;
+    start!['cursor'] = jsonEncode({'upper': now.millisecondsSinceEpoch});
+    final http = _SyntheticHttp((_) => _page([]));
+
+    await runMessageAlertWorker(adapter: http);
+
+    expect(http.requests, hasLength(1));
+    expect(diagnostics(), contains('scan=completed'));
+  });
 }

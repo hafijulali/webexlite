@@ -65,6 +65,7 @@ class _Port implements MessageAlertPort {
     since: _now.subtract(const Duration(minutes: 5)).millisecondsSinceEpoch,
     cursor: null as String?,
     deferUntil: 0,
+    lastCompleted: 0,
   );
 
   @override
@@ -88,7 +89,13 @@ class _Port implements MessageAlertPort {
   @override
   Future<bool> checkpoint({required int since, required String? cursor}) async {
     if (!current) return false;
-    state = (scope: state.scope, since: since, cursor: cursor, deferUntil: 0);
+    state = (
+      scope: state.scope,
+      since: since,
+      cursor: cursor,
+      deferUntil: 0,
+      lastCompleted: state.lastCompleted,
+    );
     return true;
   }
 
@@ -110,7 +117,7 @@ class _Port implements MessageAlertPort {
   @override
   Future<void> finish(MessageAlertResult result) async {}
 
-  Future<void> scan(_Reader reader) async => scanMessageAlerts(
+  Future<bool> scan(_Reader reader) async => scanMessageAlerts(
         reader,
         (await readLease(state))!,
         state,

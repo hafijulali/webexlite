@@ -379,12 +379,118 @@ void main() {
       expect(unread.unreadMessages('r').map((message) => message.id),
           [unreadMessage(3).id]);
 
-      await tester.tap(find.byTooltip('Mark as read'));
+      await tester.tap(find.descendant(
+          of: find.widgetWithText(ListTile, 'Message 3'),
+          matching: find.byTooltip('Mark as read')));
       await tester.pumpAndSettle();
       expect(find.byType(BottomSheet), findsOneWidget);
       expect(find.text('No unread messages'), findsOneWidget);
       expect(unread.hasUnread('r'), isFalse);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'bulk unread overlay scrolls over the list and reads its snapshot at width $width',
+        (tester) async {
+      tester.view.physicalSize = Size(width, 800);
+      tester.view.devicePixelRatio = 1;
+      final bottomInset = width < 600 ? 34.0 : 0.0;
+      tester.view.padding = FakeViewPadding(bottom: bottomInset);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.runAsync(() async {
+        api.messages = [unreadMessage(1, room: 'elsewhere')];
+        await unread.observeRooms([unreadRoom(1, id: 'elsewhere')]);
+        api.messages = [unreadMessage(2, room: 'elsewhere')];
+        await unread.observeRooms([unreadRoom(2, id: 'elsewhere')]);
+        api.messages = [
+          for (var minute = 18; minute >= 2; minute--) unreadMessage(minute),
+        ];
+        await unread.observeRooms([unreadRoom(18)]);
+      });
+      api.response = () async => throw StateError('offline');
+      await conversation(tester);
+      await tester.pumpAndSettle();
+      if (width < 600) {
+        await tester.tap(find.byTooltip('Conversation options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Unread messages'));
+      } else {
+        await tester.tap(find.byTooltip('Unread messages'));
+      }
+      await tester.pumpAndSettle();
+
+      // Exercise scaling in the sheet independently of the existing popup menu.
+      tester.platformDispatcher.textScaleFactorTestValue =
+          width < 600 ? 2.0 : 1.0;
+      await tester.pumpAndSettle();
+      final sheet = find.byType(BottomSheet);
+      final bulk = find.descendant(
+          of: sheet,
+          matching: find.widgetWithText(FilledButton, 'Mark as read'));
+      final list = find.descendant(of: sheet, matching: find.byType(ListView));
+      final scrollable =
+          find.descendant(of: list, matching: find.byType(Scrollable));
+      final position = tester.state<ScrollableState>(scrollable).position;
+      final buttonRect = tester.getRect(bulk);
+      final lastRow = find.widgetWithText(ListTile, 'Message 18');
+      expect(lastRow, findsNothing);
+      expect(buttonRect.center.dx, tester.getRect(sheet).center.dx);
+      expect(buttonRect.bottom, closeTo(800 - bottomInset - 16, 1));
+      expect(buttonRect.height, greaterThanOrEqualTo(48));
+      expect(buttonRect.overlaps(tester.getRect(list)), isTrue);
+      final semantics = tester.ensureSemantics();
+      try {
+        final action = find.bySemanticsLabel('Mark as read').hitTestable();
+        expect(action, findsOneWidget);
+        expect(
+            tester
+                .getSemantics(action)
+                .getSemanticsData()
+                .hasAction(ui.SemanticsAction.tap),
+            isTrue);
+      } finally {
+        semantics.dispose();
+      }
+
+      await tester.drag(list, const Offset(0, -180));
+      await tester.pumpAndSettle();
+      expect(position.pixels, greaterThan(0));
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(bulk), buttonRect);
+      expect(tester.getRect(lastRow).bottom, closeTo(buttonRect.top - 12, 1));
+      final lastAction = find.descendant(
+          of: lastRow, matching: find.byTooltip('Mark as read'));
+      expect(lastAction.hitTestable(), findsOneWidget);
+
+      // Verify new versions while this frame still shows the older snapshot.
+      final edited = Message.fromJson({
+        ...unreadMessage(3).toJson(),
+        'updated': unreadMessage(19).created!.toIso8601String(),
+        'text': 'Edited preview',
+      });
+      await tester.runAsync(() async {
+        api.response = null;
+        api.messages = [unreadMessage(20), edited];
+        await unread.observeRooms([unreadRoom(20)]);
+      });
+      await tester.tap(bulk);
+      await tester.pumpAndSettle();
+      expect(unread.unreadMessages('r').map((message) => message.text),
+          ['Edited preview', 'Message 20']);
+      expect(unread.hasUnread('elsewhere'), isTrue);
+      expect(lastRow, findsNothing);
+
+      await tester.tap(bulk);
+      await tester.pumpAndSettle();
+      expect(find.text('No unread messages'), findsOneWidget);
+      expect(bulk, findsNothing);
+      expect(unread.hasUnread('r'), isFalse);
+      expect(unread.hasUnread('elsewhere'), isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
