@@ -421,17 +421,50 @@ fi
         lessThan(github.indexOf('Upload executable packages')));
     expect(github, contains("app_version != '0.2.10'"));
     expect(github, contains("app_version != '0.2.12'"));
-    final gitlab = File('.gitlab-ci.yml').readAsStringSync();
-    expect(gitlab, isNot(contains(r'$ENV')));
     expect(github, contains("branches: [next]\n    tags: ['v*']"));
-    expect(gitlab, contains(r'$CI_COMMIT_BRANCH == "next"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.10"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.12"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.13"'));
-    expect(gitlab, contains('flutter test --no-pub'));
+  });
+
+  test('GitLab Pages builds audited public config only on version tag pushes',
+      () {
+    final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(
         gitlab,
-        isNot(matches(RegExp(r'^\s*(pages|artifacts|release|include|trigger):',
+        contains(
+            r'$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "next"'));
+    expect(
+        gitlab,
+        contains(
+            r"""if: &version_tag_push '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'"""));
+    expect(gitlab, contains('flutter test --no-pub'));
+    final pages = gitlab.split('\npublish-pages:\n').last;
+    expect(
+        pages,
+        contains('stage: deploy\n  rules:\n    - if: *version_tag_push\n'
+            '    - if: *pages_release_rebuild\n  pages: true'));
+    expect(
+        gitlab,
+        contains(
+            r'$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "next" && $PAGES_RELEASE == "v0.2.13"'));
+    expect(pages, contains(r'git archive "$release_commit"'));
+    expect(r'$ENV'.allMatches(gitlab), hasLength(1));
+    expect(pages, contains(r'echo "$ENV" > .env'));
+    expect(
+        pages,
+        contains(r'python3 "$config_tool" write "$expected_config"'
+            '\n'
+            r'      if ! cmp -s "$expected_config" .env; then'));
+    expect(pages, contains('flutter pub get --enforce-lockfile'));
+    expect(
+        pages,
+        contains(
+            r'flutter build web --no-pub --wasm -O4 --release --base-href "/${CI_PROJECT_NAME}/" --output "$CI_PROJECT_DIR/public"'));
+    expect(
+        pages,
+        endsWith(r'    - python3 "$config_tool" audit "$CI_PROJECT_DIR/public"'
+            '\n'));
+    expect(
+        gitlab,
+        isNot(matches(RegExp(r'^\s*(artifacts|release|include|trigger):',
             multiLine: true))));
   });
 
