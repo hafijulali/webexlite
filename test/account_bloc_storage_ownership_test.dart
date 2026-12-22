@@ -6,11 +6,11 @@ import 'dart:io';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:dio/dio.dart';
-import 'package:packer/network/apiclient.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/services/message_history_pages.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/bloc/messages_event.dart';
@@ -24,12 +24,25 @@ import 'package:webexlite/screens/calls_page/bloc/calls_event.dart';
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_event.dart';
 
-class _Api extends Fake implements WebexApis {
-  late final DioApiClient _client = _SearchClient(this);
-  @override
-  DioApiClient get apiClient => _client;
+class _Api extends Fake implements WebexApis, WebexSearchReader {
   Completer<Map<String, dynamic>>? response;
   final requested = Completer<void>();
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken}) async {
+    if (!requested.isCompleted) requested.complete();
+    final data = await response?.future;
+    final rows = (data?['items'] as List?)?.cast<Map<String, dynamic>>() ??
+        const <Map<String, dynamic>>[];
+    return (
+      rows: resource == 'rooms' ? rows : <Map<String, dynamic>>[],
+      next: null
+    );
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) {
     if (const {
@@ -45,28 +58,6 @@ class _Api extends Fake implements WebexApis {
           Future.value(<String, dynamic>{'items': <dynamic>[]});
     }
     return super.noSuchMethod(invocation);
-  }
-}
-
-class _SearchClient extends Fake implements DioApiClient {
-  _SearchClient(this.api);
-  final _Api api;
-  @override
-  BaseOptions get options => BaseOptions(baseUrl: 'https://webexapis.com/v1');
-  @override
-  Future<Response<dynamic>> get(
-    String url, {
-    Map<String, String>? headers,
-    Object? data,
-    Map<String, dynamic>? queryParams,
-    Options? options,
-  }) async {
-    if (!api.requested.isCompleted) api.requested.complete();
-    return Response(
-        requestOptions: RequestOptions(),
-        data: api.response == null
-            ? {'items': <dynamic>[]}
-            : await api.response!.future);
   }
 }
 
@@ -236,9 +227,19 @@ void main() {
       final api = _Api()..response = Completer<Map<String, dynamic>>();
       final bloc = create(api);
       blocs.add(bloc);
-      final done = observer.done(bloc, event);
-      bloc.add(event);
+      var request = event;
+      if (event is PerformSearch) {
+        final localDone = observer.done(bloc, event);
+        bloc.add(event);
+        await localDone.timeout(const Duration(seconds: 3));
+        expect(api.requested.isCompleted, isFalse);
+        request = const LoadMoreSearchResults();
+      }
+      final originalCache = a[name]!.toMap();
+      final done = observer.done(bloc, request);
+      bloc.add(request);
       await api.requested.future.timeout(const Duration(seconds: 3));
+      final inFlightState = bloc.state;
       bind(b);
       ++app.currentAccountGeneration;
       api.response!.complete({
@@ -250,7 +251,8 @@ void main() {
       });
       await done.timeout(const Duration(seconds: 3));
       expect(b[name]!.isEmpty, isTrue);
-      expect(a[name]!.isEmpty, isTrue);
+      expect(a[name]!.toMap(), originalCache);
+      if (event is PerformSearch) expect(bloc.state, same(inFlightState));
     });
   }
 

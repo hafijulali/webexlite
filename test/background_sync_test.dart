@@ -121,6 +121,12 @@ class _InboxCache extends Fake implements Box<dynamic> {
   @override
   dynamic get(dynamic key, {dynamic defaultValue}) =>
       key == 'rooms' ? rows : defaultValue;
+
+  @override
+  Iterable<dynamic> get values => rows;
+
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => const Stream.empty();
 }
 
 void main() {
@@ -131,12 +137,15 @@ void main() {
 void _appShellTests() {
   for (final (cachedRows, label) in [
     (null, 'the loading indicator'),
-    (<Map<String, dynamic>>[], 'No spaces yet'),
+    (<Map<String, dynamic>>[], 'No favorites yet'),
     ([unreadRoom(1, title: 'Cached inbox row').toJson()], 'Cached inbox row'),
   ]) {
     testWidgets('paints $label before startup reaches Webex', (tester) async {
       final oldRooms = app.roomsDatabase;
+      final oldFavorites = app.favoritesDatabase;
       app.roomsDatabase = cachedRows == null ? null : _InboxCache(cachedRows);
+      app.favoritesDatabase =
+          cachedRows == null ? null : _InboxCache(cachedRows);
       app.currentPageIndex = 0;
       app.maxItems = 20;
       final api = _Api()..roomsResponse = Completer();
@@ -149,6 +158,7 @@ void _appShellTests() {
         watching = false;
         app.messageNotifications.endSession();
         app.roomsDatabase = oldRooms;
+        app.favoritesDatabase = oldFavorites;
         if (!api.roomsResponse!.isCompleted) {
           api.roomsResponse!.complete({'items': []});
         }

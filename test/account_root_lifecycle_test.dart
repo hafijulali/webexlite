@@ -396,16 +396,16 @@ void main() {
     expect(find.byType(AccountsPage), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Sign Out'), 400,
+    await tester.scrollUntilVisible(find.text('Sign out'), 400,
         scrollable: find.byType(Scrollable).first);
     await tester.ensureVisible(find.ancestor(
-        of: find.text('Sign Out'), matching: find.byType(ListTile)));
+        of: find.text('Sign out'), matching: find.byType(ListTile)));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Sign Out'));
+    await tester.tap(find.text('Sign out'));
     await tester.pumpAndSettle();
     expect(find.textContaining('wipe all'), findsNothing);
     await tester.tap(find.descendant(
-        of: find.byType(AlertDialog), matching: find.text('Sign Out')));
+        of: find.byType(AlertDialog), matching: find.text('Sign out')));
     await tester.pumpAndSettle();
     expect(accounts.signouts, [uid]);
     expect(settings.clears, 0);
@@ -423,13 +423,13 @@ void main() {
     await tester.pumpWidget(mount());
     await tester.tap(find.text('Open settings'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Sign Out'), 400,
+    await tester.scrollUntilVisible(find.text('Sign out'), 400,
         scrollable: find.byType(Scrollable).first);
-    await tester.tap(find.text('Sign Out'));
+    await tester.tap(find.text('Sign out'));
     await tester.pumpAndSettle();
     expect(find.textContaining('wipe all'), findsNothing);
     await tester.tap(find.descendant(
-        of: find.byType(AlertDialog), matching: find.text('Sign Out')));
+        of: find.byType(AlertDialog), matching: find.text('Sign out')));
     await tester.pumpAndSettle();
     expect(accounts.signouts, [uid]);
     expect(settings.clears, 0);
@@ -450,12 +450,12 @@ void main() {
       await tester.tap(find.text('Open settings'));
       await tester.pumpAndSettle();
       if (signOut) {
-        await tester.scrollUntilVisible(find.text('Sign Out'), 400,
+        await tester.scrollUntilVisible(find.text('Sign out'), 400,
             scrollable: find.byType(Scrollable).first);
-        await tester.tap(find.text('Sign Out'));
+        await tester.tap(find.text('Sign out'));
         await tester.pumpAndSettle();
         await tester.tap(find.descendant(
-            of: find.byType(AlertDialog), matching: find.text('Sign Out')));
+            of: find.byType(AlertDialog), matching: find.text('Sign out')));
       } else {
         await tester.tap(find.text('Accounts'));
         await tester.pumpAndSettle();

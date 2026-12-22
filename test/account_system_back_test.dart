@@ -186,6 +186,8 @@ void main() {
   testWidgets('mobile conversation system Back restores inbox before root exit',
       (tester) async {
     await mount(tester, width: 390);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(ValueKey('room-${fixture.roomId}')));
     await tester.pumpAndSettle();
     expect(find.byType(MessagesPage), findsOneWidget);

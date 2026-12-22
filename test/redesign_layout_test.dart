@@ -360,6 +360,13 @@ void main() {
     await tester.pump();
   }
 
+  Future<void> showAllRooms(WidgetTester tester) async {
+    final all = find.widgetWithText(ChoiceChip, 'All');
+    await tester.ensureVisible(all);
+    await tester.tap(all);
+    await tester.pumpAndSettle();
+  }
+
   for (final width in [390.0, 1129.0]) {
     testWidgets('static AI destination and tab navigation at width $width',
         (tester) async {
@@ -856,6 +863,7 @@ void main() {
         });
         await tester.runAsync(() => ChatSections.capture().create('Tech'));
         await mount(tester, 390);
+        await showAllRooms(tester);
         await tester.longPress(find.byKey(const ValueKey('room-room-a')));
         await tester.pumpAndSettle();
         if (stage == 'dialog') {
@@ -915,6 +923,7 @@ void main() {
   testWidgets('desktop has navigation rail, real inbox and conversation pane',
       (tester) async {
     await mount(tester, 1440);
+    await showAllRooms(tester);
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.text('Actual engineering space'), findsOneWidget);
     expect(find.text('Select a conversation'), findsOneWidget);
@@ -932,6 +941,7 @@ void main() {
   testWidgets('desktop Back deselects the chat and preserves inbox search',
       (tester) async {
     await mount(tester, 1440);
+    await showAllRooms(tester);
     await tester.enterText(find.byType(TextField).first, 'engineering');
     await tester.tap(find.byKey(const ValueKey('room-room-a')));
     await tester.pumpAndSettle();
@@ -961,6 +971,7 @@ void main() {
     await mount(tester, 1280);
     tester.view.physicalSize = const Size(1280, 800);
     await tester.pump();
+    await showAllRooms(tester);
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
     expect(find.text('Actual engineering space'), findsOneWidget);
@@ -1425,6 +1436,7 @@ void main() {
   testWidgets('mobile chat hides navigation and Back restores inbox search',
       (tester) async {
     await mount(tester, 390);
+    await showAllRooms(tester);
     await tester.enterText(find.byType(TextField).first, 'engineering');
     await tester.tap(find.byKey(const ValueKey('room-room-a')));
     await tester.pumpAndSettle();
@@ -1444,6 +1456,7 @@ void main() {
       'mobile to desktop transition keeps one conversation and one load',
       (tester) async {
     await mount(tester, 390);
+    await showAllRooms(tester);
     await tester.tap(find.byKey(const ValueKey('room-room-a')));
     await tester.pumpAndSettle();
     tester.view.physicalSize = const Size(1440, 900);

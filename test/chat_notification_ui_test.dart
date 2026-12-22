@@ -100,7 +100,7 @@ void main() {
         findsNothing);
     expect(find.byKey(const ValueKey('chat-notifications-global')),
         findsOneWidget);
-    expect(find.text('App Theme'), findsOneWidget);
+    expect(find.text('App theme'), findsOneWidget);
     expect((app.settingsDatabase! as _SettingsBox).reads,
         isNot(contains('MessageOverlay')));
     expect(tester.takeException(), isNull);
@@ -114,7 +114,7 @@ void main() {
 
     expect(find.text('Show subtitle in list items'), findsNothing);
     expect(find.byIcon(Icons.subtitles_outlined), findsNothing);
-    expect(find.text('App Theme'), findsOneWidget);
+    expect(find.text('App theme'), findsOneWidget);
     expect(find.byKey(const ValueKey('chat-notifications-global')),
         findsOneWidget);
     expect((app.settingsDatabase! as _SettingsBox).reads,
@@ -147,8 +147,8 @@ void main() {
     expect(tester.widget<SwitchListTile>(debugSwitch).onChanged, isNotNull);
     expect(tester.getBottomLeft(heading).dy,
         lessThan(tester.getTopLeft(debugSwitch).dy));
-    expect(tester.getTopLeft(viewLogs).dy,
-        tester.getBottomLeft(debugSwitch).dy + 16);
+    expect(
+        tester.getTopLeft(viewLogs).dy, tester.getBottomLeft(debugSwitch).dy);
     expect(tester.takeException(), isNull);
   });
 
