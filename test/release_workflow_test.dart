@@ -455,6 +455,42 @@ fi
     expect(Directory('${fixture.path}/dist').listSync(), hasLength(3));
   });
 
+  test('Android audit pins a compatible verifier and the historical signer',
+      () async {
+    const historical =
+        'e3609a9b8a85b6ae17a605e2d182f9dabf24b71bfbf9155863aa93ebcfdc6fcd';
+    put('dist/fixture.apk');
+    put('bin/python3', '#!/bin/sh\nexit 0\n'); // Tested by the Python suite.
+    put('sdk/build-tools/36.0.0/apksigner', r'''#!/bin/sh
+printf 'Signer #1 certificate SHA-256 digest: %s\n' "$CERTIFICATE"
+exit "$VERIFY_STATUS"
+''');
+    put('sdk/build-tools/37.0.0/apksigner', '''#!/bin/sh
+printf 'V2 Signer: certificate SHA-256 digest: %s\n' '$historical'
+''');
+    final chmod = await Process.run('chmod', [
+      '+x',
+      '${fixture.path}/bin/python3',
+      '${fixture.path}/sdk/build-tools/36.0.0/apksigner',
+      '${fixture.path}/sdk/build-tools/37.0.0/apksigner',
+    ]);
+    expect(chmod.exitCode, 0);
+    for (final (certificate, verifyStatus, allowed) in [
+      (historical, '0', true),
+      ('different-certificate', '0', false),
+      (historical, '1', false),
+    ]) {
+      final result =
+          await runStep('Verify public package configuration', environment: {
+        'ANDROID_HOME': '${fixture.path}/sdk',
+        'PATH': '${fixture.path}/bin:${Platform.environment['PATH']}',
+        'CERTIFICATE': certificate,
+        'VERIFY_STATUS': verifyStatus,
+      });
+      expect(result.exitCode, allowed ? 0 : isNot(0));
+    }
+  });
+
   test('missing Android output fails instead of publishing partial assets',
       () async {
     put('build/app/outputs/flutter-apk/app-arm64-v8a-release.apk');

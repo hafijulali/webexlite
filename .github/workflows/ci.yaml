@@ -235,8 +235,10 @@ jobs:
       - name: Verify public package configuration
         run: |
           python3 tool/public_build_config.py audit-android dist/*
-          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
-          [[ -x "$apksigner" ]] || { echo 'Android apksigner is required'; exit 1; }
+          # Build-tools 37 reports certificates per signature scheme. The
+          # verifier below expects the single signer report from 36.0.0.
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          [[ -x "$apksigner" ]] || { echo 'Android apksigner 36.0.0 is required'; exit 1; }
           for apk in dist/*.apk; do
             signer=$("$apksigner" verify --print-certs "$apk" | awk '/^Signer #[0-9]+ certificate SHA-256 digest: /{print $NF}')
             [[ "$signer" == e3609a9b8a85b6ae17a605e2d182f9dabf24b71bfbf9155863aa93ebcfdc6fcd ]] || { echo 'APK signer differs from v0.2.9'; exit 1; }
