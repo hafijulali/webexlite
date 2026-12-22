@@ -374,7 +374,7 @@ esac
     final output = flagValue(calls().single, '--output');
     final bundled = File('${resolve(output).path}/assets/.env');
     expect(await bundled.readAsString(),
-        'CLIENT_ID=synthetic-public-client\n\nCLIENT_SECRET=\n');
+        'CLIENT_ID=synthetic-public-client\nCLIENT_SECRET=\n');
     expect(await source.readAsBytes(), orderedEquals(before));
   });
 
