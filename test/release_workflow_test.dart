@@ -161,10 +161,14 @@ void main() {
       File('${fixture.path}/outputs').deleteSync();
     }
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
-    for (final job in ['setup', 'build']) {
-      expect(
-          workflow, contains('  $job:\n    if: \${{ !github.event.deleted }}'));
-    }
+    expect(
+        workflow, contains('  setup:\n    if: \${{ !github.event.deleted }}'));
+    final buildGate = workflow
+        .split('\n  build:\n')
+        .last
+        .split('\n')
+        .firstWhere((line) => line.trimLeft().startsWith('if:'));
+    expect(buildGate.trim(), r'if: ${{ false }}');
   });
 
   test('version tags and first pushes release but untrusted events do not',
@@ -414,8 +418,14 @@ fi
         lessThan(github.indexOf('Upload executable packages')));
     final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(gitlab, isNot(contains(r'$ENV')));
-    expect(gitlab, contains('public_build_config.py require-signin'));
-    expect(gitlab, contains('public_build_config.py audit public'));
+    expect(github, contains("branches: [next]\n    tags: ['v0.2.10']"));
+    expect(gitlab, contains(r'$CI_COMMIT_BRANCH == "next"'));
+    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.10"'));
+    expect(gitlab, contains('flutter test --no-pub'));
+    expect(
+        gitlab,
+        isNot(matches(RegExp(r'^\s*(pages|artifacts|release|include|trigger):',
+            multiLine: true))));
   });
 
   test('Android assets have real generic filenames and matching contents',

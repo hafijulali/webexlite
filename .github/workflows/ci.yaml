@@ -1,10 +1,9 @@
-name: Build and release Flutter app
+name: Verify WebexLite source
 
 on:
   push:
-    branches: [next, master]
-    tags: ['v*']
-  workflow_dispatch:
+    branches: [next]
+    tags: ['v0.2.10']
 
 permissions:
   contents: read
@@ -31,6 +30,7 @@ jobs:
         with:
           # Compare against the pre-push commit, including multi-commit pushes.
           fetch-depth: 0
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -80,11 +80,13 @@ jobs:
       - name: Test
         run: |
           cp .env.example .env
-          flutter pub get
+          python3 -B tool/public_build_config_test.py
+          flutter pub get --enforce-lockfile
           flutter test --no-pub
 
   build:
-    if: ${{ !github.event.deleted }}
+    # This release publishes source refs only. Keep the package matrix closed.
+    if: ${{ false }}
     name: Build ${{ matrix.platform }}
     needs: setup
     runs-on: ${{ matrix.os }}

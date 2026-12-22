@@ -308,6 +308,10 @@ libraries and assets, not just the executable. iOS ships an unsigned `.app`
 archive requiring signing/provisioning, not an installable IPA; macOS builds
 are not Developer ID signed or notarized.
 
+The `next` branch and `v0.2.10` tag run source verification only on GitHub
+and GitLab. The package matrix is disabled and GitLab has no Pages job for
+these refs. Existing downloads and the hosted site are outside these jobs.
+
 Android requires repository secrets `KEY` (base64 keystore) and `PROP`
 (`android/key.properties`) for signing. Public GitHub packages and GitLab
 Pages use only the optional `WEBEXLITE_PUBLIC_CLIENT_ID` variable. Their

@@ -1,38 +1,18 @@
 workflow:
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "next" || $CI_COMMIT_TAG == "v0.2.10")'
+    - when: never
 
-image: ghcr.io/cirruslabs/flutter:latest
-
-variables:
-  FLUTTER_CHANNEL: "stable"
-
-cache:
-  key: ${CI_COMMIT_REF_SLUG}
-  paths:
-    - .pub-cache/
-    - build/
-
-stages:
-  - build
-  - deploy
-
-before_script:
-  - python3 -B tool/public_build_config_test.py
-  - python3 tool/public_build_config.py require-signin
-  - python3 tool/public_build_config.py write .env
-  - flutter clean
-  - flutter pub get
-  - flutter pub upgrade
-
-pages:
-  stage: build
+verify-source:
+  image: ghcr.io/cirruslabs/flutter@sha256:217a3d81b124f3fab82b24633bf66b256cc74528b894e7f17103f70150232077
   script:
-    - flutter build web --wasm -O4 --release --base-href /${CI_PROJECT_NAME}/
-    - cp -r build/web public
-    - python3 tool/public_build_config.py audit public
-  artifacts:
-    untracked: false
-    when: on_success
-    paths:
-      - public
+    - |
+      sdk_dir=$(mktemp -d)
+      sdk_archive="$sdk_dir/flutter.tar.xz"
+      curl --fail --silent --show-error --location --output "$sdk_archive" https://storage.googleapis.com/flutter_infra_release/flutter/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+      printf '%s  %s\n' 4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678 "$sdk_archive" | sha256sum -c -
+      tar --no-same-owner -xJf "$sdk_archive" -C "$sdk_dir"
+      export PATH="$sdk_dir/flutter/bin:$PATH"
+    - cp .env.example .env
+    - flutter pub get --enforce-lockfile
+    - flutter test --no-pub
