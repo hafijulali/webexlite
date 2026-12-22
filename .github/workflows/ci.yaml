@@ -1,4 +1,4 @@
-name: Verify WebexLite source and release Android
+name: Build and release WebexLite
 
 on:
   push:
@@ -6,17 +6,16 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
-      desktop_candidates:
-        description: Build audited desktop archives without publishing a release
-        type: boolean
-        default: false
-      parity_candidates:
-        description: Build unsigned iOS and web preview archives without publishing
-        type: boolean
-        default: false
+      artifact_run:
+        description: Publish missing assets from a successful run without rebuilding
+        type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
 
 env:
   FLUTTER_VERSION: '3.50.1'
@@ -26,67 +25,17 @@ defaults:
     shell: bash
 
 jobs:
-  setup:
-    if: ${{ !github.event.deleted }}
-    name: Test and read metadata
+  test:
+    if: ${{ !github.event.deleted && !inputs.artifact_run }}
     runs-on: ubuntu-latest
-    outputs:
-      app_name: ${{ steps.metadata.outputs.app_name }}
-      app_version: ${{ steps.metadata.outputs.app_version }}
-      app_full_version: ${{ steps.metadata.outputs.app_full_version }}
-      release_requested: ${{ steps.release.outputs.release_requested }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # Compare against the pre-push commit, including multi-commit pushes.
-          fetch-depth: 0
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
           cache: true
-
-      - name: Read release metadata
-        id: metadata
-        run: |
-          APP_NAME=$(awk '/^name:/{print $2; exit}' pubspec.yaml)
-          APP_FULL_VERSION=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
-          APP_VERSION=$APP_FULL_VERSION
-          APP_VERSION=${APP_VERSION%%+*}
-          [[ "$APP_NAME" =~ ^[a-z][a-z0-9_]*$ ]] || { echo 'Invalid app name'; exit 1; }
-          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid app version'; exit 1; }
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$APP_VERSION" ]]; then
-            echo 'Version tag does not match pubspec.yaml'; exit 1
-          fi
-          printf 'app_name=%s\napp_version=%s\napp_full_version=%s\n' "$APP_NAME" "$APP_VERSION" "$APP_FULL_VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Decide whether to release
-        id: release
-        env:
-          PREVIOUS_SHA: ${{ github.event.before }}
-          EVENT_DELETED: ${{ github.event.deleted }}
-        run: |
-          release_requested=false
-          if [[ "$EVENT_DELETED" != true && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
-            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
-              release_requested=true
-            elif [[ "$GITHUB_REF_TYPE" == branch && ( "$GITHUB_REF_NAME" == next || "$GITHUB_REF_NAME" == master ) ]]; then
-              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || -z "$PREVIOUS_SHA" || "$PREVIOUS_SHA" =~ ^0+$ ]]; then
-                # Manual runs refresh this version without a code/version change.
-                release_requested=true
-              else
-                # Missing history/config is not proof of a version change.
-                git cat-file -e "$PREVIOUS_SHA^{commit}"
-                previous_version=$(git show "$PREVIOUS_SHA:pubspec.yaml" | awk '/^version:/{print $2; exit}')
-                [[ -n "$previous_version" ]] || { echo 'Cannot read the previous app version'; exit 1; }
-                current_version=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
-                [[ "$current_version" == "$previous_version" ]] || release_requested=true
-              fi
-            fi
-          fi
-          printf 'release_requested=%s\n' "$release_requested" >> "$GITHUB_OUTPUT"
-
       - name: Test
         run: |
           cp .env.example .env
@@ -94,110 +43,50 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter test --no-pub
 
-  build-checks:
-    name: Check ${{ matrix.platform }} build
-    needs: setup
-    if: ${{ !inputs.desktop_candidates && !inputs.parity_candidates && !github.event.deleted }}
+  build:
+    if: ${{ !github.event.deleted && !inputs.artifact_run }}
+    name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: android
-            os: ubuntu-latest
-          - platform: ios
-            os: macos-26-intel
-          - platform: macos
-            os: macos-26-intel
-          - platform: linux
-            os: ubuntu-latest
-          - platform: windows
-            os: windows-latest
-          - platform: web
-            os: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: subosito/flutter-action@v2
-        id: flutter
-        continue-on-error: ${{ runner.os == 'macOS' }}
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-      - name: Retry Apple runner Flutter setup
-        if: runner.os == 'macOS' && steps.flutter.outcome == 'failure'
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-      - uses: actions/setup-java@v4
-        if: matrix.platform == 'android'
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install Linux build-check dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libcurl4-openssl-dev libsecret-1-dev
-      - name: Build CI target
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          cp .env.example .env
-          flutter pub get --enforce-lockfile
-          case "$PLATFORM" in
-            android) flutter build apk --debug --no-pub ;;
-            ios) make build-ios BUILD_ARGS=--no-pub ;;
-            macos) FLUTTER_XCODE_CODE_SIGNING_ALLOWED=NO FLUTTER_XCODE_CODE_SIGNING_REQUIRED=NO make build-macos BUILD_ARGS=--no-pub ;;
-            linux) make build-linux BUILD_ARGS=--no-pub ;;
-            windows) flutter build windows --release --no-pub ;;
-            web) make build-web BUILD_ARGS=--no-pub ;;
-            *) exit 1 ;;
-          esac
-
-  build:
-    if: ${{ !github.event.deleted && needs.setup.outputs.release_requested == 'true' }}
-    name: Build ${{ matrix.platform }}
-    needs: setup
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
-    concurrency:
-      # Serialize same-platform refreshes, without coupling different platforms.
-      group: ${{ github.workflow }}-${{ needs.setup.outputs.app_version }}-${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}
-      cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(inputs.desktop_candidates && '[{"platform":"macos","os":"macos-26-intel"},{"platform":"linux","os":"ubuntu-latest"},{"platform":"windows","os":"windows-latest"}]'
-          || inputs.parity_candidates && '[{"platform":"ios","os":"macos-26-intel"},{"platform":"web","os":"ubuntu-latest"}]'
-          || '[{"platform":"android","os":"ubuntu-latest"}]') }}
+          - {platform: android, os: ubuntu-latest}
+          - {platform: ios, os: macos-26-intel}
+          - {platform: macos, os: macos-26-intel}
+          - {platform: linux, os: ubuntu-latest}
+          - {platform: windows, os: windows-latest}
+          - {platform: web, os: ubuntu-latest}
     env:
-      APP_NAME: ${{ needs.setup.outputs.app_name }}
-      APP_VERSION: ${{ needs.setup.outputs.app_version }}
-      APP_FULL_VERSION: ${{ needs.setup.outputs.app_full_version }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Read release metadata
+        id: metadata
+        run: |
+          APP_NAME=$(awk '/^name:/{print $2; exit}' pubspec.yaml)
+          APP_VERSION=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          APP_VERSION=${APP_VERSION%%+*}
+          [[ "$APP_NAME" =~ ^[a-z][a-z0-9_]*$ ]] || { echo 'Invalid app name'; exit 1; }
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid app version'; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$APP_VERSION" ]]; then
+            echo 'Version tag does not match pubspec.yaml'; exit 1
+          fi
+          printf 'APP_NAME=%s\nAPP_VERSION=%s\n' "$APP_NAME" "$APP_VERSION" >> "$GITHUB_ENV"
+
       - uses: subosito/flutter-action@v2
         id: flutter
         continue-on-error: ${{ runner.os == 'macOS' }}
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
           cache: true
       - name: Retry Apple runner Flutter setup
         if: runner.os == 'macOS' && steps.flutter.outcome == 'failure'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
           cache: true
 
       - name: Set up Java
@@ -213,24 +102,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libcurl4-openssl-dev libsecret-1-dev
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Configure public app environment
         env:
-          APP_ENV: ${{ secrets.ENV }}
-          PLATFORM: ${{ matrix.platform }}
+          APP_ENV: ${{ github.ref_type == 'tag' && secrets.ENV || '' }}
         run: |
           umask 077
-          if [[ "$PLATFORM" == web ]]; then
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            cp .env.example .env
+          elif [[ "$PLATFORM" == web ]]; then
             python3 tool/public_build_config.py write-pinned-web .env
           else
             python3 tool/public_build_config.py write-android .env
           fi
 
       - name: Configure Android signing
-        if: matrix.platform == 'android'
+        if: github.ref_type == 'tag' && matrix.platform == 'android'
         env:
           KEY: ${{ secrets.KEY }}
           PROP: ${{ secrets.PROP }}
@@ -245,11 +131,15 @@ jobs:
 
       - name: Build native or web release
         if: matrix.platform != 'windows'
-        env:
-          PLATFORM: ${{ matrix.platform }}
         run: |
           case "$PLATFORM" in
-            android) make build-apk BUILD_ARGS=--no-pub ;;
+            android)
+              if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                make build-apk BUILD_ARGS=--no-pub
+              else
+                flutter build apk --debug --no-pub
+              fi
+              ;;
             ios) make build-ios BUILD_ARGS=--no-pub ;;
             macos) FLUTTER_XCODE_CODE_SIGNING_ALLOWED=NO FLUTTER_XCODE_CODE_SIGNING_REQUIRED=NO make build-macos BUILD_ARGS=--no-pub ;;
             *) make "build-$PLATFORM" BUILD_ARGS=--no-pub ;;
@@ -262,7 +152,7 @@ jobs:
       # These are real asset filenames, not GitHub display labels. Keep runtime
       # libraries/data inside desktop archives so the extracted apps can run.
       - name: Package Android
-        if: matrix.platform == 'android'
+        if: github.ref_type == 'tag' && matrix.platform == 'android'
         run: |
           mkdir -p dist
           for pair in arm64-v8a:arm64 armeabi-v7a:armv7 x86_64:x64; do
@@ -272,15 +162,15 @@ jobs:
           done
 
       - name: Package iOS
-        if: matrix.platform == 'ios'
+        if: github.ref_type == 'tag' && matrix.platform == 'ios'
         run: |
           apps=(build/ios/iphoneos/*.app)
           [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected one iOS app bundle'; exit 1; }
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "dist/${APP_NAME}-${APP_VERSION}-ios-arm64.zip"
 
-      - name: Seal macOS archive with an ad hoc signature
-        if: matrix.platform == 'macos'
+      - name: Sign and package macOS
+        if: github.ref_type == 'tag' && matrix.platform == 'macos'
         run: |
           apps=(build/macos/Build/Products/Release/*.app)
           [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected one macOS app bundle'; exit 1; }
@@ -289,34 +179,21 @@ jobs:
           done
           codesign --force --sign - --entitlements macos/Runner/Release.entitlements "${apps[0]}"
           codesign --verify --deep --strict --all-architectures "${apps[0]}"
-
-      - name: Package macOS
-        if: matrix.platform == 'macos'
-        run: |
-          apps=(build/macos/Build/Products/Release/*.app)
-          [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected one macOS app bundle'; exit 1; }
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${apps[0]}/Contents/Info.plist")
           architectures=$(lipo -archs "${apps[0]}/Contents/MacOS/$executable")
-          if [[ " $architectures " == *' arm64 '* && " $architectures " == *' x86_64 '* ]]; then
-            cpu=universal
-          elif [[ "$architectures" == arm64 ]]; then
-            cpu=arm64
-          elif [[ "$architectures" == x86_64 ]]; then
-            cpu=x64
-          else
-            echo "Unexpected macOS architectures: $architectures"; exit 1
-          fi
+          [[ " $architectures " == *' arm64 '* && " $architectures " == *' x86_64 '* ]] ||
+            { echo "Expected a universal macOS app: $architectures"; exit 1; }
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "dist/${APP_NAME}-${APP_VERSION}-macos-${cpu}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "dist/$APP_NAME-$APP_VERSION-macos-universal.zip"
 
       - name: Package Linux
-        if: matrix.platform == 'linux'
+        if: github.ref_type == 'tag' && matrix.platform == 'linux'
         run: |
           mkdir -p dist
           tar -czf "dist/${APP_NAME}-${APP_VERSION}-linux-x64.tar.gz" -C build/linux/x64/release/bundle .
 
       - name: Package Windows
-        if: matrix.platform == 'windows'
+        if: github.ref_type == 'tag' && matrix.platform == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -324,7 +201,7 @@ jobs:
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/$env:APP_NAME-$env:APP_VERSION-windows-x64.zip"
 
       - name: Package Web
-        if: matrix.platform == 'web'
+        if: github.ref_type == 'tag' && matrix.platform == 'web'
         run: |
           bundles=(.artifacts/releases/web/*/bundle)
           [[ ${#bundles[@]} == 1 && -f "${bundles[0]}/index.html" ]] || { echo 'Expected one web bundle'; exit 1; }
@@ -333,7 +210,7 @@ jobs:
           (cd "${bundles[0]}" && zip -qr "$archive" .)
 
       - name: Verify public package configuration
-        if: matrix.platform == 'android'
+        if: github.ref_type == 'tag' && matrix.platform == 'android'
         run: |
           python3 tool/public_build_config.py audit-android dist/*
           # Build-tools 37 reports certificates per signature scheme. The
@@ -345,132 +222,38 @@ jobs:
             [[ "$signer" == e3609a9b8a85b6ae17a605e2d182f9dabf24b71bfbf9155863aa93ebcfdc6fcd ]] || { echo 'APK signer differs from v0.2.9'; exit 1; }
           done
 
-      - name: Verify desktop candidate package
-        if: inputs.desktop_candidates
-        env:
-          PLATFORM: ${{ matrix.platform }}
+      - name: Audit release assets
+        if: github.ref_type == 'tag'
         run: |
           case "$PLATFORM" in
-            macos) archive="$APP_NAME-$APP_VERSION-macos-universal.zip" ;;
-            linux) archive="$APP_NAME-$APP_VERSION-linux-x64.tar.gz" ;;
-            windows) archive="$APP_NAME-$APP_VERSION-windows-x64.zip" ;;
-            *) exit 1 ;;
-          esac
-          python3 tool/public_build_config.py audit-native "dist/$archive"
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          printf '%s\n' "$GITHUB_SHA" > "dist/$APP_NAME-$APP_VERSION-$PLATFORM-source.sha"
-
-      - name: Verify compatibility preview package
-        if: inputs.parity_candidates && !inputs.desktop_candidates
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          case "$PLATFORM" in
+            android) ;; # APKs were already checked above.
             ios)
-              app=(build/ios/iphoneos/*.app)
-              test ! -e "${app[0]}/embedded.mobileprovision"
-              if codesign -dv "${app[0]}" 2>/dev/null; then
-                echo 'Expected the historical unsigned iOS app.'; exit 1
+              apps=(build/ios/iphoneos/*.app)
+              [[ ! -e "${apps[0]}/embedded.mobileprovision" ]]
+              if codesign -dv "${apps[0]}" 2>/dev/null; then
+                echo 'Expected an unsigned iOS preview'; exit 1
               fi
-              python3 tool/public_build_config.py audit-native "dist/$APP_NAME-$APP_VERSION-ios-arm64.zip"
+              python3 tool/public_build_config.py audit-native dist/*.zip
               ;;
             web)
               export WEBEXLITE_PUBLIC_CLIENT_ID
               WEBEXLITE_PUBLIC_CLIENT_ID=$(awk -F= '/^CLIENT_ID=/{print $2; exit}' .env)
-              python3 tool/public_build_config.py audit "dist/$APP_NAME-$APP_VERSION-web-any.zip"
+              python3 tool/public_build_config.py audit dist/*.zip
               ;;
-            *) exit 1 ;;
+            *) python3 tool/public_build_config.py audit-native dist/* ;;
           esac
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           printf '%s\n' "$GITHUB_SHA" > "dist/$APP_NAME-$APP_VERSION-$PLATFORM-source.sha"
 
       - name: Upload executable packages
+        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
 
-      - name: Publish platform packages
-        if: matrix.platform == 'android' && !inputs.desktop_candidates && !inputs.parity_candidates && needs.setup.outputs.release_requested == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          tag="v$APP_VERSION"
-          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            branch_sha=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
-            if [[ "$branch_sha" != "$GITHUB_SHA" ]]; then
-              if [[ "$GITHUB_EVENT_NAME" != push ]]; then
-                echo 'Skipping stale manual refresh; the source branch has advanced.'
-                exit 0
-              fi
-              # A code-only push does not request a new automatic release, so
-              # let its version-bump ancestor finish releasing that exact version.
-              branch_relation=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$branch_sha" --jq '.status')
-              branch_version=$(gh api "repos/$GH_REPO/contents/pubspec.yaml?ref=$branch_sha" --header 'Accept: application/vnd.github.raw+json' | awk '/^version:/{print $2; exit}')
-              if [[ "$branch_relation" != ahead || "$branch_version" != "$APP_FULL_VERSION" ]]; then
-                echo 'Skipping superseded version or non-descendant branch build.'
-                exit 0
-              fi
-            fi
-          fi
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            # Another platform may create this release between view and create.
-            # Only tolerate create failure when that release now exists.
-            gh release create "$tag" --target "$GITHUB_SHA" \
-              --title "$APP_NAME $APP_VERSION" \
-              --notes '' \
-              || gh release view "$tag" >/dev/null
-          fi
-          # Keep existing tags fixed. Refresh only the same revision or a
-          # descendant, never an unrelated history or a rollback.
-          relation=$(gh api "repos/$GH_REPO/compare/$tag...$GITHUB_SHA" --jq '.status')
-          [[ "$relation" == identical || "$relation" == ahead ]] || { echo 'Release tag is not an ancestor of this build'; exit 1; }
-          # The fixed tag alone cannot fence an older same-version rerun after
-          # this platform has published a descendant. Keep a platform-local
-          # monotonic reservation, protected by the existing concurrency group.
-          # Historical workflow definitions do not use this guard and can still
-          # bypass the reservation protocol when rerun with release-write access.
-          source_asset="${APP_NAME}-${APP_VERSION}-${PLATFORM}-source.sha"
-          source_path="$RUNNER_TEMP/$source_asset"
-          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
-          has_source=false
-          has_packages=false
-          while IFS= read -r asset; do
-            if [[ "$asset" == "$source_asset" ]]; then
-              has_source=true
-            elif [[ "$asset" == "${APP_NAME}-${APP_VERSION}-${PLATFORM}-"* ]]; then
-              has_packages=true
-            fi
-          done <<< "$assets"
-          if [[ "$has_source" == true ]]; then
-            if ! gh release download "$tag" --pattern "$source_asset" --output "$source_path"; then
-              echo 'Cannot read platform source provenance; no packages were changed.'; exit 1
-            fi
-            previous_source=$(cat "$source_path")
-            [[ "$previous_source" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid platform source provenance; verify and explicitly repair it before publishing.'; exit 1; }
-            if ! source_relation=$(gh api "repos/$GH_REPO/compare/$previous_source...$GITHUB_SHA" --jq '.status'); then
-              echo 'Cannot verify platform source ancestry; no packages were changed.'; exit 1
-            fi
-            [[ "$source_relation" == identical || "$source_relation" == ahead ]] || { echo 'Refusing platform rollback or divergent source; use the reserved source or a descendant.'; exit 1; }
-          elif [[ "$has_packages" == true ]]; then
-            echo 'Existing platform packages have unknown provenance. Verify their source and explicitly seed platform source provenance before publishing.'; exit 1
-          fi
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid build source SHA'; exit 1; }
-          # Reserve BEFORE packages: interruption may leave mixed/older assets,
-          # but fences older sources in jobs using this guarded publisher.
-          # gh --clobber can remove the marker before a failed upload; existing
-          # packages without a marker deliberately require verified repair.
-          printf '%s\n' "$GITHUB_SHA" > "$source_path"
-          if ! gh release upload "$tag" "$source_path" --clobber; then
-            echo 'Platform source reservation failed; no packages were changed. Verify provenance before retrying if the marker is missing.'; exit 1
-          fi
-          gh release upload "$tag" dist/* --clobber
-
-      - name: Upload build diagnostics
-        if: success() && matrix.platform != 'web'
+      - name: Upload release diagnostics
+        if: github.ref_type == 'tag' && matrix.platform != 'web'
         uses: actions/upload-artifact@v4
         with:
           name: diagnostics-${{ matrix.platform }}
@@ -478,3 +261,111 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  release:
+    needs: [test, build]
+    if: >-
+      ${{ !cancelled() && !github.event.deleted &&
+      ((github.ref_type == 'tag' && needs.test.result == 'success' && needs.build.result == 'success')
+      || (github.event_name == 'workflow_dispatch' && inputs.artifact_run != '')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: github-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ARTIFACT_RUN: ${{ inputs.artifact_run || github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read release metadata
+        run: |
+          APP_NAME=$(awk '/^name:/{print $2; exit}' pubspec.yaml)
+          APP_VERSION=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          APP_VERSION=${APP_VERSION%%+*}
+          [[ "$APP_NAME" =~ ^[a-z][a-z0-9_]*$ ]] || { echo 'Invalid app name'; exit 1; }
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid app version'; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$APP_VERSION" ]]; then
+            echo 'Version tag does not match pubspec.yaml'; exit 1
+          fi
+          printf 'APP_NAME=%s\nAPP_VERSION=%s\n' "$APP_NAME" "$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Verify artifact source
+        run: |
+          source="$GITHUB_SHA"
+          if [[ "$ARTIFACT_RUN" != "$GITHUB_RUN_ID" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/next && "$ARTIFACT_RUN" =~ ^[0-9]+$ ]]
+            source=$(gh api "repos/$GH_REPO/actions/runs/$ARTIFACT_RUN" --jq '
+              select(.path == ".github/workflows/ci.yaml" and .head_branch == "next" and .conclusion == "success"
+                and (.event == "push" or .event == "workflow_dispatch")
+                and .head_repository.full_name == .repository.full_name) | .head_sha')
+          fi
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          printf 'PACKAGE_SOURCE=%s\n' "$source" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: packages
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run || github.run_id }}
+
+      - name: Publish platform packages
+        run: |
+          tag="v$APP_VERSION"
+          relation=$(gh api "repos/$GH_REPO/compare/$tag...$PACKAGE_SOURCE" --jq '.status')
+          [[ "$relation" == identical || "$relation" == ahead ]] || { echo 'Package source is outside the release tag history'; exit 1; }
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            [[ "$GITHUB_REF_TYPE" == tag ]]
+            gh release create "$tag" --verify-tag --title "$tag" --notes ''
+          fi
+          existing=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          published=0
+          uploaded=()
+          for platform in android macos linux windows; do
+            dir="packages/dist-$platform"
+            [[ -d "$dir" ]] || continue
+            prefix="$APP_NAME-$APP_VERSION-$platform"
+            marker="$prefix-source.sha"
+            [[ "$(cat "$dir/$marker")" == "$PACKAGE_SOURCE" ]]
+            case "$platform" in
+              android) names=("$prefix-arm64.apk" "$prefix-armv7.apk" "$prefix-x64.apk") ;;
+              macos) names=("$prefix-universal.zip") ;;
+              linux) names=("$prefix-x64.tar.gz") ;;
+              windows) names=("$prefix-x64.zip") ;;
+            esac
+            files=()
+            for asset in "${names[@]}"; do
+              [[ -s "$dir/$asset" ]]
+              if ! grep -Fxq "$asset" <<< "$existing"; then files+=("$dir/$asset"); fi
+            done
+            if grep -Fxq "$marker" <<< "$existing"; then
+              if (( ${#files[@]} )); then
+                previous=$(gh release download "$tag" --pattern "$marker" --output -)
+                [[ "$previous" == "$PACKAGE_SOURCE" ]]
+              fi
+            else
+              [[ ${#files[@]} == ${#names[@]} ]] || { echo "Missing source marker for $platform"; exit 1; }
+              gh release upload "$tag" "$dir/$marker"
+              uploaded+=("$dir/$marker")
+            fi
+            if (( ${#files[@]} )); then
+              gh release upload "$tag" "${files[@]}"
+              uploaded+=("${files[@]}")
+            fi
+            published=$((published + 1))
+          done
+          [[ "$published" -gt 0 ]]
+          if (( ${#uploaded[@]} )); then
+            assets=$(gh release view "$tag" --json assets)
+            for file in "${uploaded[@]}"; do
+              digest=$(jq -r --arg name "${file##*/}" '.assets[] | select(.name == $name) | .digest' <<< "$assets")
+              [[ "$digest" == "sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)" ]]
+            done
+          fi
+          gh release edit "$tag" --title "$tag"
