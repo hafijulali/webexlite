@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
@@ -33,9 +34,23 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = withContext(Dispatchers.Main.immediate) {
         val store = store(applicationContext)
-        val scope = store.getString("scope", null) ?: return@withContext Result.success()
+        if (store.getBoolean("startupSuspended", false) && store.contains("account")) {
+            Log.i(LOG_TAG, "retry=startup_suspended")
+            return@withContext Result.retry()
+        }
+        val scope = store.getString("scope", null)
         val expiry = store.getLong("expiry", 0)
-        if (foreground || System.currentTimeMillis() >= expiry || channelId(applicationContext) == null) return@withContext Result.success()
+        val skip = when {
+            scope == null -> "no_scope"
+            foreground -> "foreground"
+            System.currentTimeMillis() >= expiry -> "lease_expired"
+            channelId(applicationContext) == null -> "channel_unavailable"
+            else -> null
+        }
+        if (skip != null) {
+            Log.i(LOG_TAG, "skip=$skip")
+            return@withContext Result.success()
+        }
 
         val outcome = CompletableDeferred<Boolean>()
         val engine = FlutterEngine(applicationContext, null, false)
@@ -85,7 +100,8 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             engine.dartExecutor.executeDartEntrypoint(
                 DartExecutor.DartEntrypoint(bundle, "messageAlertWorker")
             )
-            if (withTimeoutOrNull(150_000) { outcome.await() } == true) {
+            val completed = withTimeoutOrNull(150_000) { outcome.await() }
+            if (completed == true && !store.getBoolean("startupSuspended", false)) {
                 Result.success()
             } else {
                 Result.retry()
@@ -100,10 +116,12 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
     }
 
     companion object {
+        private const val LOG_TAG = "WebexLiteAlerts"
         private const val CHANNEL = "webexlite/message_alert_work"
         internal const val JOB = "webexlite.active_message_alerts"
         private const val TAP = "dev.hafijul.webexlite.MESSAGE_ALERT"
         private const val CHANNEL_ID = "basic_channel"
+        private var pendingScope: String? = null
         private var invalidateActiveRun: (() -> Unit)? = null
         internal var foreground = false
             set(value) {
@@ -133,10 +151,27 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             return channel.id
         }
 
-        fun invalidate(context: Context) {
+        internal fun suspendStartup(context: Context): Boolean {
+            pendingScope = null
+            val committed = store(context).edit().putBoolean("startupSuspended", true)
+                .remove("scope").remove("expiry").commit()
             invalidateActiveRun?.invoke()
-            store(context).edit().remove("scope").remove("expiry").remove("account")
-                .remove("cursor").remove("since").remove("defer").commit()
+            return committed
+        }
+
+        internal fun prepareStartup(context: Context, accountKey: String?): Boolean {
+            if (accountKey != null && store(context).getString("account", null) == accountKey) {
+                return suspendStartup(context)
+            }
+            invalidate(context)
+            return false
+        }
+
+        fun invalidate(context: Context) {
+            pendingScope = null
+            invalidateActiveRun?.invoke()
+            store(context).edit().remove("startupSuspended").remove("scope").remove("expiry")
+                .remove("account").remove("cursor").remove("since").remove("defer").commit()
             runCatching { WorkManager.getInstance(context).cancelUniqueWork(JOB) }
             runCatching { cancelPosted(context) }
         }
@@ -173,6 +208,9 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             return MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL).also { channel ->
                 channel.setMethodCallHandler { call, reply ->
                     when (call.method) {
+                        "prepareStartup" -> {
+                            reply.success(prepareStartup(activity, call.arguments as String?))
+                        }
                         "activate" -> {
                             val key = call.arguments as String
                             val previous = store.getString("account", null)
@@ -185,12 +223,19 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                 edit.putString("account", key).putLong("since", System.currentTimeMillis())
                                     .remove("cursor").remove("defer")
                             }
-                            if (edit.commit()) reply.success(scope) else reply.success(null)
+                            pendingScope = if (edit.commit()) scope else null
+                            reply.success(pendingScope)
                         }
                         "schedule" -> {
                             val scope = call.argument<String>("scope")!!
                             val expiry = call.argument<Number>("expiry")!!.toLong()
-                            if (!store.edit().putString("scope", scope).putLong("expiry", expiry).commit()) {
+                            if (pendingScope != scope) {
+                                reply.success(false)
+                                return@setMethodCallHandler
+                            }
+                            pendingScope = null
+                            if (!store.edit().remove("startupSuspended")
+                                    .putString("scope", scope).putLong("expiry", expiry).commit()) {
                                 reply.success(false)
                             } else {
                                 val operation = runCatching {
@@ -204,6 +249,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                 operation.addListener({
                                     try {
                                         operation.get()
+                                        Log.i(LOG_TAG, "schedule_registered")
                                         reply.success(true)
                                     } catch (_: Exception) {
                                         if (store.getString("scope", null) == scope) {
@@ -215,10 +261,15 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             }
                         }
                         "pause", "disable" -> {
+                            if (call.method == "pause" && call.arguments == true) {
+                                reply.success(suspendStartup(activity))
+                                return@setMethodCallHandler
+                            }
+                            pendingScope = null
                             invalidateActiveRun?.invoke()
                             val edit = store.edit().remove("scope").remove("expiry")
                             if (call.method == "disable") {
-                                edit.remove("account").remove("cursor").remove("since").remove("defer")
+                                edit.remove("startupSuspended").remove("account").remove("cursor").remove("since").remove("defer")
                                 runCatching { WorkManager.getInstance(activity).cancelUniqueWork(JOB) }
                                 runCatching { cancelPosted(activity) }
                             }

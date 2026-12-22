@@ -11,9 +11,13 @@ import androidx.work.Worker
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.TestListenableWorkerBuilder
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertTrue
 import androidx.work.testing.WorkManagerTestInitHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
@@ -81,5 +85,51 @@ class MessageAlertWorkTest {
         assertEquals(0, completed.runAttemptCount)
         assertEquals(WorkInfo.State.ENQUEUED, completed.state)
         assertEquals(now + TimeUnit.MINUTES.toMillis(15), completed.nextScheduleTimeMillis)
+    }
+    @Test
+    fun coldRestorePreservesSameLoginDeadlineAndCursor() {
+        val context = RuntimeEnvironment.getApplication()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val work = WorkManager.getInstance(context)
+        val store = context.getSharedPreferences(MessageAlertWork.JOB, Context.MODE_PRIVATE)
+        store.edit().putString("account", "account/1").putString("scope", "lease")
+            .putLong("since", 17).putString("cursor", "pending").commit()
+        MessageAlertWork.enqueue(work).result.get()
+        val before = work.getWorkInfosForUniqueWork(MessageAlertWork.JOB).get().single()
+
+        MessageAlertWork.prepareStartup(context, "account/1")
+        MessageAlertWork.enqueue(work).result.get()
+        val after = work.getWorkInfosForUniqueWork(MessageAlertWork.JOB).get().single()
+        assertEquals(before.id, after.id)
+        assertEquals(before.nextScheduleTimeMillis, after.nextScheduleTimeMillis)
+        assertNull(store.getString("scope", null))
+        assertTrue(store.getBoolean("startupSuspended", false))
+        assertEquals("pending", store.getString("cursor", null))
+        assertEquals(17L, store.getLong("since", 0))
+
+        MessageAlertWork.prepareStartup(context, "account/2")
+        assertEquals(WorkInfo.State.CANCELLED, work.getWorkInfoById(before.id).get()!!.state)
+        assertNull(store.getString("scope", null))
+        assertNull(store.getString("cursor", null))
+    }
+    @Test
+    fun dueWorkDuringSuspendedStartupRetriesWithoutStartingFlutter() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = context.getSharedPreferences(MessageAlertWork.JOB, Context.MODE_PRIVATE)
+        store.edit().putString("account", "account/1").putString("scope", "old")
+            .putLong("expiry", Long.MAX_VALUE).putLong("since", 17L)
+            .putString("cursor", "pending").commit()
+
+        MessageAlertWork.suspendStartup(context)
+        MessageAlertWork.foreground = false
+        val worker = TestListenableWorkerBuilder.from(context, MessageAlertWork::class.java).build()
+        // No Flutter runtime is installed in Robolectric. The real worker must
+        // return before it constructs an engine, requests data, or posts.
+        assertEquals(ListenableWorker.Result.retry(), runBlocking { worker.doWork() })
+        assertEquals("pending", store.getString("cursor", null))
+        assertEquals(17L, store.getLong("since", 0L))
+        MessageAlertWork.prepareStartup(context, null)
+        assertEquals(ListenableWorker.Result.success(), runBlocking { worker.doWork() })
+        assertNull(store.getString("cursor", null))
     }
 }

@@ -344,6 +344,7 @@ final chatNotificationPreferences = ChatNotificationPreferences(
 );
 
 int _appleAlertPublication = 0;
+bool _startingAndroidAlertAccount = false;
 
 void syncMessageAlerts({bool restoring = false}) {
   if (kIsWeb) return;
@@ -360,13 +361,17 @@ void syncMessageAlerts({bool restoring = false}) {
           !identical(context?.api, activeWebexApi.value)
       ? null
       : context?.account;
+  if (target == TargetPlatform.android) {
+    if (_startingAndroidAlertAccount) return;
+    final policy = account == null || context == null
+        ? null
+        : _resolvedAndroidAlertPolicy(context);
+    publishAndroidAlertAccount(policy == null ? null : account, policy ?? const {});
+    return;
+  }
   final preferences = account == null
       ? <String, Object>{}
       : chatNotificationPreferences.accountSnapshot(account.userId);
-  if (target == TargetPlatform.android) {
-    publishAndroidAlertAccount(account, preferences);
-    return;
-  }
   if (isDesktopMessageAlertTarget) {
     publishDesktopMessageAlerts(account, preferences);
     return;
@@ -391,6 +396,31 @@ void syncMessageAlerts({bool restoring = false}) {
       publishAppleMessageAlerts(null, const {});
     }
   }));
+}
+
+Map<String, Object>? _resolvedAndroidAlertPolicy(AccountContext context) {
+  final box = context.storage.preferences;
+  if (!box.isOpen) return null;
+  try {
+    final policy = box.get(ChatNotificationPreferences.storageKey);
+    if (policy == null) return const {};
+    if (policy is! Map) return null;
+    final person = context.account.userId;
+    if (!policy.containsKey(person)) return const {};
+    final entry = policy[person];
+    if (entry is! Map || entry['enabled'] is! bool) return null;
+    final rooms = entry['rooms'];
+    if (rooms is! Map ||
+        rooms.entries.any((entry) => entry.key is! String || entry.value is! bool)) {
+      return null;
+    }
+    return {
+      'enabled': entry['enabled'] as bool,
+      'rooms': Map<String, bool>.from(rooms),
+    };
+  } catch (_) {
+    return null;
+  }
 }
 
 final messageNotifications = MessageNotifications(
@@ -908,6 +938,32 @@ Future<void> initializeAccountServices({
   WebexServiceSession Function(AccountRecord)? sessionFactory,
 }) async {
   if (accountCoordinator != null) return;
+  final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  if (android) _startingAndroidAlertAccount = true;
+  var resolved = false;
+  try {
+    if (android) await suspendAndroidAlertStartup();
+    await _initializeAccountServices(
+      storage: storage,
+      verifyCandidate: verifyCandidate,
+      sessionFactory: sessionFactory,
+      android: android,
+    );
+    resolved = true;
+  } finally {
+    if (android) {
+      _startingAndroidAlertAccount = false;
+      syncMessageAlerts(restoring: !resolved);
+    }
+  }
+}
+
+Future<void> _initializeAccountServices({
+  AccountStorage? storage,
+  Future<VerifiedAccount> Function(Token)? verifyCandidate,
+  WebexServiceSession Function(AccountRecord)? sessionFactory,
+  required bool android,
+}) async {
   _observeMessageAlertAuthority();
   final catalog = accountsDatabase;
   final settings = settingsDatabase;
@@ -980,6 +1036,13 @@ Future<void> initializeAccountServices({
     // cached claimed account or retire credentials to get past this fence.
     _publishAccountContext(null);
     return;
+  }
+  final saved = repository.state.activeUid;
+  final savedAccount = saved == null ? null : repository.get(saved);
+  if (android) {
+    final canonical = savedAccount?.token != null &&
+        settings.get(Constants().tokenSettingsKey) == null;
+    await prepareAndroidAlertStartup(canonical ? savedAccount : null);
   }
   try {
     await coordinator.initialize();

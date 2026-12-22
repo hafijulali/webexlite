@@ -20,6 +20,7 @@ class MainActivity : FlutterActivity() {
     private val recoveryDocuments by lazy { RecoveryDocuments(this) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        MessageAlertWork.suspendStartup(this)
         super.configureFlutterEngine(flutterEngine)
         alertChannel = MessageAlertWork.uiChannel(this, flutterEngine)
         updateChannel = MethodChannel(

@@ -1,5 +1,8 @@
 import '../accounts/account_model.dart';
 
+Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {}
+Future<void> suspendAndroidAlertStartup() async {}
+
 void publishAndroidAlertAccount(
   AccountRecord? account,
   Map<String, Object> preferences,

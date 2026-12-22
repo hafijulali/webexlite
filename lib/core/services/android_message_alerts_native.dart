@@ -45,6 +45,27 @@ void initializeAndroidAlerts(void Function(Map<String, String?>) onTap) {
   );
 }
 
+Future<void> suspendAndroidAlertStartup() async {
+  ++_revision;
+  try {
+    await _channel.invokeMethod<bool>('pause', true)
+        .timeout(const Duration(seconds: 2));
+  } catch (_) {
+    // Native activity startup already suspended the persisted scope.
+  }
+}
+
+Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {
+  try {
+    await _channel.invokeMethod<bool>(
+      'prepareStartup',
+      account == null ? null : '${account.uid}/${account.notificationEpoch}',
+    ).timeout(const Duration(seconds: 2));
+  } catch (_) {
+    // The startup fence stays in place until the final publication.
+  }
+}
+
 /// Only the foreground account owner publishes access authority. The worker
 /// never opens Hive or receives a refresh token. A foreground refresh renews
 /// this Android Keystore-protected lease.

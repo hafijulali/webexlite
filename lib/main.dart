@@ -300,6 +300,9 @@ class _AppBootstrapState extends State<AppBootstrap> {
       StartupBreadcrumbs.clear();
       initialized = true;
     } catch (error) {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        syncMessageAlerts(restoring: true);
+      }
       final failure = StartupFailure.capture(StartupPhase.bootstrap, error)
           .withObservedBreadcrumbs();
       final automatic = widget.automaticRecovery;

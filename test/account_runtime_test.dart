@@ -7,6 +7,7 @@ import 'package:awesome_notifications/awesome_notifications_platform_interface.d
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:webexlite/main.dart' as root;
 import 'package:webexlite/screens/login_page/login_controller.dart';
@@ -22,6 +23,7 @@ import 'package:webexlite/core/services/history_snapshot_pages.dart';
 import 'package:webexlite/core/services/person_cache.dart';
 import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
+import 'package:webexlite/core/services/startup_failure.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
@@ -276,6 +278,129 @@ void main() {
     app.activeWebexApi.value = null;
     await Future<void>.delayed(Duration.zero);
     expect(publications.last, isNull);
+  });
+
+  test("Android cold startup without a canonical account revokes old work", () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel("webexlite/message_alert_work");
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await initialize();
+    await Future<void>.delayed(Duration.zero);
+    expect(app.accountCoordinator!.currentContext, isNull);
+    expect(calls, contains("disable"));
+  });
+
+  test("Android cold startup suspends old work while account activation is unresolved", () async {
+    final repository = AccountRepository(
+        accountsBox: app.accountsDatabase!, settingsBox: app.settingsDatabase!);
+    await repository.recover();
+    final saved = await repository.upsertVerified(await verify(token("saved")));
+    await repository.select(saved.uid);
+    repository.dispose();
+    final boxes = await storage.open(saved.uid);
+    await boxes.preferences.put('chat_notification_preferences_v1', {
+      saved.userId: {'enabled': false, 'rooms': <String, bool>{}},
+    });
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel("webexlite/message_alert_work");
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return call.method == "activate" ? "test-scope" : true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final session = _HoldingSession();
+    final startup = app.initializeAccountServices(
+        storage: storage, verifyCandidate: verify, sessionFactory: (_) => session);
+    await session.entered.future.timeout(const Duration(seconds: 5));
+    addTearDown(() => TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    final callsWhilePending = List<String>.of(calls);
+    session.release.complete();
+    await startup;
+    expect(callsWhilePending, contains("pause"));
+    expect(callsWhilePending, isNot(contains("activate")));
+    expect(callsWhilePending, isNot(contains("schedule")));
+    expect(calls, contains("disable"));
+    expect(calls, isNot(contains("schedule")));
+
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  });
+
+  test('Android account recovery failure revokes suspended alert work', () async {
+    await app.settingsDatabase!.put(AccountRepository.stateKey, 'invalid');
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel('webexlite/message_alert_work');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await expectLater(initialize(), throwsA(isA<StartupFailure>()));
+    expect(calls, ['pause', 'disable']);
+  });
+
+  test('Android cold startup does not cancel the selected account alert job',
+      () async {
+    final repository = AccountRepository(
+        accountsBox: app.accountsDatabase!, settingsBox: app.settingsDatabase!);
+    await repository.recover();
+    final saved = await repository.upsertVerified(await verify(token('saved')));
+    await repository.select(saved.uid);
+    repository.dispose();
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    FlutterSecureStorage.setMockInitialValues({});
+    const alerts = MethodChannel('webexlite/message_alert_work');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    final scheduled = Completer<void>();
+    messenger.setMockMethodCallHandler(alerts, (call) async {
+      calls.add(call);
+      if (call.method == 'activate') return 'test-scope';
+      if (call.method == 'schedule' && !scheduled.isCompleted) scheduled.complete();
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(alerts, null);
+    });
+
+    await initialize();
+    await scheduled.future.timeout(const Duration(seconds: 5));
+    expect(calls.map((call) => call.method), isNot(contains('disable')));
+    expect(calls.first.method, 'pause');
+    expect(calls.singleWhere((call) => call.method == 'prepareStartup').arguments,
+        '${saved.uid}/${saved.notificationEpoch}');
+
+    app.databaseRestoreInProgress.value = true;
+    expect(calls.map((call) => call.method), contains('disable'));
+    app.databaseRestoreInProgress.value = false;
+    calls.clear();
+    await app.accountCoordinator!.signOut(saved.uid);
+    expect(calls.map((call) => call.method), contains('disable'));
   });
 
   test('switch publishes only its UID stores and leaves global settings intact',
