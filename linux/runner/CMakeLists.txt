@@ -24,3 +24,20 @@ target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+
+option(WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  "Compile the Linux background worker qualification path" OFF)
+if(WEBEXLITE_LINUX_ALERT_QUALIFICATION)
+  pkg_check_modules(ALERT_SECRET REQUIRED IMPORTED_TARGET libsecret-1)
+  pkg_check_modules(ALERT_SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+  target_compile_definitions(${BINARY_NAME} PRIVATE
+    WEBEXLITE_LINUX_ALERT_QUALIFICATION=1)
+  target_sources(${BINARY_NAME} PRIVATE
+    message_alert_foreground.cc
+    message_alert_lease.cc
+    message_alert_portal.cc
+    message_alert_state.cc
+    message_alert_worker.cc)
+  target_link_libraries(${BINARY_NAME} PRIVATE
+    PkgConfig::ALERT_SECRET PkgConfig::ALERT_SYSTEMD)
+endif()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WebexLite
+Exec=@WEBEXLITE_MANAGED_ACTIVATION_COMMAND@
+Icon=dev.hafijul.webexlite
+DBusActivatable=true
+Terminal=false
+X-GNOME-UsesNotifications=true

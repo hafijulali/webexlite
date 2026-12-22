@@ -1,11 +1,15 @@
 #include "my_application.h"
 
+#include <cstring>
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+#include "message_alert_foreground.h"
+#endif
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -17,6 +21,16 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  if (!(g_application_get_flags(application) & G_APPLICATION_NON_UNIQUE)) {
+    GList* windows = gtk_application_get_windows(GTK_APPLICATION(application));
+    GtkWindow* existing = windows ? GTK_WINDOW(windows->data) : nullptr;
+    if (existing) {
+      gtk_window_present(existing);
+      return;
+    }
+  }
+#endif
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -54,6 +68,9 @@ static void my_application_activate(GApplication* application) {
   fl_dart_project_set_dart_entrypoint_arguments(project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  webexlite::AttachLinuxAlertForeground(application, view);
+#endif
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
@@ -67,6 +84,14 @@ static gboolean my_application_local_command_line(GApplication* application, gch
   MyApplication* self = MY_APPLICATION(application);
   // Strip out the first argument as it is the binary name.
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  const bool activation_only = (*arguments)[1] &&
+      std::strcmp((*arguments)[1], "--message-alert-activation") == 0;
+  if (activation_only && webexlite::LinuxAlertManagedRoot(true).empty()) {
+    *exit_status = 1;
+    return TRUE;
+  }
+#endif
 
   g_autoptr(GError) error = nullptr;
   if (!g_application_register(application, nullptr, &error)) {
@@ -75,6 +100,18 @@ static gboolean my_application_local_command_line(GApplication* application, gch
      return TRUE;
   }
 
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  if (activation_only) {
+    g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+    g_application_hold(application);
+    g_timeout_add_seconds(15, [](gpointer app) -> gboolean {
+      g_application_release(G_APPLICATION(app));
+      return G_SOURCE_REMOVE;
+    }, application);
+    *exit_status = 0;
+    return TRUE;
+  }
+#endif
   g_application_activate(application);
   *exit_status = 0;
 
@@ -88,6 +125,9 @@ static void my_application_startup(GApplication* application) {
   // Perform any actions required at application startup.
 
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  webexlite::InstallLinuxAlertActivation(application);
+#endif
 }
 
 // Implements GApplication::shutdown.
@@ -122,9 +162,14 @@ MyApplication* my_application_new() {
   // corresponding .desktop file. This ensures better integration by allowing
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
+  GApplicationFlags flags = G_APPLICATION_NON_UNIQUE;
+#ifdef WEBEXLITE_LINUX_ALERT_QUALIFICATION
+  if (!webexlite::LinuxAlertManagedRoot(true).empty())
+    flags = static_cast<GApplicationFlags>(0);
+#endif
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID,
-                                     "flags", G_APPLICATION_NON_UNIQUE,
+                                     "flags", flags,
                                      nullptr));
 }

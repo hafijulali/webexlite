@@ -1,0 +1,12 @@
+[Unit]
+Description=WebexLite message alert check
+PartOf=graphical-session.target
+ConditionPathExists=%h/.local/share/webexlite-managed/alerts/enrollment
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=graphical-session.target

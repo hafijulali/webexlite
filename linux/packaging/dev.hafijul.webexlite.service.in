@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=dev.hafijul.webexlite
+Exec=@WEBEXLITE_MANAGED_ACTIVATION_COMMAND@

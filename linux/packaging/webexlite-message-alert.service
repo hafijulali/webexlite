@@ -1,0 +1,13 @@
+[Unit]
+Description=WebexLite message alert worker
+PartOf=graphical-session.target
+Requisite=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=%h/.local/share/webexlite-managed/alerts/enrollment
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/webexlite-managed/desktop_install.py worker
+TimeoutStartSec=100s
+TimeoutStopSec=5s
+NoNewPrivileges=yes
