@@ -97,7 +97,7 @@ jobs:
   build-checks:
     name: Check ${{ matrix.platform }} build
     needs: setup
-    if: ${{ !inputs.desktop_candidates && !inputs.parity_candidates && !github.event.deleted && needs.setup.outputs.app_version != '0.2.10' && needs.setup.outputs.app_version != '0.2.12' }}
+    if: ${{ !inputs.desktop_candidates && !inputs.parity_candidates && !github.event.deleted }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -151,7 +151,7 @@ jobs:
           esac
 
   build:
-    if: ${{ !github.event.deleted && needs.setup.outputs.release_requested == 'true' && needs.setup.outputs.app_version != '0.2.10' && needs.setup.outputs.app_version != '0.2.12' }}
+    if: ${{ !github.event.deleted && needs.setup.outputs.release_requested == 'true' }}
     name: Build ${{ matrix.platform }}
     needs: setup
     runs-on: ${{ matrix.os }}
@@ -260,6 +260,17 @@ jobs:
           [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected one iOS app bundle'; exit 1; }
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "dist/${APP_NAME}-${APP_VERSION}-ios-arm64.zip"
+
+      - name: Seal macOS archive with an ad hoc signature
+        if: matrix.platform == 'macos'
+        run: |
+          apps=(build/macos/Build/Products/Release/*.app)
+          [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected one macOS app bundle'; exit 1; }
+          for framework in "${apps[0]}"/Contents/Frameworks/*.framework; do
+            codesign --force --deep --sign - "$framework"
+          done
+          codesign --force --sign - --entitlements macos/Runner/Release.entitlements "${apps[0]}"
+          codesign --verify --deep --strict --all-architectures "${apps[0]}"
 
       - name: Package macOS
         if: matrix.platform == 'macos'

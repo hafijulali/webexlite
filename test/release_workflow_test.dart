@@ -439,8 +439,7 @@ fi
     expect(github, contains('public_build_config.py audit-android dist/*'));
     expect(github.indexOf('public_build_config.py audit-android dist/*'),
         lessThan(github.indexOf('Upload executable packages')));
-    expect(github, contains("app_version != '0.2.10'"));
-    expect(github, contains("app_version != '0.2.12'"));
+    expect(github, isNot(contains("needs.setup.outputs.app_version !=")));
     final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(gitlab, isNot(contains(r'$ENV')));
     expect(github, contains("branches: [next]\n    tags: ['v*']"));
