@@ -1,6 +1,7 @@
 """Synthetic release configuration and artifact safety checks."""
 
 import io
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -8,9 +9,10 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
-from public_build_config import audit
+from public_build_config import android_config, audit
 
 
 class PublicBuildConfigTest(unittest.TestCase):
@@ -95,6 +97,43 @@ class PublicBuildConfigTest(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     audit(package, self.public)
+
+    def test_android_writer_pins_pair_and_excludes_unrelated_input(self):
+        fingerprint = hashlib.sha256(self.private).hexdigest()
+        with patch("public_build_config.ANDROID_CONFIG_SHA256", fingerprint):
+            source = self.private.decode()
+            self.assertEqual(android_config(source + "ACCESS_TOKEN=extra\n"), self.private)
+            for invalid in (
+                "",
+                source.replace("fixture-public-id", "different-id"),
+                source.replace("synthetic-private-marker", "replacement"),
+                source + "CLIENT_SECRET=duplicate\n",
+            ):
+                with self.assertRaises(ValueError):
+                    android_config(invalid)
+
+    def test_android_audit_requires_exact_config_path_and_approved_bytes(self):
+        package = self.root / "fixture.apk"
+        config = "assets/flutter_assets/.env"
+        fingerprint = hashlib.sha256(self.private).hexdigest()
+        with patch("public_build_config.ANDROID_CONFIG_SHA256", fingerprint):
+            for entries, valid in (
+                ([(config, self.private)], True),
+                ([(config, self.public)], False),
+                ([(config, self.private + b"TOKEN=extra\n")], False),
+                ([("other/flutter_assets/.env", self.private)], False),
+                ([(config, self.private), ("other/assets/.env", self.private)], False),
+                ([(config, self.private), ("assets/signing.jks", b"fixture")], False),
+            ):
+                with self.subTest(valid=valid, entries=len(entries)):
+                    with zipfile.ZipFile(package, "w") as archive:
+                        for name, contents in entries:
+                            archive.writestr(name, contents)
+                    if valid:
+                        audit(package, None, android=True)
+                    else:
+                        with self.assertRaises(ValueError):
+                            audit(package, None, android=True)
 
 
 if __name__ == "__main__":

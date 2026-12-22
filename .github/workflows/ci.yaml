@@ -1,9 +1,10 @@
-name: Verify WebexLite source
+name: Verify WebexLite source and release Android
 
 on:
   push:
     branches: [next]
-    tags: ['v0.2.10', 'v0.2.12']
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -85,8 +86,7 @@ jobs:
           flutter test --no-pub
 
   build:
-    # This release publishes source refs only. Keep the package matrix closed.
-    if: ${{ false }}
+    if: ${{ !github.event.deleted && needs.setup.outputs.release_requested == 'true' && needs.setup.outputs.app_version != '0.2.10' && needs.setup.outputs.app_version != '0.2.12' }}
     name: Build ${{ matrix.platform }}
     needs: setup
     runs-on: ${{ matrix.os }}
@@ -102,22 +102,14 @@ jobs:
         include:
           - platform: android
             os: ubuntu-latest
-          - platform: ios
-            os: macos-26-intel
-          - platform: macos
-            os: macos-26-intel
-          - platform: linux
-            os: ubuntu-latest
-          - platform: windows
-            os: windows-latest
-          - platform: web
-            os: ubuntu-latest
     env:
       APP_NAME: ${{ needs.setup.outputs.app_name }}
       APP_VERSION: ${{ needs.setup.outputs.app_version }}
       APP_FULL_VERSION: ${{ needs.setup.outputs.app_full_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -143,11 +135,10 @@ jobs:
 
       - name: Configure public app environment
         env:
-          WEBEXLITE_PUBLIC_CLIENT_ID: ${{ vars.WEBEXLITE_PUBLIC_CLIENT_ID }}
+          APP_ENV: ${{ secrets.ENV }}
         run: |
-          python3 -B tool/public_build_config_test.py
-          python3 tool/public_build_config.py require-signin
-          python3 tool/public_build_config.py write .env
+          umask 077
+          python3 tool/public_build_config.py write-android .env
 
       - name: Configure Android signing
         if: matrix.platform == 'android'
@@ -155,12 +146,13 @@ jobs:
           KEY: ${{ secrets.KEY }}
           PROP: ${{ secrets.PROP }}
         run: |
+          umask 077
           [[ -n "$KEY" && -n "$PROP" ]] || { echo 'Android KEY and PROP signing secrets are required'; exit 1; }
           printf '%s\n' "$PROP" > android/key.properties
           printf '%s' "$KEY" | base64 --decode > android/android-prod.keystore
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Build native or web release
         if: matrix.platform != 'windows'
@@ -241,9 +233,14 @@ jobs:
           (cd "${bundles[0]}" && zip -qr "$archive" .)
 
       - name: Verify public package configuration
-        env:
-          WEBEXLITE_PUBLIC_CLIENT_ID: ${{ vars.WEBEXLITE_PUBLIC_CLIENT_ID }}
-        run: python tool/public_build_config.py audit dist/*
+        run: |
+          python3 tool/public_build_config.py audit-android dist/*
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          [[ -x "$apksigner" ]] || { echo 'Android apksigner is required'; exit 1; }
+          for apk in dist/*.apk; do
+            signer=$("$apksigner" verify --print-certs "$apk" | awk '/^Signer #[0-9]+ certificate SHA-256 digest: /{print $NF}')
+            [[ "$signer" == e3609a9b8a85b6ae17a605e2d182f9dabf24b71bfbf9155863aa93ebcfdc6fcd ]] || { echo 'APK signer differs from v0.2.9'; exit 1; }
+          done
 
       - name: Upload executable packages
         uses: actions/upload-artifact@v4

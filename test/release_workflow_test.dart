@@ -168,7 +168,9 @@ void main() {
         .last
         .split('\n')
         .firstWhere((line) => line.trimLeft().startsWith('if:'));
-    expect(buildGate.trim(), r'if: ${{ false }}');
+    expect(buildGate, contains('!github.event.deleted'));
+    expect(
+        buildGate, contains("needs.setup.outputs.release_requested == 'true'"));
   });
 
   test('version tags and first pushes release but untrusted events do not',
@@ -204,12 +206,15 @@ void main() {
             r'${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}'));
   });
 
-  test('Apple builds use the current Intel hosted runner explicitly', () {
+  test('only the Android Linux runner builds release packages', () {
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
-    for (final platform in ['ios', 'macos']) {
-      expect(workflow,
-          contains('- platform: $platform\n            os: macos-26-intel'));
-    }
+    expect(workflow,
+        contains('- platform: android\n            os: ubuntu-latest'));
+    expect(
+        RegExp(r'^\s*- platform: (\w+)$', multiLine: true)
+            .allMatches(workflow)
+            .map((match) => match.group(1)),
+        ['android']);
   });
 
   test('macOS artifact builds disable certificate signing only for that build',
@@ -392,8 +397,7 @@ fi
     }
   });
 
-  test('public workflows block packaging until secure sign-in is available',
-      () async {
+  test('only Android releases can use the pinned public OAuth pair', () async {
     for (final name in [
       'public_build_config.py',
       'public_build_config_test.py'
@@ -403,26 +407,27 @@ fi
     }
     final result =
         await runStep('Configure public app environment', environment: {
-      'ENV': 'CLIENT_SECRET=synthetic-private-value',
-      'WEBEXLITE_PUBLIC_CLIENT_ID': 'fixture-public-id',
+      'APP_ENV': 'CLIENT_ID=fixture-id\nCLIENT_SECRET=synthetic-private-value',
     });
     expect(result.exitCode, isNot(0));
-    expect(result.stderr, contains('Public publication is blocked'));
+    expect(result.stderr, contains('does not match the approved release'));
     expect(result.stderr, isNot(contains('synthetic-private-value')));
     expect(File('${fixture.path}/.env').existsSync(), isFalse);
 
     final github = File('.github/workflows/ci.yaml').readAsStringSync();
-    expect(github, isNot(contains('secrets.ENV')));
-    expect(github, contains('public_build_config.py audit dist/*'));
-    expect(github.indexOf('public_build_config.py audit dist/*'),
+    expect('secrets.ENV'.allMatches(github), hasLength(1));
+    expect(github, contains('public_build_config.py audit-android dist/*'));
+    expect(github.indexOf('public_build_config.py audit-android dist/*'),
         lessThan(github.indexOf('Upload executable packages')));
+    expect(github, contains("app_version != '0.2.10'"));
+    expect(github, contains("app_version != '0.2.12'"));
     final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(gitlab, isNot(contains(r'$ENV')));
-    expect(
-        github, contains("branches: [next]\n    tags: ['v0.2.10', 'v0.2.12']"));
+    expect(github, contains("branches: [next]\n    tags: ['v*']"));
     expect(gitlab, contains(r'$CI_COMMIT_BRANCH == "next"'));
     expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.10"'));
     expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.12"'));
+    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.13"'));
     expect(gitlab, contains('flutter test --no-pub'));
     expect(
         gitlab,
