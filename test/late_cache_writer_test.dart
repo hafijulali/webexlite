@@ -14,6 +14,7 @@ import 'package:packer/network/apiclient.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/custom/widgets/overlay.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
@@ -152,7 +153,7 @@ void main() {
         reason: 'The actual widget must start its held loopback request.');
   }
 
-  testWidgets('cached sender stays visible while stale details refresh',
+  testWidgets('cached sender stays visible during manual refresh',
       (tester) async {
     await tester.runAsync(() async {
       await app.peopleDatabase!.put(sender, {
@@ -171,6 +172,18 @@ void main() {
                     roomId: 'room', roomTitle: 'Space', roomType: 'group')),
           ),
         ));
+        for (var attempt = 0;
+            attempt < 100 && find.text('Cached sender').evaluate().isEmpty;
+            attempt++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(find.text('Cached sender'), findsOneWidget);
+        expect(personRequests, 0);
+        await tester.tap(find.byTooltip('Conversation options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Refresh'));
+        await tester.pump();
         await waitForRequest(tester);
         await tester.pump();
         expect(find.text('Cached sender'), findsOneWidget);
@@ -189,8 +202,7 @@ void main() {
     });
   });
 
-  testWidgets('sender rechecks an expired cache on an active route',
-      (tester) async {
+  testWidgets('sender keeps a long cache on an active route', (tester) async {
     await tester.runAsync(() async {
       release.complete();
       final bloc = MessagesBloc(webexApis: api);
@@ -213,11 +225,8 @@ void main() {
         expect(find.text('Old account sender'), findsOneWidget);
         await app.peopleDatabase!.put('_personCacheTimes.v1', {sender: 0});
         await tester.pumpWidget(page('Renamed space'));
-        for (var n = 0; n < 100 && personRequests < 2; n++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-          await tester.pump();
-        }
-        expect(personRequests, 2);
+        await tester.pumpAndSettle();
+        expect(personRequests, 1);
         expect(find.text('Old account sender'), findsOneWidget);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -229,11 +238,6 @@ void main() {
   testWidgets('sender refresh does not refetch when cache storage closes',
       (tester) async {
     await tester.runAsync(() async {
-      await app.peopleDatabase!.put(sender, {
-        'id': 'old-person',
-        'emails': [sender],
-        'displayName': 'Saved sender'
-      });
       final bloc = MessagesBloc(webexApis: api);
       try {
         await tester.pumpWidget(Provider<WebexApis?>.value(
@@ -364,6 +368,9 @@ void main() {
           '${invalid ? 'invalid' : 'valid'} image response respects $boundary before cache mutation',
           (tester) async {
         await tester.runAsync(() async {
+          final legacyWasEnabled = useLegacyDatabases;
+          useLegacyDatabases = true;
+          addTearDown(() => useLegacyDatabases = legacyWasEnabled);
           invalidImage = invalid;
           final url = 'http://127.0.0.1:${server.port}/image';
           await tester.pumpWidget(MaterialApp(

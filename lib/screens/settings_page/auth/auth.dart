@@ -26,8 +26,8 @@ ListTile auth(BuildContext context) {
                 Constants().tokenSettingsKey, apiKeyTextController.text);
             showSnackbar(Constants().apiKeySaved, null);
             apiKeyTextController.text = '';
-          } catch (e) {
-            logger?.error("failed to save api key, error: $e", source: 'Auth');
+          } catch (_) {
+            logger?.error("failed to save api key", source: 'Auth');
             showSnackbar(Constants().apiKeySaveError, null);
           }
         },

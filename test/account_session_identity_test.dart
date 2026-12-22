@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
@@ -50,6 +51,7 @@ void main() {
   late IdentityBox identity;
   late IdentityBox favorites;
   setUp(() {
+    useLegacyDatabases = true;
     settings = IdentityBox();
     identity = IdentityBox()..entries['me'] = {'id': 'A'};
     favorites = IdentityBox()..entries['important-room'] = true;
@@ -61,6 +63,7 @@ void main() {
     app.accessToken = 'A';
   });
   tearDown(() {
+    useLegacyDatabases = false;
     app.settingsDatabase = null;
     app.currentUserDatabase = null;
     app.favoritesDatabase = null;

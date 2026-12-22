@@ -6,10 +6,13 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
 import 'package:webexlite/core/services/legacy_account_migration.dart';
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   late Directory directory;
   late Box<dynamic> settings, catalog, messages, currentuser;
   late AccountRepository repository;
@@ -40,18 +43,28 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  LegacyAccountMigration migration({Future<void> Function()? beforePublish}) =>
+  LegacyAccountMigration migration(
+          {Future<void> Function()? beforePublish,
+          Future<VerifiedAccount> Function(Token)? verify,
+          Map<String, Box<dynamic>> extra = const {}}) =>
       LegacyAccountMigration(
+          verifyCredential: verify ??
+              (candidate) async => VerifiedAccount(
+                  token: candidate,
+                  userId: 'person-A',
+                  userEmail: 'a@example.invalid',
+                  displayName: 'Verified A'),
           repository: repository,
           storage: storage,
           legacyBoxes: {
             'settings': settings,
             'messages': messages,
-            'currentuser': currentuser
+            'currentuser': currentuser,
+            ...extra,
           },
           beforePublish: beforePublish);
 
-  test('cached identity resumes offline into a fresh namespace without getMe',
+  test('matching API identity can open a fresh account with its retained cache',
       () async {
     await settings.put('Token', token.toJson());
     await settings.put('theme', 'indigo');
@@ -68,24 +81,26 @@ void main() {
     final account = repository.accounts.single;
     expect(account.userId, 'person-A');
     expect(account.userEmail, 'a@example.invalid');
-    expect(account.displayName, 'Saved A');
+    expect(account.displayName, 'Verified A');
     expect(account.authState, AccountAuthState.signedIn);
     expect(repository.state.activeUid, account.uid);
     expect(settings.get('Token'), isNull);
     expect(settings.get('theme'), 'indigo');
     expect(messages.get('old'), containsPair('text', 'unowned cache'));
-    expect(
-        (await storage.open(account.uid)).boxes['messages']!.isEmpty, isTrue);
+    expect((await storage.open(account.uid)).boxes['messages']!.get('old'),
+        containsPair('text', 'unowned cache'));
   });
 
   test(
-      'restart handoff retains legacy favorites without assigning unowned rows',
+      'an offline backup keeps its credential and reopens matching favorites after restart',
       () async {
     final favorite = {'id': 'synthetic-room', 'title': 'Saved legacy room'};
     var favorites = await Hive.openBox<dynamic>('favorites');
     await currentuser.clear();
     await settings.put('Token', token.toJson());
-    expect(await migration().run(), isTrue);
+    expect(
+        await migration(verify: (_) async => throw StateError('offline')).run(),
+        isTrue);
     await favorites.put('synthetic-room', favorite);
     // A later verified self lookup can make the next startup eligible for handoff.
     await currentuser.put('me', {'id': 'person-A'});
@@ -99,23 +114,27 @@ void main() {
     repository = AccountRepository(accountsBox: catalog, settingsBox: settings);
     storage = AccountStorage();
     await repository.recover();
-    expect(await migration().run(), isFalse);
+    expect(await migration(extra: {'favorites': favorites}).run(), isFalse);
     final canonical = await storage.open(repository.state.activeUid!);
-    expect(canonical.boxes['favorites']!.values, isEmpty,
-        reason: 'Credential handoff must not claim unbound legacy cache rows');
+    expect(canonical.boxes['favorites']!.get('synthetic-room'), favorite);
     expect(favorites.get('synthetic-room'), favorite,
         reason: 'The legacy favorite is retained on disk, not deleted');
   });
 
-  test(
-      'missing cached identity defers without lookup or credential/cache changes',
+  test('mismatched cached identity cannot attach its data to the API account',
       () async {
-    await currentuser.clear();
+    await currentuser.put('me', {
+      'id': 'other-person',
+      'emails': ['a@example.invalid']
+    });
     await settings.put('Token', token.toJson());
     await messages.put('old', 'retained');
-    expect(await migration().run(), isTrue);
-    expect(repository.accounts, isEmpty);
-    expect(settings.get('Token'), token.toJson());
+    expect(await migration().run(), isFalse);
+    final account = repository.accounts.single;
+    expect(account.userId, 'person-A');
+    expect(
+        (await storage.open(account.uid)).boxes['messages']!.isEmpty, isTrue);
+    expect(settings.get('Token'), isNull);
     expect(messages.get('old'), 'retained');
   });
 
@@ -126,12 +145,12 @@ void main() {
         token: token, userId: 'person-A', userEmail: 'old@example.invalid'));
     final existing = await storage.open(staged.uid);
     await existing.boxes['messages']!.put('canonical', 'private');
-    expect(await migration().run(), isTrue);
+    expect(await migration().run(), isFalse);
     expect(repository.accounts.single.uid, staged.uid);
-    expect(repository.state.activeUid, isNull);
-    expect(repository.get(staged.uid)!.userEmail, 'old@example.invalid');
+    expect(repository.state.activeUid, staged.uid);
+    expect(repository.get(staged.uid)!.userEmail, 'a@example.invalid');
     expect(existing.boxes['messages']!.get('canonical'), 'private');
-    expect(settings.get('Token'), token.toJson());
+    expect(settings.get('Token'), isNull);
   });
 
   test('unbound handoff marker cannot reopen an existing orphan namespace',
@@ -169,6 +188,26 @@ void main() {
     expect(messages.get('draft'), 'retained');
   });
 
+  test('a newer catalog write supersedes in-flight credential verification',
+      () async {
+    await settings.put('Token', token.toJson());
+    final entered = Completer<void>();
+    final result = Completer<VerifiedAccount>();
+    final migrating = migration(verify: (_) {
+      entered.complete();
+      return result.future;
+    }).run();
+    final rejected = expectLater(migrating, throwsStateError);
+    await entered.future;
+    final newer = await repository.upsertVerified(
+        VerifiedAccount(token: token, userId: 'different-owner'));
+    result.complete(VerifiedAccount(token: token, userId: 'person-A'));
+    await rejected;
+    expect(repository.accounts.single.uid, newer.uid);
+    expect(repository.state.activeUid, isNull);
+    expect(settings.get('Token'), token.toJson());
+  });
+
   test('credential replacement during handoff prevents selection or retirement',
       () async {
     await settings.put('Token', token.toJson());
@@ -176,6 +215,8 @@ void main() {
     final started = Completer<void>();
     final release = Completer<void>();
     final migrator = LegacyAccountMigration(
+        verifyCredential: (candidate) async =>
+            VerifiedAccount(token: candidate, userId: 'person-A'),
         repository: repository,
         storage: storage,
         legacyBoxes: {

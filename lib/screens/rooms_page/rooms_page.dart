@@ -276,8 +276,8 @@ class _RoomsList extends StatelessWidget {
         ));
   }
 
-  void _contextMenu(
-      BuildContext context, Room room, LongPressStartDetails details) {
+  void _contextMenu(BuildContext context, Room room,
+      LongPressStartDetails details, String displayTitle) {
     final sections = ChatSections.capture();
     final api = context.read<WebexApis?>();
     bool currentSectionContext() =>
@@ -358,7 +358,7 @@ class _RoomsList extends StatelessWidget {
                 }
               },
             ),
-          roomFavoriteMenuItem<void>(context, room),
+          roomFavoriteMenuItem<void>(context, room, displayTitle: displayTitle),
           PopupMenuItem<void>(
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.block,
@@ -545,7 +545,8 @@ class _RoomsList extends StatelessWidget {
                                 context,
                                 row,
                                 room,
-                                (full) => _contextMenu(context, full, details)),
+                                (full) => _contextMenu(
+                                    context, full, details, room.title)),
                             onSecondaryTapDown: (details) => _withFullRoom(
                                 context,
                                 row,
@@ -555,7 +556,8 @@ class _RoomsList extends StatelessWidget {
                                     full,
                                     LongPressStartDetails(
                                         globalPosition: details.globalPosition,
-                                        localPosition: details.localPosition))),
+                                        localPosition: details.localPosition),
+                                    room.title)),
                             child: Semantics(
                               selected: selected,
                               button: true,

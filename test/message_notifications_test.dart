@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:awesome_notifications/awesome_notifications_platform_interface.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/services/notification_platform_native.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/core/apicontract.dart';
@@ -429,6 +430,8 @@ void main() {
   test(
       'stored token activation completing after logout cannot rebind notifications',
       () async {
+    useLegacyDatabases = true;
+    addTearDown(() => useLegacyDatabases = false);
     final session = DelayedUpdateSession(api);
     final work = app.applyStoredToken(
         Token(

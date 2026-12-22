@@ -101,14 +101,12 @@ class _ChatNotificationSettingsState extends State<ChatNotificationSettings> {
           title: 'Chat notifications',
           description:
               'Default for this account. Room choices take precedence.',
-          controlWidth: 200,
-          control: DropdownButton<bool>(
-            isExpanded: true,
+          control: SettingsDropdown<bool>(
             key: const ValueKey('chat-notifications-global'),
             value: _accountId == null
                 ? null
                 : widget.preferences.globalEnabled(_accountId!),
-            hint: const Text('Account unavailable'),
+            hint: 'Account unavailable',
             items: const [
               DropdownMenuItem(value: true, child: Text('Enabled')),
               DropdownMenuItem(value: false, child: Text('Disabled')),

@@ -1,3 +1,4 @@
+import 'package:webexlite/core/services/app_logging.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:webexapis/webexapis.dart';
@@ -145,9 +146,17 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
         }
 
         if (!current()) return;
+        if (previous != null) {
+          logAppDebug(AppDebugEvent.messageCache, AppDebugOutcome.hit);
+        }
         emit(previous?.copyWith(isRefreshing: true) ?? MessagesLoading());
 
         try {
+          logAppDebug(
+              AppDebugEvent.messageCache,
+              previous == null
+                  ? AppDebugOutcome.fetch
+                  : AppDebugOutcome.refresh);
           final response =
               await webexApis.getMessages(max: maxItems, roomId: event.roomId);
           // Mercury bursts can overlap REST requests. Only the newest request
@@ -158,14 +167,9 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                 .map((item) {
                   try {
                     return Message.fromJson(item as Map<String, dynamic>);
-                  } catch (e, st) {
-                    logger?.error(
-                      'Error parsing API message',
-                      source: 'MessagesBloc',
-                      stackTrace: st,
-                      extra: {'json_data': item},
-                      tags: {'parsing_context': 'api_message'},
-                    );
+                  } catch (_) {
+                    logger?.error('Error parsing API message',
+                        source: 'MessagesBloc');
                     return null;
                   }
                 })
@@ -234,12 +238,9 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
                         refreshError: 'Could not refresh messages.'),
                     event.roomId));
           }
-        } catch (e, st) {
+        } catch (_) {
           if (!_active || generation != _loadGeneration || emit.isDone) return;
-          logger?.error('Error during API call',
-              source: 'MessagesBloc',
-              stackTrace: st,
-              extra: {'room_id': event.roomId});
+          logger?.error('Error during API call', source: 'MessagesBloc');
           emit(previous == null
               ? MessagesError('Could not load messages.')
               : _withMutations(
@@ -343,12 +344,9 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           _position = _HistoryPosition.fromPage(page);
         }
         _publishOlder(emit, messages);
-      } catch (e, st) {
+      } catch (_) {
         if (!_active || generation != _loadGeneration || emit.isDone) return;
-        logger?.error('Error loading more messages',
-            source: 'MessagesBloc',
-            stackTrace: st,
-            extra: {'error': e.toString()});
+        logger?.error('Error loading more messages', source: 'MessagesBloc');
         final latest =
             state is MessagesLoaded ? state as MessagesLoaded : currentState;
         emit(latest.copyWith(

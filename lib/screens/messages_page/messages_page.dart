@@ -13,7 +13,6 @@ import '../../core/constants/constants.dart';
 import '../../core/services/mercury_events.dart';
 import '../../core/services/local_unread.dart';
 import '../../core/services/person_cache.dart';
-import '../../core/services/history_snapshot_pages.dart';
 import '../../core/services/message_notifications.dart';
 import '../../custom/widgets/overlay.dart';
 import '../../custom/widgets/anchored_context_menu.dart';
@@ -100,6 +99,8 @@ class _MessagesPageState extends State<MessagesPage>
   bool _unreadPickerOpen = false;
   Route<dynamic>? _unreadRoute;
   PopupRoute<dynamic>? _conversationMenuRoute;
+  final _favoriteComposerKey = GlobalKey();
+  int _favoriteConfirmationRevision = 0;
   WebexApis? _boundApi;
   int _jumpRevision = 0;
   bool _jumpLoading = false;
@@ -118,7 +119,6 @@ class _MessagesPageState extends State<MessagesPage>
     super.initState();
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
-    legacyAccountProfile.addListener(_legacyIdentityChanged);
     _notifications = widget.notifications ?? messageNotifications;
     _boundApi = context.read<WebexApis>();
     _notifications.trackVisibleRoom(
@@ -271,19 +271,6 @@ class _MessagesPageState extends State<MessagesPage>
     unawaited(_loadAccount());
   }
 
-  void _legacyIdentityChanged() {
-    final api = _boundApi;
-    if (!mounted || _identityKnown || api == null) return;
-    final identity = verifiedLegacyChatIdentity(api);
-    if (identity == null) return;
-    setState(() {
-      _account = identity;
-      _identityAccountGeneration = currentAccountGeneration;
-      _accountError = false;
-      _renderMarkdown = _readMarkdownPreference();
-    });
-  }
-
   String? _credentialFingerprint(WebexApis api) {
     try {
       final accessToken = api.token?.accessToken;
@@ -319,14 +306,12 @@ class _MessagesPageState extends State<MessagesPage>
     final coordinator = accountCoordinator;
     final canonical = coordinator?.currentContext;
     final localOwner = canonical != null &&
-            coordinator?.legacyMode == false &&
             coordinator?.activeUid == canonical.uid &&
             canonical.uid == canonical.account.uid &&
             identical(canonical.api, api) &&
             canonical.account.userId.trim().isNotEmpty
         ? canonical
         : null;
-    final legacy = localOwner == null ? verifiedLegacyChatIdentity(api) : null;
     if (localOwner != null) {
       // Seed ownership synchronously before the first timeline frame.
       // Optional metadata refresh does not gate the saved account.
@@ -339,13 +324,11 @@ class _MessagesPageState extends State<MessagesPage>
       };
       _identityAccountGeneration = generation;
       _renderMarkdown = _readMarkdownPreference();
-    } else if (legacy != null || remembered != null) {
-      _account = Map<String, dynamic>.of(legacy ?? remembered!.account);
+    } else if (remembered != null) {
+      _account = Map<String, dynamic>.of(remembered.account);
       _identityAccountGeneration = generation;
       _renderMarkdown = _readMarkdownPreference();
     }
-    // The legacy profile is already verified for this exact live credential.
-    if (legacy != null) return;
     final expectedId = localOwner?.account.userId ?? remembered?.account['id'];
     bool isCurrent() =>
         mounted &&
@@ -368,7 +351,6 @@ class _MessagesPageState extends State<MessagesPage>
       if (!isCurrent()) return;
       if (localOwner == null &&
           _credentialFingerprint(api) != credentialFingerprint) {
-        _legacyIdentityChanged();
         if (!_identityKnown) setState(() => _accountError = true);
         return;
       }
@@ -501,58 +483,65 @@ class _MessagesPageState extends State<MessagesPage>
       _peopleRetryAt.clear();
     }
     final cache = PersonCache(api);
-    final cached = cache.read(email: key);
-    // A page-level future is only a debounce, not an indefinite cache that can
-    // bypass the stored row's eight-hour expiry or strand an offline fallback.
-    if (cached?.isFresh != true &&
-        !DateTime.now().isBefore(_peopleRetryAt[key] ?? DateTime(1970))) {
+    final retryAt = _peopleRetryAt[key];
+    if (retryAt != null && !DateTime.now().isBefore(retryAt)) {
       _people.remove(key);
     }
-    return _people.putIfAbsent(key, () {
-      final generation = currentAccountGeneration;
-      bool current() =>
-          mounted &&
-          generation == currentAccountGeneration &&
-          identical(api, context.read<WebexApis>());
-      String name(Map<String, dynamic> row) => row['displayName'] is String &&
-              (row['displayName'] as String).isNotEmpty
-          ? row['displayName'] as String
-          : email;
-      Future<String> resolve(PersonCacheEntry? entry) {
-        if (!current()) return Future.value(email);
-        if (entry?.isFresh == true) return Future.value(name(entry!.data));
-        Future<String> refresh() => cache
-                .load(
-                    email: key,
-                    force: cache.hasDeferredStore,
-                    isCurrent: current)
-                .then((row) {
-              final value = name(row);
-              if (current() && cache.read(email: key)?.isFresh == true) {
-                _peopleRetryAt.remove(key);
-              }
-              if (current() && entry != null) {
-                setState(() {
-                  _people[key] = Future.value(value);
-                });
-              }
-              return value;
-            }, onError: (Object _) => entry == null ? email : name(entry.data));
-        // Keep the old label on screen while a stale entry is refreshed.
-        if (entry != null) {
-          unawaited(afterHistoryFrame().then((_) async {
-            if (current()) await refresh();
-          }));
-          return Future.value(name(entry.data));
-        }
-        return refresh();
+    return _people.putIfAbsent(key, () async {
+      bool current() => _ownsPeopleCache(owner);
+      final cached = cache.hasDeferredStore
+          ? await cache.readDisplayName(key)
+          : cache.read(email: key);
+      if (!current()) return email;
+      if (cached != null) {
+        _peopleRetryAt.remove(key);
+        return _personDisplayName(cached.data, email);
       }
-
-      _peopleRetryAt[key] = DateTime.now().add(const Duration(seconds: 30));
-      return cache.hasDeferredStore
-          ? cache.readDisplayName(key).then(resolve)
-          : resolve(cached);
+      try {
+        final row = await cache.load(email: key, isCurrent: current);
+        if (current()) _peopleRetryAt.remove(key);
+        return _personDisplayName(row, email);
+      } catch (_) {
+        if (current()) {
+          _peopleRetryAt[key] = DateTime.now().add(const Duration(seconds: 30));
+        }
+        return email;
+      }
     });
+  }
+
+  bool _ownsPeopleCache((WebexApis, int, Object?) owner) =>
+      mounted &&
+      owner == _peopleOwner &&
+      owner.$2 == currentAccountGeneration &&
+      identical(owner.$1, context.read<WebexApis>()) &&
+      identical(owner.$3, peopleDatabase ?? deferredPeopleCache) &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery;
+
+  String _personDisplayName(Map<String, dynamic> row, String email) {
+    final name = row['displayName'];
+    return name is String && name.isNotEmpty ? name : email;
+  }
+
+  void _refreshPeople() {
+    final owner = _peopleOwner;
+    if (owner == null || !_ownsPeopleCache(owner)) return;
+    final cache = PersonCache(owner.$1);
+    for (final email in _people.keys.toList()) {
+      unawaited(cache
+          .load(
+              email: email,
+              force: true,
+              isCurrent: () => _ownsPeopleCache(owner))
+          .then<void>((row) {
+        if (!_ownsPeopleCache(owner)) return;
+        setState(() {
+          _peopleRetryAt.remove(email);
+          _people[email] = Future.value(_personDisplayName(row, email));
+        });
+      }, onError: (Object _) {}));
+    }
   }
 
   void _loadRoom() {
@@ -576,6 +565,10 @@ class _MessagesPageState extends State<MessagesPage>
   @override
   void didUpdateWidget(covariant MessagesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.roomId != widget.roomId ||
+        oldWidget.isActive != widget.isActive) {
+      _favoriteConfirmationRevision++;
+    }
     if (oldWidget.isActive && !widget.isActive) {
       _dismissConversationMenu();
       _clearTargetContext();
@@ -610,7 +603,6 @@ class _MessagesPageState extends State<MessagesPage>
     _clearTargetContext();
     _notifications.untrackVisibleRoom(this);
     WidgetsBinding.instance.removeObserver(this);
-    legacyAccountProfile.removeListener(_legacyIdentityChanged);
     _unread?.removeListener(_unreadChanged);
     _mercurySubscription?.cancel();
     _threads.dispose();
@@ -973,6 +965,7 @@ class _MessagesPageState extends State<MessagesPage>
   PopupMenuItem<String> _favoriteMenuItem() {
     final roomId = widget.roomId;
     final room = widget.room;
+    final revision = _favoriteConfirmationRevision;
     return roomFavoriteMenuItem<String>(
       context,
       room?.id == roomId
@@ -983,7 +976,16 @@ class _MessagesPageState extends State<MessagesPage>
               type: widget.roomType,
               creatorId: '',
               created: ''),
+      displayTitle: widget.roomTitle,
       isCurrent: () => widget.isActive && widget.roomId == roomId,
+      canConfirm: () => _favoriteConfirmationRevision == revision,
+      confirmationBottomInset: () {
+        final composer = _favoriteComposerKey.currentContext;
+        final height = composer?.size?.height ?? 0;
+        return (height - MediaQuery.paddingOf(context).bottom)
+            .clamp(0.0, height)
+            .toDouble();
+      },
       onMenuRoute: (route) => _conversationMenuRoute = route,
     );
   }
@@ -1063,7 +1065,10 @@ class _MessagesPageState extends State<MessagesPage>
             tooltip: 'Conversation options',
             onSelected: (action) {
               if (action == 'unread') _showUnread();
-              if (action == 'refresh') _refresh();
+              if (action == 'refresh') {
+                _refreshPeople();
+                _refresh();
+              }
               if (action == 'markdown') _toggleMarkdown();
               if (action == 'profile') {
                 Navigator.push(
@@ -1297,13 +1302,16 @@ class _MessagesPageState extends State<MessagesPage>
                   : 'Loading messages…')
             ]));
           })),
-          MessageComposer(
-              key: ValueKey('composer-${widget.roomId}'),
-              roomId: widget.roomId,
-              roomTitle: widget.roomTitle,
-              parentId: _replyThreadId,
-              onCancelReply: () => setState(() => _replyThreadId = null),
-              onSent: _refresh),
+          KeyedSubtree(
+            key: _favoriteComposerKey,
+            child: MessageComposer(
+                key: ValueKey('composer-${widget.roomId}'),
+                roomId: widget.roomId,
+                roomTitle: widget.roomTitle,
+                parentId: _replyThreadId,
+                onCancelReply: () => setState(() => _replyThreadId = null),
+                onSent: _refresh),
+          ),
         ]));
   }
 

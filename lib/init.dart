@@ -28,7 +28,7 @@ import 'core/services/desktop_message_alerts.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
 import 'core/services/legacy_account_migration.dart';
-import 'core/services/legacy_account_profile.dart';
+import 'core/services/legacy_database_policy.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
 import 'core/services/message_notifications.dart';
@@ -108,7 +108,8 @@ String? get startupChatCacheScope {
           ? uid
           : null;
     }
-    return accounts.isEmpty &&
+    return useLegacyDatabases &&
+            accounts.isEmpty &&
             settings.get(Constants().tokenSettingsKey) != null
         ? _legacyChatCacheScope
         : null;
@@ -163,6 +164,7 @@ HistoryStorage? _historyStorage;
 Map<String, HistoryCache> _historyCaches = const {};
 
 Future<Box<dynamic>> _legacyBox(String name) async {
+  requireLegacyDatabases();
   final existing = legacyDatabaseBoxes[name];
   if (existing != null && existing.isOpen) return existing;
   final load = _legacyBoxLoader;
@@ -177,6 +179,7 @@ Box<dynamic> _protectDatabase(Box<dynamic> box) =>
 
 /// Backup and restore deliberately request the complete legacy store set.
 Future<Map<String, BoxBase<dynamic>>> openLegacyBackupBoxes() async {
+  requireLegacyDatabases();
   final stores = <String, BoxBase<dynamic>>{};
   for (final name in const {
     'settings',
@@ -191,6 +194,10 @@ Future<Map<String, BoxBase<dynamic>>> openLegacyBackupBoxes() async {
     'favorites',
     'webexlite',
   }) {
+    if (name == 'settings') {
+      stores[name] = settingsDatabase!;
+      continue;
+    }
     final existing = legacyDatabaseBoxes[name];
     final history = _historyStorage;
     stores[name] = history != null &&
@@ -209,7 +216,6 @@ UnreadRoomSnapshots? get accountUnreadSnapshots {
   final history = coordinator?.storage.historyStorage;
   final owner = coordinator?.currentContext;
   if (coordinator == null ||
-      coordinator.legacyMode ||
       history?.directory == null ||
       owner == null ||
       !identical(owner.storage.preferences, accountPreferencesDatabase)) {
@@ -241,7 +247,9 @@ HistoryCache? get roomsStore {
 HistoryCache? get attachmentHistory => _historyFor(
     'webexlite',
     accountCoordinator?.currentContext?.storage.boxes['webexlite'] ??
-        (_legacyBoxLoader == null && Hive.isBoxOpen('webexlite')
+        (useLegacyDatabases &&
+                _legacyBoxLoader == null &&
+                Hive.isBoxOpen('webexlite')
             ? _protectDatabase(Hive.box<dynamic>('webexlite'))
             : null));
 
@@ -268,7 +276,9 @@ Future<void> invalidateRoomsInboxForRestore(Iterable<String> uids,
     });
   }
 
-  await invalidate(_historyStorage, AccountStorage.roomsInboxName);
+  if (useLegacyDatabases) {
+    await invalidate(_historyStorage, AccountStorage.roomsInboxName);
+  }
   for (final uid in uids) {
     await invalidate(accountStorage,
         AccountStorage.namespace(uid, AccountStorage.roomsInboxName));
@@ -328,7 +338,7 @@ final chatNotificationPreferences = ChatNotificationPreferences(
     final context = coordinator?.currentContext;
     final box = context?.account.userId == accountId
         ? context?.storage.preferences
-        : coordinator == null || coordinator.legacyMode
+        : coordinator == null
             ? settingsDatabase
             : null;
     return ChatNotificationStore(
@@ -346,6 +356,39 @@ final chatNotificationPreferences = ChatNotificationPreferences(
 int _appleAlertPublication = 0;
 bool _startingAndroidAlertAccount = false;
 
+AccountContext? _currentMessageAlertContext() {
+  final context = accountCoordinator?.currentContext;
+  if (databaseRestoreInProgress.value ||
+      databaseRestoreNeedsRecovery ||
+      !identical(context?.api, activeWebexApi.value)) {
+    return null;
+  }
+  return context;
+}
+
+String? _androidAlertUnavailableReason(
+    AccountContext? context, bool suspending) {
+  final coordinator = accountCoordinator;
+  final api = activeWebexApi.value;
+  if (databaseRestoreNeedsRecovery) return 'restore_recovery_required';
+  if (databaseRestoreInProgress.value) return 'account_transition';
+  if (suspending) return 'account_authority_suspended';
+  if (coordinator == null) return 'account_services_unavailable';
+  if (context != null) {
+    return context.account.token == null ? 'account_token_missing' : null;
+  }
+  if (coordinator.currentContext != null) return 'account_context_mismatch';
+  if (coordinator.pendingCredentialRecovery) {
+    return 'legacy_migration_pending';
+  }
+  final selected = coordinator.activeUid;
+  final record = selected == null ? null : coordinator.repository.get(selected);
+  if (record != null && record.token == null) return 'account_token_missing';
+  return api != null || selected != null
+      ? 'account_context_missing'
+      : 'no_active_account';
+}
+
 void syncMessageAlerts({bool restoring = false}) {
   if (kIsWeb) return;
   final target = defaultTargetPlatform;
@@ -354,19 +397,19 @@ void syncMessageAlerts({bool restoring = false}) {
       !isDesktopMessageAlertTarget) {
     return;
   }
-  final context = accountCoordinator?.currentContext;
-  final account = restoring ||
-          databaseRestoreInProgress.value ||
-          databaseRestoreNeedsRecovery ||
-          !identical(context?.api, activeWebexApi.value)
-      ? null
-      : context?.account;
+  final context = restoring ? null : _currentMessageAlertContext();
+  final account = context?.account;
   if (target == TargetPlatform.android) {
     if (_startingAndroidAlertAccount) return;
     final policy = account == null || context == null
         ? null
         : _resolvedAndroidAlertPolicy(context);
-    publishAndroidAlertAccount(policy == null ? null : account, policy ?? const {});
+    unawaited(publishAndroidAlertAccount(
+      policy == null ? null : account,
+      policy ?? const {},
+      preferencesUnavailable: account != null && policy == null,
+      unavailableReason: _androidAlertUnavailableReason(context, restoring),
+    ));
     return;
   }
   final preferences = account == null
@@ -411,7 +454,8 @@ Map<String, Object>? _resolvedAndroidAlertPolicy(AccountContext context) {
     if (entry is! Map || entry['enabled'] is! bool) return null;
     final rooms = entry['rooms'];
     if (rooms is! Map ||
-        rooms.entries.any((entry) => entry.key is! String || entry.value is! bool)) {
+        rooms.entries
+            .any((entry) => entry.key is! String || entry.value is! bool)) {
       return null;
     }
     return {
@@ -453,76 +497,15 @@ int currentAccountGeneration = 0;
 // removed. Storage publication alone must not start a session mid-restore.
 final databaseRestoreInProgress = ValueNotifier<bool>(false);
 final activeWebexApi = ValueNotifier<WebexApis?>(null);
-final _legacyProfiles = LegacyAccountProfileHydrator(currentSession: () {
-  final coordinator = accountCoordinator;
-  final api = activeWebexApi.value;
-  final settings = settingsDatabase;
-  final box = currentUserDatabase;
-  if (coordinator == null ||
-      !coordinator.legacyMode ||
-      coordinator.busy ||
-      api == null ||
-      settings == null ||
-      box == null) {
-    return null;
-  }
-  final generation = currentAccountGeneration;
-  final state = coordinator.repository.state.toMap();
-  bool current() =>
-      identical(accountCoordinator, coordinator) &&
-      coordinator.legacyMode &&
-      coordinator.accounts.isEmpty &&
-      coordinator.currentContext == null &&
-      coordinator.activeUid == null &&
-      identical(activeWebexApi.value, api) &&
-      identical(_legacyAccountServices?.current, api) &&
-      identical(settingsDatabase, settings) &&
-      identical(currentUserDatabase, box) &&
-      identical(legacyDatabaseBoxes['currentuser'], box) &&
-      generation == currentAccountGeneration &&
-      !databaseRestoreInProgress.value &&
-      !databaseRestoreNeedsRecovery &&
-      const DeepCollectionEquality()
-          .equals(state, coordinator.repository.state.toMap());
-  return LegacyProfileSession(
-      api: api,
-      settings: settings,
-      profileBox: box,
-      isCurrent: current,
-      commit: (write) => coordinator.runSnapshot(write));
-});
-
-/// Verified display metadata only; it never claims ownership of imported caches.
-final ValueNotifier<Map<String, dynamic>?> legacyAccountProfile =
-    _legacyProfiles.profile;
-final ValueNotifier<bool> legacyProfileLoading = _legacyProfiles.loading;
-
-/// Returns the identity verified for the currently published legacy credential.
-Map<String, dynamic>? verifiedLegacyChatIdentity(WebexApis api) =>
-    _legacyProfiles.verifiedChatIdentity(api);
-
-Future<void> refreshLegacyAccountProfile() {
-  _observeLegacyProfileAuthority();
-  return _legacyProfiles.refresh();
-}
-
-bool _legacyProfileObserversAttached = false;
-void _observeLegacyProfileAuthority() {
-  if (_legacyProfileObserversAttached) return;
-  _legacyProfileObserversAttached = true;
-  activeWebexApi.addListener(_legacyProfiles.invalidate);
-  databaseRestoreInProgress.addListener(() {
-    if (databaseRestoreInProgress.value) _legacyProfiles.invalidate();
-  });
-  _observeMessageAlertAuthority();
-}
-
 bool _messageAlertObserversAttached = false;
 void _observeMessageAlertAuthority() {
   if (_messageAlertObserversAttached) return;
   _messageAlertObserversAttached = true;
   activeWebexApi.addListener(() {
-    if (activeWebexApi.value == null) syncMessageAlerts();
+    if ((!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ||
+        activeWebexApi.value == null) {
+      syncMessageAlerts();
+    }
   });
   chatNotificationPreferences.addListener(syncMessageAlerts);
   databaseRestoreInProgress.addListener(syncMessageAlerts);
@@ -537,8 +520,6 @@ Future<void> stopServicesForStartupExit() async {
   ++currentAccountGeneration;
   messageDrafts.detach();
   await messageDrafts.drain;
-  _pendingLegacyConnection = null;
-  _pendingLegacyAuthority = null;
   activeWebexApi.value = null;
   token = null;
   accessToken = null;
@@ -552,9 +533,6 @@ Future<void> stopServicesForStartupExit() async {
   final coordinator = accountCoordinator;
   await coordinator?.close();
   if (identical(accountCoordinator, coordinator)) accountCoordinator = null;
-  final legacy = _legacyAccountServices;
-  await legacy?.update(null);
-  if (identical(_legacyAccountServices, legacy)) _legacyAccountServices = null;
   await _serviceSession.update(null);
 }
 
@@ -563,8 +541,6 @@ Future<void> pauseServicesForDatabaseRestore(
   ++currentAccountGeneration;
   messageDrafts.detach();
   accountPreferencesDatabase = null;
-  _pendingLegacyConnection = null;
-  _pendingLegacyAuthority = null;
   currentUserEmail = null;
   messageNotifications.endSession();
   activeWebexApi.value = null;
@@ -573,11 +549,12 @@ Future<void> pauseServicesForDatabaseRestore(
   await databaseRestoreUiBarrier?.call();
   await messageDrafts.drain;
   // Drain queued service changes and close Mercury before touching databases.
-  await (services ?? _legacyAccountServices ?? _serviceSession).update(null);
+  await (services ?? _serviceSession).update(null);
 }
 
 Future<WebexApis?> resumeServicesAfterDatabaseRestore(
     {WebexServiceSession? services}) async {
+  requireLegacyDatabases();
   final activeServices = services ?? _serviceSession;
   final key = Constants().tokenSettingsKey;
   while (true) {
@@ -609,7 +586,9 @@ Future<void> clearCurrentAccountIdentity() async {
   ++currentAccountGeneration;
   messageNotifications.endSession();
   currentUserEmail = null;
-  await currentUserDatabase?.delete('me');
+  if (_canonicalAccounts || useLegacyDatabases) {
+    await currentUserDatabase?.delete('me');
+  }
 }
 
 PackerLogger? logger;
@@ -661,7 +640,6 @@ Future<void> _initConfig() async {
 }
 
 Future<void> _initDatabase() async {
-  logger?.debug('start', source: 'initDatabase');
   await startupPhase(StartupPhase.ownership, acquireStorageOwnership);
   StartupBreadcrumbs.record(StartupBreadcrumb.writerAcquired);
   String? directory;
@@ -685,29 +663,25 @@ Future<void> _initDatabase() async {
 Future<void> openStartupDatabases({
   required String? directory,
   Future<Box<dynamic>> Function()? catalogOpener,
+  Future<Box<dynamic>> Function(String)? legacyBoxOpener,
 }) async {
   legacyDatabaseBoxes.clear();
   final loading = <String, Future<Box<dynamic>>>{};
-  _legacyBoxLoader = (name) => loading.putIfAbsent(
-      name,
-      () => startupPhase(
-              name == Constants().settingsDatabaseFileName
-                  ? StartupPhase.protectedSettings
-                  : StartupPhase.legacyDatabase, () async {
-            if (directory != null) {
-              for (final suffix in const ['hive', 'hivec']) {
-                final file = File('${directory}/${name.toLowerCase()}.$suffix');
-                if (await file.exists()) {
-                  debugPrint(
-                      'WebexLite startup store=$name type=$suffix bytes=${await file.length()}');
-                }
-              }
-            }
-            debugPrint('WebexLite startup opening store=$name');
-            final box = await _openLegacyStartupBox(name, directory);
-            debugPrint('WebexLite startup opened store=$name');
-            return box;
-          }));
+  _legacyBoxLoader = !useLegacyDatabases
+      ? null
+      : (name) => loading.putIfAbsent(
+            name,
+            () => startupPhase(StartupPhase.legacyDatabase, () async {
+              await _logStartupStore(directory, name);
+              await guardHiveOpen(directory, name);
+              final box = await (legacyBoxOpener ??
+                  (name) => Hive.openBox<dynamic>(name,
+                      crashRecovery: false,
+                      compactionStrategy: (_, __) => false))(name);
+              debugPrint('WebexLite startup opened store=$name');
+              return box;
+            }),
+          );
   _historyStorage = HistoryStorage(directory, segmentRecords: true);
   restoreControlDatabase = _protectDatabase(
       await startupPhase(StartupPhase.restoreControl, () async {
@@ -728,7 +702,9 @@ Future<void> openStartupDatabases({
     debugPrint('WebexLite startup settings journal ready');
   }
   StartupBreadcrumbs.record(StartupBreadcrumb.openingSettings);
-  settingsDatabase = await _legacyBox(Constants().settingsDatabaseFileName);
+  databaseRecovery?.checkAccess();
+  settingsDatabase = _protectDatabase(await startupPhase(
+      StartupPhase.protectedSettings, () => _openStartupSettings(directory)));
   StartupBreadcrumbs.record(StartupBreadcrumb.settingsOpened);
   settingsDatabaseFilePath = settingsDatabase?.path;
   databaseDirectory = directory == null ? null : Directory(directory);
@@ -741,16 +717,27 @@ Future<void> openStartupDatabases({
   await _applyStartupChatCacheRequest();
 }
 
-Future<Box<dynamic>> _openLegacyStartupBox(
-    String name, String? directory) async {
-  if (name != Constants().settingsDatabaseFileName) {
-    await guardHiveOpen(directory, name);
-    return Hive.openBox<dynamic>(name,
-        crashRecovery: false, compactionStrategy: (_, __) => false);
+Future<void> _logStartupStore(String? directory, String name) async {
+  if (directory != null) {
+    for (final suffix in const ['hive', 'hivec']) {
+      final file = File('$directory/${name.toLowerCase()}.$suffix');
+      if (await file.exists()) {
+        debugPrint(
+            'WebexLite startup store=$name type=$suffix bytes=${await file.length()}');
+      }
+    }
   }
+  debugPrint('WebexLite startup opening store=$name');
+}
+
+Future<Box<dynamic>> _openStartupSettings(String? directory) async {
+  final name = Constants().settingsDatabaseFileName;
+  await _logStartupStore(directory, name);
   try {
-    return await Hive.openBox<dynamic>(name,
+    final box = await Hive.openBox<dynamic>(name,
         crashRecovery: false, compactionStrategy: (_, __) => false);
+    debugPrint('WebexLite startup opened store=$name');
+    return box;
   } on FormatException {
     throw const SettingsIssue(
         SettingsStep.finalHiveOpen, SettingsReason.hiveDecode);
@@ -774,13 +761,10 @@ Future<void> initApp() async {
         ?.warn(diagnostic, source: 'storage-capacity')
         .catchError((Object _) {}));
   };
-  logger?.debug("start", source: 'initApp');
   await startupPhase(
       StartupPhase.environment, () => dotenv.load(fileName: '.env'),
       retrySafe: true);
-  logger?.debug("dotenv loaded", source: 'initApp');
   await startupPhase(StartupPhase.databaseInitialization, _initDatabase);
-  logger?.debug("database initialized", source: 'initApp');
 
   // Optional notification setup starts after the bootstrap's first frame and
   // does not gate local storage or the inbox. Permission still requires an
@@ -800,7 +784,6 @@ Future<void> initApp() async {
       StartupPhase.logging,
       () async =>
           await logger?.log('Application initialized', source: 'initApp'));
-  logger?.debug("cloud initialized", source: 'initApp');
 }
 
 Future<void> _initCloud() async {}
@@ -812,122 +795,11 @@ Future<WebexApis?> initServices({WebexServiceSession? services}) async {
   if (accountsDatabase != null) {
     await initializeAccountServices();
     databaseRecovery?.checkAccess();
-    final coordinator = accountCoordinator!;
-    if (coordinator.legacyMode && !databaseRestoreNeedsRecovery) {
-      return resumeLegacyAccountServices(
-          coordinator: coordinator,
-          expectedCredential:
-              settingsDatabase?.get(Constants().tokenSettingsKey),
-          expectedState: coordinator.repository.state,
-          services: services);
-    }
     return activeWebexApi.value;
   }
+  if (!useLegacyDatabases) return null;
   final storedToken = settingsDatabase?.get(Constants().tokenSettingsKey);
   return applyStoredToken(storedToken, services: services);
-}
-
-/// Resumes the original unbound runtime only under explicit coordinator authority.
-Future<WebexApis?> resumeLegacyAccountServices({
-  required AccountCoordinator coordinator,
-  required dynamic expectedCredential,
-  required AccountState expectedState,
-  WebexServiceSession? services,
-}) async {
-  _observeLegacyProfileAuthority();
-  const equality = DeepCollectionEquality();
-  // Snapshot before the coordinator busy notification can invoke other writers.
-  final credential = jsonDecode(jsonEncode(expectedCredential));
-  final state = expectedState.toMap();
-  final activeServices = services ?? _serviceSession;
-  bool ownsCredential() =>
-      identical(accountCoordinator, coordinator) &&
-      !databaseRestoreNeedsRecovery &&
-      equality.equals(coordinator.repository.state.toMap(), state) &&
-      equality.equals(
-          settingsDatabase?.get(Constants().tokenSettingsKey), credential);
-  return coordinator.runLegacySession(
-      (ownsSession) async {
-        final saved =
-            Token.fromStorage(Map<String, dynamic>.from(credential as Map));
-        if (saved.accessToken.isEmpty) {
-          throw const FormatException('Missing credential');
-        }
-        _publishAccountContext(null);
-        if (_legacyBoxLoader != null) {
-          for (final name in const {
-            'currentuser',
-            'block',
-            'favorites',
-          }) {
-            if (!ownsSession()) throw StateError('Legacy session superseded');
-            await _legacyBox(name);
-          }
-        }
-        final api = await activeServices.prepare(saved);
-        if (!ownsSession()) throw StateError('Legacy session superseded');
-        _bindHistory(_historyStorage, null);
-        // All caches belong to this sole legacy runtime, never a canonical UID.
-        currentUserDatabase = legacyDatabaseBoxes['currentuser'];
-        blockDatabase = legacyDatabaseBoxes['block'];
-        peopleDatabase = legacyDatabaseBoxes['people'];
-        searchDatabase = legacyDatabaseBoxes['search'];
-        roomsDatabase = legacyDatabaseBoxes['rooms'];
-        messagesDatabase = legacyDatabaseBoxes['messages'];
-        meetingsDatabase = legacyDatabaseBoxes['meetings'];
-        callsDatabase = legacyDatabaseBoxes['calls'];
-        favoritesDatabase = legacyDatabaseBoxes['favorites'];
-        accountPreferencesDatabase = legacyDatabaseBoxes['settings'];
-        token = saved;
-        accessToken = saved.accessToken;
-        _legacyAccountServices = activeServices;
-        _pendingLegacyConnection = api;
-        _pendingLegacyAuthority = ownsCredential;
-        if (api != null) messageNotifications.bind(api);
-        activeWebexApi.value = api;
-        return api;
-      },
-      canActivate: ownsCredential,
-      stop: () async {
-        // Invalidate UI before draining the transport, including canceled entry.
-        final api = activeServices.current;
-        if (identical(accountCoordinator, coordinator) &&
-            (activeWebexApi.value == null ||
-                identical(activeWebexApi.value, api))) {
-          await pauseServicesForDatabaseRestore(services: activeServices);
-        } else {
-          await activeServices.update(null);
-        }
-        if (identical(_legacyAccountServices, activeServices)) {
-          _legacyAccountServices = null;
-        }
-      });
-}
-
-WebexServiceSession? _legacyAccountServices;
-WebexApis? _pendingLegacyConnection;
-bool Function()? _pendingLegacyAuthority;
-
-/// Called only after the restored authenticated shell has painted its caches.
-void startRestoredLegacySession(WebexApis api) {
-  final coordinator = accountCoordinator;
-  if (!(_pendingLegacyAuthority?.call() ?? false) ||
-      !identical(_pendingLegacyConnection, api) ||
-      !identical(activeWebexApi.value, api) ||
-      !identical(_legacyAccountServices?.current, api) ||
-      coordinator == null ||
-      !coordinator.legacyMode ||
-      coordinator.busy ||
-      coordinator.accounts.isNotEmpty ||
-      coordinator.activeUid != null ||
-      databaseRestoreInProgress.value ||
-      databaseRestoreNeedsRecovery) {
-    return;
-  }
-  _pendingLegacyConnection = null;
-  _pendingLegacyAuthority = null;
-  _legacyAccountServices?.connect();
-  unawaited(refreshLegacyAccountProfile().catchError((Object _) {}));
 }
 
 /// Wires the account authority once. Optional factories keep native vault and
@@ -979,6 +851,7 @@ Future<void> _initializeAccountServices({
     await startupPhase(StartupPhase.accountRecovery, repository.recover);
   }
   if (!interruptedRestore &&
+      useLegacyDatabases &&
       _legacyBoxLoader != null &&
       settings.get(Constants().tokenSettingsKey) != null) {
     await _legacyBox('currentuser');
@@ -1004,23 +877,40 @@ Future<void> _initializeAccountServices({
               },
       );
   final verify = verifyCandidate ?? _verifyAccountCandidate;
-  final migration = LegacyAccountMigration(
-    repository: repository,
-    storage: stores,
-    legacyBoxes: legacyDatabaseBoxes,
-    beforePublish: () async {
-      // Retire the sole legacy transport before publishing a canonical account.
-      await pauseServicesForDatabaseRestore();
-    },
-  );
+  final migration = !useLegacyDatabases
+      ? null
+      : LegacyAccountMigration(
+          repository: repository,
+          storage: stores,
+          legacyBoxes: {...legacyDatabaseBoxes, 'settings': settings},
+          verifyCredential: verify,
+          openLegacyBoxes:
+              _legacyBoxLoader == null ? null : openLegacyBackupBoxes,
+          beforePublish: () async {
+            // Retire the sole legacy transport before publishing a canonical account.
+            await pauseServicesForDatabaseRestore();
+          },
+        );
   final coordinator = AccountCoordinator(
     repository: repository,
     storage: stores,
     verifyCandidate: verify,
     sessionFactory:
         sessionFactory ?? (owner) => _accountSession(repository, owner),
-    migrateLegacy: migration.run,
-    captureLegacyHandoff: migration.captureHandoff,
+    migrateLegacy: migration == null
+        ? null
+        : () async {
+            try {
+              return await migration.run();
+            } catch (_) {
+              if (android) {
+                logAndroidNotification(
+                    'enrollment', {'result': 'legacy_migration_failed'});
+              }
+              rethrow;
+            }
+          },
+    captureLegacyHandoff: migration?.captureHandoff,
     onContext: _publishAccountContext,
     onTransition: (busy) => databaseRestoreInProgress.value = busy,
     awaitUiDisposed: () async {
@@ -1041,7 +931,8 @@ Future<void> _initializeAccountServices({
   final savedAccount = saved == null ? null : repository.get(saved);
   if (android) {
     final canonical = savedAccount?.token != null &&
-        settings.get(Constants().tokenSettingsKey) == null;
+        (!useLegacyDatabases ||
+            settings.get(Constants().tokenSettingsKey) == null);
     await prepareAndroidAlertStartup(canonical ? savedAccount : null);
   }
   try {
@@ -1204,7 +1095,9 @@ void _publishAccountContext(AccountContext? context) {
   if (context != null) {
     final boxes = context.storage.boxes;
     _bindHistory(accountCoordinator?.storage.historyStorage, context.uid);
-    currentUserDatabase = boxes['currentuser'];
+    // The active user store keeps its persisted Hive and backup key.
+    final userStore = boxes['currentuser'];
+    currentUserDatabase = userStore;
     blockDatabase = boxes['block'];
     peopleDatabase = boxes['people'];
     searchDatabase = boxes['search'];
@@ -1223,12 +1116,17 @@ void _publishAccountContext(AccountContext? context) {
     messageDrafts.detach();
     messageNotifications.endSession();
   }
+  final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  final observerWillPublish = android &&
+      _messageAlertObserversAttached &&
+      !identical(activeWebexApi.value, api);
   activeWebexApi.value = api;
-  syncMessageAlerts(restoring: context == null);
+  if (!observerWillPublish) {
+    syncMessageAlerts(restoring: !android && context == null);
+  }
 }
 
-bool get _canonicalAccounts =>
-    accountCoordinator != null && !accountCoordinator!.legacyMode;
+bool get _canonicalAccounts => accountCoordinator != null;
 
 /// Hive deletion events contain the removed value, not a null credential.
 /// Honor deletion before parsing the snapshot so logout cannot replay its token.
@@ -1239,6 +1137,7 @@ Future<WebexApis?> applyStoredTokenChange(BoxEvent event,
 /// Serializes exact auth events without pausing the Hive subscription. Capture
 /// ownership at source arrival, before any teardown can queue later events.
 Stream<WebexApis?> watchStoredTokenChanges({WebexServiceSession? services}) {
+  if (!useLegacyDatabases) return const Stream.empty();
   StreamSubscription<BoxEvent>? subscription;
   var pending = Future<void>.value();
   var cancelled = false;
@@ -1280,7 +1179,7 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
   // Raw legacy-token events must never activate a parallel unbound session.
   if (accountCoordinator != null)
     return accountCoordinator!.currentContext?.api;
-  if (databaseRestoreInProgress.value) return null;
+  if (!useLegacyDatabases || databaseRestoreInProgress.value) return null;
   return _applyStoredToken(storedToken, services: services);
 }
 
@@ -1324,6 +1223,7 @@ Future<void> signOutServices({WebexServiceSession? services}) async {
     if (uid != null) await accountCoordinator!.signOut(uid);
     return;
   }
+  if (!useLegacyDatabases) return;
   // Invalidate identity synchronously, before asynchronous transport teardown.
   // Attach error handling now so failed cache deletion cannot become unhandled
   // while the socket is still disconnecting. Credential deletion still runs.
@@ -1332,7 +1232,7 @@ Future<void> signOutServices({WebexServiceSession? services}) async {
         source: 'initServices');
   });
   try {
-    await (services ?? _legacyAccountServices ?? _serviceSession).update(null);
+    await (services ?? _serviceSession).update(null);
   } catch (_) {
     // Transport cleanup cannot prevent local logout and credential revocation.
     logger?.warn('Real-time cleanup failed during sign-out',
@@ -1357,7 +1257,8 @@ final WebexServiceSession _serviceSession = WebexServiceSession(
       clientSecret: dotenv.env['CLIENT_SECRET'],
       onTokenRefreshed: (newToken) async {
         // An in-flight REST refresh from a signed-out instance must not log in again.
-        if (databaseRestoreInProgress.value ||
+        if (!useLegacyDatabases ||
+            databaseRestoreInProgress.value ||
             !identical(_serviceSession.current, api)) {
           return;
         }

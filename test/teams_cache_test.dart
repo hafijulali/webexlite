@@ -88,18 +88,27 @@ void main() {
   });
 
   testWidgets(
-      'offline cached Teams stay visible and complete empty replaces them',
+      'old Teams load offline and only explicit refresh replaces the snapshot',
       (tester) async {
     final box = _MemoryBox();
     TeamsCache reopen() =>
         TeamsCache(HistoryCache(() async => box, isCurrent: () => true));
     final cache = reopen();
-    await cache.write([team], isCurrent: () => true);
+    await cache.history.putAll({
+      'teams.snapshot.v1': {
+        'fetchedAt': 0,
+        'items': [
+          {'id': 'eng', 'name': 'Engineering'}
+        ],
+      },
+    });
     final reader = _Reader();
     await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-            body: TeamsPage(
-                reader: reader, cache: cache, cacheTtl: Duration.zero))));
+        home: Scaffold(body: TeamsPage(reader: reader, cache: cache))));
+    await tester.pump();
+    expect(reader.responses, isEmpty);
+    expect(find.text('Engineering'), findsOneWidget);
+    await tester.tap(find.byTooltip('Refresh teams'));
     await tester.pump();
     expect(reader.responses, hasLength(1));
     expect(find.text('Engineering'), findsOneWidget);

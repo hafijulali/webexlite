@@ -196,7 +196,7 @@ void main() {
     });
   }
 
-  testWidgets('cached person paints before held refresh and survives offline',
+  testWidgets('legacy cached person survives an offline manual refresh',
       (tester) async {
     final api = _ProfileApi();
     final box = _ProfileBox()..entries['alice@example.invalid'] = _alice;
@@ -206,7 +206,11 @@ void main() {
     await tester.pump();
     expect(find.text('Alice'), findsWidgets);
     expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(api.requests, 0);
+    await tester.tap(find.byTooltip('Refresh profile'));
+    await tester.pump();
     expect(api.requests, 1);
+    expect(find.text('Alice'), findsWidgets);
     api.response.completeError(StateError('offline private transport'));
     await tester.pumpAndSettle();
     expect(find.text('Alice'), findsWidgets);
@@ -215,7 +219,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test('person cache expires exactly at eight hours and coalesces refreshes',
+  test('long person snapshots coalesce requests and stay fresh indefinitely',
       () async {
     final api = _ProfileApi();
     app.peopleDatabase = _ProfileBox();
@@ -231,13 +235,11 @@ void main() {
     expect(await first, _alice);
     expect(await second, _alice);
     expect(cache.read(personId: 'person-a')!.data, _alice);
-    now = now.add(const Duration(hours: 8) - const Duration(milliseconds: 1));
+    now = now.add(const Duration(days: 365));
     expect(cache.read(email: 'alice@example.invalid')!.isFresh, isTrue);
     await cache.load(email: 'alice@example.invalid');
     expect(api.requests, 1);
-    now = now.add(const Duration(milliseconds: 1));
-    expect(cache.read(email: 'alice@example.invalid')!.isFresh, isFalse);
-    await cache.load(email: 'alice@example.invalid');
+    await cache.load(email: 'alice@example.invalid', force: true);
     expect(api.requests, 2);
   });
 

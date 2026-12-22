@@ -8,7 +8,7 @@ import 'package:webexapis/routes/calls/api.dart';
 import 'package:webexapis/routes/calls/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
-import '../../../core/constants/constants.dart';
+import '../../../core/services/cache_strategy.dart';
 import '../../../core/services/history_snapshot_pages.dart';
 
 import 'calls_event.dart';
@@ -16,6 +16,7 @@ import 'calls_state.dart';
 
 class CallsBloc extends Bloc<CallsEvent, CallsState> {
   final WebexApis webexApis;
+  final CacheStrategy cacheStrategy;
   final _calls = callsHistory;
   late final _pages = HistorySnapshotPages(_calls, 'calls');
   HistorySnapshotIndex? _index;
@@ -43,8 +44,9 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
   Timer? _timer;
   int _generation = 0;
   bool _loading = false;
+  bool _requestStarted = false;
   int? _fetchedAt;
-  Completer<void>? _loadFinished;
+  Completer<bool>? _loadFinished;
   Completer<void>? _pullRefresh;
 
   /// Completes after the actual refresh (including persistence), not cache emit.
@@ -57,28 +59,34 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
     return completion.future;
   }
 
-  CallsBloc({required this.webexApis}) : super(CallsInitial()) {
-    final cacheExpiryTime = _settings
-            ?.get(Constants().cacheExpiryTimeSettingsKey, defaultValue: 60) ??
-        60;
-    _timer = Timer.periodic(Duration(minutes: cacheExpiryTime), (_) {
-      if (!_active || !_visible) return;
-      add(const LoadCalls(forceRefresh: true, onlyWhileVisible: true));
-    });
+  CallsBloc({
+    required this.webexApis,
+    this.cacheStrategy = CacheStrategy.mid,
+  }) : super(CallsInitial()) {
+    if (cacheStrategy.maxAge(settings: _settings) case final interval?) {
+      _timer = Timer.periodic(interval, (_) {
+        if (!_active || !_visible) return;
+        add(const LoadCalls(onlyWhileVisible: true));
+      });
+    }
 
     on<LoadCalls>((event, emit) => _completeRefresh(event, () async {
           bool wantsLoad() => !event.onlyWhileVisible || _visible;
           if (!_active || !wantsLoad()) return;
-          if (_loading) {
-            // A pull during the initial/background refresh joins that real request.
-            if (event.completion != null) await _loadFinished?.future;
-            return;
+          while (_loading) {
+            if (!event.forceRefresh ||
+                (_requestStarted && event.completion == null)) {
+              return;
+            }
+            // A cache-only load cannot satisfy a manual refresh.
+            if (await _loadFinished!.future || !_active || !wantsLoad()) return;
           }
           var generation = _generation;
           CallsLoaded? previous =
               state is CallsLoaded ? state as CallsLoaded : null;
           _loading = true;
-          _loadFinished = Completer<void>();
+          _loadFinished = Completer<bool>();
+          _requestStarted = false;
           try {
             if (previous == null) {
               try {
@@ -142,10 +150,8 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
                 emit.isDone ||
                 generation != _generation ||
                 !wantsLoad()) return;
-            final stale = _fetchedAt == null ||
-                DateTime.now().millisecondsSinceEpoch < _fetchedAt! ||
-                DateTime.now().millisecondsSinceEpoch - _fetchedAt! >=
-                    Duration(minutes: cacheExpiryTime).inMilliseconds;
+            final stale = !cacheStrategy.isFresh(_fetchedAt,
+                now: DateTime.now(), settings: _settings);
             if (previous != null && !stale && !event.forceRefresh) {
               if (!identical(previous, state)) emit(previous);
               return;
@@ -165,6 +171,7 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
             }
 
             if (stopForHiddenTab()) return;
+            _requestStarted = true;
             final response = await webexApis.getCalls();
             if (!_active || emit.isDone || generation != _generation) return;
             if (stopForHiddenTab()) return;
@@ -219,7 +226,7 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
             }
           } finally {
             _loading = false;
-            _loadFinished?.complete();
+            _loadFinished?.complete(_requestStarted);
             _loadFinished = null;
           }
         }));

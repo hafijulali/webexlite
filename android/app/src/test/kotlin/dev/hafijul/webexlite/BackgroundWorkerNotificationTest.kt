@@ -5,8 +5,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Looper
+import androidx.lifecycle.MutableLiveData
+import androidx.work.Operation
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.impl.utils.futures.SettableFuture
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -23,6 +27,59 @@ class BackgroundWorkerNotificationTest {
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val status = BackgroundWorkerNotification
     private val chatChannel = "basic_channel"
+
+    @Test fun schedulerReportsAcceptanceSeparateFromCardAndRejectsFailedOperations() {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        status.registerChannel(context)
+        manager.createNotificationChannel(
+            NotificationChannel(chatChannel, "Messages", NotificationManager.IMPORTANCE_HIGH)
+        )
+        fun operation(fail: Boolean) = object : Operation {
+            override fun getState() = MutableLiveData<Operation.State>()
+            override fun getResult() = SettableFuture.create<Operation.State.SUCCESS>().apply {
+                if (fail) setException(IllegalStateException("fixture private error"))
+                else set(Operation.SUCCESS)
+            }
+        }
+        fun outcome(
+            expiry: Long,
+            enqueue: () -> Operation
+        ): Map<String, String> {
+            val scope = MessageAlertWork.activate(context, "synthetic-account")!!
+            var report: Map<String, String>? = null
+            MessageAlertWork.schedule(context, scope, expiry, enqueue) { report = it }
+            shadowOf(Looper.getMainLooper()).idle()
+            return report!!
+        }
+
+        val submitted = outcome(Long.MAX_VALUE) { operation(false) }
+        assertEquals("registered", submitted["job"])
+        assertEquals("inactive", submitted["card"])
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertEquals("registered", outcome(0) { operation(false) }["job"])
+        assertEquals("inactive", outcome(0) { operation(false) }["card"])
+        assertEquals("scheduler_unavailable",
+            outcome(Long.MAX_VALUE) { error("fixture private error") }["job"])
+        val failed = outcome(Long.MAX_VALUE) { operation(true) }
+        assertEquals("scheduler_failed", failed["job"])
+        assertEquals("not_scheduled", failed["card"])
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertNull(context.getSharedPreferences(MessageAlertWork.JOB, Context.MODE_PRIVATE)
+            .getString("scope", null))
+    }
+
+    @Test fun reportsSubmissionAndDoesNotClaimDeliveryForBlockedOrFailedCards() {
+        shadowOf(context).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertEquals("app_blocked", status.show(context))
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertEquals("failed", status.submit(context) { _, _ -> error("fixture private error") })
+        assertEquals("submitted", status.show(context))
+        assertEquals("already_visible", status.show(context))
+        val card = manager.activeNotifications.single()
+        val deletion = shadowOf(card.notification.deleteIntent).savedIntent
+        BackgroundWorkerDismissalReceiver().onReceive(context, deletion)
+        assertEquals("dismissed", status.show(context))
+    }
 
     @Test fun postsOneQuietOngoingCardAndRevocationLeavesChatChannelAvailable() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
@@ -62,7 +119,7 @@ class BackgroundWorkerNotificationTest {
         manager.createNotificationChannel(
             NotificationChannel(chatChannel, "Messages", NotificationManager.IMPORTANCE_HIGH)
         )
-        status.show(context)
+        assertEquals("background_blocked", status.show(context))
         assertEquals(0, manager.activeNotifications.size)
         assertEquals(chatChannel, MessageAlertWork.channelId(context))
     }
@@ -100,15 +157,12 @@ class BackgroundWorkerNotificationTest {
         assertEquals(status.CHANNEL, manager.activeNotifications.single().tag)
     }
 
-    @Test fun workerSkipsHideTheCardWhenAuthorityIsUnavailable() {
+    @Test fun workerSkipsWithoutPostingACardWhenAuthorityIsUnavailable() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val store = context.getSharedPreferences(MessageAlertWork.JOB, Context.MODE_PRIVATE)
         MessageAlertWork.foreground = false
         for ((scope, expiry) in listOf(null to Long.MAX_VALUE, "scope" to 0L, "scope" to Long.MAX_VALUE)) {
             store.edit().clear().putString("scope", scope).putLong("expiry", expiry).commit()
-            status.show(context)
-            assertEquals(status.CHANNEL, manager.activeNotifications.single().tag)
-
             val worker = TestListenableWorkerBuilder.from(context, MessageAlertWork::class.java).build()
             assertEquals(ListenableWorker.Result.success(), runBlocking { worker.doWork() })
             assertEquals(0, manager.activeNotifications.size)

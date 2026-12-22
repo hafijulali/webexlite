@@ -15,6 +15,7 @@ import 'database_backup_import.dart';
 import 'database_restore_fence.dart';
 import 'webex_service_session.dart';
 import 'legacy_account_migration.dart';
+import 'legacy_database_policy.dart';
 import 'unread_room_snapshots.dart';
 
 typedef DatabaseSnapshot = Map<String, Map<dynamic, dynamic>>;
@@ -75,7 +76,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     return {
       'accounts': coordinator.repository.accountsBox.toMap(),
       'settings': {
-        for (final key in ['accountState', 'Token'])
+        for (final key in ['accountState', if (useLegacyDatabases) 'Token'])
           if (settings.containsKey(key)) key: settings.get(key)
       },
     };
@@ -132,20 +133,24 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               throw StateError(
                   'An interrupted restore must be recovered before exporting.');
             }
-            final legacy = await _legacyBoxes();
+            final legacy = useLegacyDatabases
+                ? await _legacyBoxes()
+                : const <String, BoxBase<dynamic>>{};
             final history = HistorySnapshotBudget();
             final repository = coordinator.repository;
             final globalSettings = repository.settingsBox;
-            if (globalSettings.get('Token') != null &&
-                repository.accounts.isNotEmpty) {
+            final hasLegacyToken =
+                useLegacyDatabases && globalSettings.get('Token') != null;
+            if (hasLegacyToken && repository.accounts.isNotEmpty) {
               throw StateError(
                   'Finish preparing saved sign-in before exporting all accounts.');
             }
-            if (globalSettings.get('Token') != null ||
-                (repository.accounts.isEmpty &&
-                    globalSettings
-                            .get(DatabaseBackupV2.quarantineSettingsKey) ==
-                        null)) {
+            if (useLegacyDatabases &&
+                (hasLegacyToken ||
+                    (repository.accounts.isEmpty &&
+                        globalSettings
+                                .get(DatabaseBackupV2.quarantineSettingsKey) ==
+                            null))) {
               for (final box in legacy.values) {
                 await box.flush();
               }
@@ -170,9 +175,12 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             }) {
               await box.flush();
             }
-            final rawSettings = globalSettings.toMap();
-            final retained =
-                globalSettings.get(DatabaseBackupV2.quarantineSettingsKey);
+            final rawSettings = useLegacyDatabases
+                ? globalSettings.toMap()
+                : const <dynamic, dynamic>{};
+            final retained = useLegacyDatabases
+                ? globalSettings.get(DatabaseBackupV2.quarantineSettingsKey)
+                : null;
             final quarantineSettings = <dynamic, dynamic>{
               if (retained is Map) ...retained,
               for (final entry in rawSettings.entries)
@@ -219,14 +227,19 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               'accounts': repository.snapshotRecords(),
               for (final entry in namespaces.entries)
                 entry.key: await _portableNamespace(entry, history, unread),
-              for (final entry in legacy.entries)
-                'quarantine_${entry.key}': entry.key == 'settings'
-                    ? quarantineSettings
-                    : await history.read(entry.value),
+              // Existing V2 readers require the declared quarantine sections.
+              // Empty placeholders carry no legacy data.
+              for (final name in DatabaseBackupV2.legacyNames)
+                'quarantine_$name': !useLegacyDatabases
+                    ? <dynamic, dynamic>{}
+                    : name == 'settings'
+                        ? quarantineSettings
+                        : await history.read(legacy[name]!),
             });
           })));
 
   Map<String, Box<dynamic>> _boxes() {
+    requireLegacyDatabases();
     final result = <String, Box<dynamic>>{};
     final boxes = [
       app.settingsDatabase,
@@ -290,8 +303,10 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
   DatabaseSnapshot inspectBackup(Uint8List bytes) {
     final snapshot = _importer.decode(bytes);
     _checkPortablePreferences(snapshot);
+    final canonical = DatabaseBackupV2.isSnapshot(snapshot);
+    if (!canonical) checkLegacyBackupAllowed();
     if (app.accountCoordinator != null) {
-      if (DatabaseBackupV2.isSnapshot(snapshot)) return snapshot;
+      if (canonical) return snapshot;
       if (snapshot.length != DatabaseBackupV2.legacyNames.length ||
           !snapshot.keys.every(DatabaseBackupV2.legacyNames.contains)) {
         throw const FormatException(
@@ -326,8 +341,10 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
   }
 
   @override
-  Future<void> restoreBackup(DatabaseSnapshot snapshot) =>
-      withLocalDatabaseRecovery(() => _restoreBackup(snapshot));
+  Future<void> restoreBackup(DatabaseSnapshot snapshot) async {
+    if (!DatabaseBackupV2.isSnapshot(snapshot)) checkLegacyBackupAllowed();
+    await withLocalDatabaseRecovery(() => _restoreBackup(snapshot));
+  }
 
   Future<void> _restoreBackup(DatabaseSnapshot snapshot) =>
       _exclusive(() async {
@@ -421,9 +438,8 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
       }
     }
 
-    AccountState? restoredState;
-    final originalState = repository.state;
-    final previousLegacyMode = coordinator.legacyMode;
+    final previousPendingCredentialRecovery =
+        coordinator.pendingCredentialRecovery;
     final pendingLegacy = !v2 && replacement['settings']!['Token'] != null;
     final control = app.restoreControlDatabase;
     if (control == null || !control.isOpen) {
@@ -432,25 +448,25 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
     final fence = DatabaseRestoreFence(control);
     final recoveryUids = fence.pendingUids;
     final recovering = fence.isPending;
-    final legacy = await _legacyBoxes();
+    final legacy = useLegacyDatabases
+        ? await _legacyBoxes()
+        : const <String, BoxBase<dynamic>>{};
     checkOriginal();
-    if (previousLegacyMode != coordinator.legacyMode ||
+    if (previousPendingCredentialRecovery !=
+            coordinator.pendingCredentialRecovery ||
         !identical(app.accountCoordinator, coordinator) ||
         recovering != fence.isPending) {
       throw StateError('The account changed while preparing the restore.');
     }
     app.messageNotifications.discardPendingIntents();
     app.databaseRestoreInProgress.value = true;
-    var enteredRestore = false;
-    var attemptedFence = false;
     try {
       await app.chatNotificationPreferences.drain;
       // Let already-started lazy writes finish before reading rollback inputs.
       // New history work is fenced by databaseRestoreInProgress above.
       await app.runHistorySnapshot(() async {});
       await coordinator.runRestore(() async {
-        enteredRestore = true;
-        if (previousLegacyMode) {
+        if (previousPendingCredentialRecovery) {
           await app.pauseServicesForDatabaseRestore(services: _services);
         }
         try {
@@ -511,7 +527,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                 catalogRevision: math.max(oldState.catalogRevision,
                         archivedState.catalogRevision) +
                     1);
-            restoredState = state;
             final records = <dynamic, dynamic>{};
             for (final entry in incoming.entries) {
               final record = AccountRecord.fromMap(entry.value as Map);
@@ -544,14 +559,25 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
               ..remove('code_verifier')
               ..['accountState'] = state.toMap()
               ..remove(LegacyAccountMigration.importCompatibilityKey);
-            if (pendingLegacy) {
-              restoredSettings[LegacyAccountMigration.importCompatibilityKey] =
-                  true;
-            }
             if (v2) {
               restoredSettings.remove('Token');
-              restoredSettings[DatabaseBackupV2.quarantineSettingsKey] =
-                  replacement['quarantine_settings']!;
+              if (useLegacyDatabases) {
+                restoredSettings[DatabaseBackupV2.quarantineSettingsKey] =
+                    replacement['quarantine_settings']!;
+              } else {
+                // Preserve dormant local settings without using them as
+                // restore authority or taking replacements from quarantine.
+                for (final key
+                    in LegacyAccountMigration.credentialSettingsKeys) {
+                  if (repository.settingsBox.containsKey(key)) {
+                    restoredSettings[key] = repository.settingsBox.get(key);
+                  }
+                }
+                const key = DatabaseBackupV2.quarantineSettingsKey;
+                if (repository.settingsBox.containsKey(key)) {
+                  restoredSettings[key] = repository.settingsBox.get(key);
+                }
+              }
               if (state.activeUid != null) {
                 restoredSettings.remove(DatabaseBackupV2.restoreIntentKey);
               }
@@ -576,7 +602,6 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
             await app.invalidateRoomsInboxForRestore(uids,
                 accountStorage: coordinator.storage.historyStorage);
             checkOriginal();
-            attemptedFence = true;
             await fence.begin(uids);
             checkOriginal();
             try {
@@ -597,39 +622,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
           rethrow;
         }
         await fence.clear();
-      }, legacyMode: pendingLegacy);
-      if (pendingLegacy && coordinator.legacyMode) {
-        await app.resumeLegacyAccountServices(
-            coordinator: coordinator,
-            expectedCredential: replacement['settings']!['Token'],
-            expectedState: restoredState!,
-            services: _services);
-      }
-    } catch (error) {
-      // A failed read-only preflight or a verified rollback can resume the
-      // same legacy runtime. An uncertain write or a new owner cannot.
-      final storageUnchanged = enteredRestore && !attemptedFence;
-      final rolledBack = error is DatabaseRestoreFailure && error.rolledBack;
-      if ((storageUnchanged || rolledBack) &&
-          previousLegacyMode &&
-          coordinator.legacyMode &&
-          originalState.activeUid == null &&
-          !fence.isPending &&
-          identical(app.accountCoordinator, coordinator) &&
-          equality.equals(rawOwner, _critical(coordinator)) &&
-          equality.equals(repositoryOwner, _repositoryIdentity(coordinator))) {
-        try {
-          await app.resumeLegacyAccountServices(
-              coordinator: coordinator,
-              expectedCredential: rawOwner['settings']!['Token'],
-              expectedState: originalState,
-              services: _services);
-        } catch (_) {
-          // Keep the original restore failure; never replace it with a failed
-          // resume or activate a credential whose ownership changed meanwhile.
-        }
-      }
-      rethrow;
+      }, pendingCredentialRecovery: pendingLegacy);
     } finally {
       if (databaseRecovery?.requested != true) _refreshSettings();
       app.databaseRestoreInProgress.value = false;

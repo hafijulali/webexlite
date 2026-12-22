@@ -5,6 +5,7 @@ import 'package:webexapis/webexapis.dart';
 import 'package:provider/provider.dart';
 
 import '../../init.dart';
+import '../../core/services/cache_strategy.dart';
 import '../../core/services/person_cache.dart';
 import '../../core/services/history_snapshot_pages.dart';
 import '../../core/services/room_inbox_cache.dart';
@@ -44,6 +45,7 @@ class _ProfilePageState extends State<ProfilePage> {
     final userDatabase = currentUserDatabase;
     final roomBox = roomsDatabase;
     final rooms = roomsStore;
+    final settings = settingsDatabase;
     final activeApi = activeWebexApi.value;
     final api = context.read<WebexApis>();
     bool ownsRequest() =>
@@ -86,12 +88,9 @@ class _ProfilePageState extends State<ProfilePage> {
           if (!ownsRequest()) return;
           if (stored is Map) {
             data = _roomRow(stored['data'], roomId);
-            final at = stored['fetchedAt'];
-            final age =
-                at is int ? DateTime.now().millisecondsSinceEpoch - at : -1;
             fresh = data != null &&
-                age >= 0 &&
-                age < PersonCache.ttl.inMilliseconds;
+                CacheStrategy.short.isFresh(stored['fetchedAt'],
+                    now: DateTime.now(), settings: settings);
           }
           // List rows are useful display seeds, never evidence of full details.
           if (data == null) {

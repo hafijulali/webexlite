@@ -33,7 +33,6 @@ class LocalUnread extends ChangeNotifier {
     final coordinator = accountCoordinator;
     final owner = coordinator?.currentContext;
     if (owner != null &&
-        coordinator?.legacyMode == false &&
         coordinator?.activeUid == owner.uid &&
         owner.account.uid == owner.uid &&
         identical(owner.api, _api) &&

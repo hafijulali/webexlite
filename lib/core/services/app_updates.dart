@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:packer/utils/package_utils.dart';
 
+import 'legacy_database_policy.dart';
 import '../../init.dart' as app;
 import 'app_update_controller.dart';
 import 'app_update_platform.dart';
@@ -43,7 +44,7 @@ Future<void> prepareForAppUpdateHandoff() async {
     if (app.settingsDatabase != null) app.settingsDatabase!,
     if (app.accountsDatabase != null) app.accountsDatabase!,
     if (context != null) ...context.storage.boxes.values,
-    if (app.accountCoordinator == null || app.accountCoordinator!.legacyMode)
+    if (context == null && useLegacyDatabases)
       ...app.legacyDatabaseBoxes.values,
   };
   for (final box in boxes) {

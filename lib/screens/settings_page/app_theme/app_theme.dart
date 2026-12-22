@@ -30,27 +30,30 @@ List<_ThemeOption> _getThemeOptions() {
   ];
 }
 
-Widget _buildThemeTile(_ThemeOption option) {
-  return Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Container(
-        width: 14,
-        height: 14,
-        decoration: BoxDecoration(
-          color: option.color,
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.grey.shade400),
+Widget _buildThemeTile(BuildContext context, _ThemeOption option) {
+  final largeText = MediaQuery.textScalerOf(context).scale(16) > 20;
+  return Text.rich(
+    TextSpan(children: [
+      WidgetSpan(
+        alignment: PlaceholderAlignment.middle,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(end: 6),
+          child: Container(
+            width: 14,
+            height: 14,
+            decoration: BoxDecoration(
+              color: option.color,
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.grey.shade400),
+            ),
+          ),
         ),
       ),
-      const SizedBox(width: 6),
-      Flexible(
-        child: Text(
-          option.name,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
-    ],
+      TextSpan(text: option.name),
+    ]),
+    textAlign: TextAlign.end,
+    maxLines: largeText ? null : 2,
+    overflow: largeText ? null : TextOverflow.ellipsis,
   );
 }
 
@@ -61,23 +64,21 @@ Widget appTheme(BuildContext context) {
     icon: Icons.palette_outlined,
     title: 'App theme',
     description: 'Follow your device or choose a color theme',
-    controlWidth: 160,
     control: ValueListenableBuilder<String>(
       valueListenable: appThemeNotifier,
       builder: (context, currentTheme, _) {
-        return DropdownButton<dynamic>(
+        return SettingsDropdown<String>(
           value: themeOptions.any((option) => option.name == currentTheme)
               ? currentTheme
               : Constants().systemTheme,
-          underline: const SizedBox(),
-          isExpanded: true,
           items: themeOptions.map((option) {
-            return DropdownMenuItem<dynamic>(
+            return DropdownMenuItem<String>(
               value: option.name,
-              child: _buildThemeTile(option),
+              child: _buildThemeTile(context, option),
             );
           }).toList(),
           onChanged: (value) {
+            if (value == null) return;
             logger?.debug("app theme changed to $value", source: 'AppTheme');
             appThemeNotifier.value = value;
             settingsDatabase?.put(Constants().appThemeSettingsKey, value);

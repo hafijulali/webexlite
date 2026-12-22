@@ -9,21 +9,25 @@ Widget landingPage(BuildContext context) {
   final settings = settingsDatabase;
   final key = Constants().landingPageSettingsKey;
   final saved = settings?.get(key);
-  final index = saved is int ? saved.clamp(0, tabs.length - 1) : 0;
+  var selection = saved is int ? saved.clamp(0, tabs.length - 1) : 0;
 
   return SettingsChoiceTile(
     icon: Icons.screenshot_outlined,
     title: 'Start page',
-    control: DropdownMenu<int>(
-      initialSelection: index,
-      dropdownMenuEntries: [
-        for (var i = 0; i < tabs.length; i++)
-          DropdownMenuEntry(value: i, label: tabs[i]),
-      ],
-      enabled: settings != null,
-      onSelected: (value) {
-        if (value != null) settings?.put(key, value);
-      },
-    ),
+    control: StatefulBuilder(
+        builder: (context, setState) => SettingsDropdown<int>(
+              value: selection,
+              items: [
+                for (var i = 0; i < tabs.length; i++)
+                  DropdownMenuItem(value: i, child: Text(tabs[i])),
+              ],
+              onChanged: settings == null
+                  ? null
+                  : (value) {
+                      if (value == null) return;
+                      setState(() => selection = value);
+                      settings.put(key, value);
+                    },
+            )),
   );
 }

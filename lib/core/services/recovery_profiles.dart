@@ -13,6 +13,7 @@ import 'database_capacity.dart';
 import 'android_storage_budget.dart';
 import 'history_segments_native.dart';
 import 'history_storage_guard_native.dart';
+import 'legacy_database_policy.dart';
 import 'settings_issue.dart';
 import 'startup_failure.dart';
 import 'unread_room_snapshots.dart';
@@ -115,6 +116,7 @@ class RecoveryBackupPreview {
     final snapshot = DatabaseBackupImporter()
         .decode(bytes is Uint8List ? bytes : Uint8List.fromList(bytes));
     final v2 = DatabaseBackupV2.isSnapshot(snapshot);
+    if (!v2) checkLegacyBackupAllowed();
     if (!v2 &&
         (snapshot.length != DatabaseBackupV2.legacyNames.length ||
             !snapshot.keys.every(DatabaseBackupV2.legacyNames.contains))) {
@@ -137,7 +139,16 @@ class RecoveryBackupPreview {
   Future<void> apply(String root,
           {required Future<List<int>> Function(bool existingCatalog) catalogKey,
           AndroidStorageBudget? storageBudget,
-          Future<void> Function()? beforePublish}) =>
+          Future<void> Function()? beforePublish}) async {
+    if (!canonical) checkLegacyBackupAllowed();
+    await _apply(root, catalogKey, storageBudget, beforePublish);
+  }
+
+  Future<void> _apply(
+          String root,
+          Future<List<int>> Function(bool existingCatalog) catalogKey,
+          AndroidStorageBudget? storageBudget,
+          Future<void> Function()? beforePublish) =>
       withRecoveryProfileLock(root, () async {
         await resolveRecoveryProfile(root);
         final budget = storageBudget ?? await androidBudgetFor(root);
@@ -161,17 +172,22 @@ class RecoveryBackupPreview {
           if (canonical) {
             for (final entry in _snapshot.entries) {
               if (entry.key == DatabaseBackupV2.metadataBox) continue;
-              if (entry.key == 'quarantine_settings') continue;
+              if (entry.key.startsWith('quarantine_') &&
+                  (!useLegacyDatabases || entry.key == 'quarantine_settings')) {
+                continue;
+              }
               final name = entry.key.startsWith('quarantine_')
                   ? entry.key.substring('quarantine_'.length)
                   : entry.key;
               values[name] = entry.value;
             }
-            values['settings'] = {
-              ...values['settings']!,
-              DatabaseBackupV2.quarantineSettingsKey:
-                  _snapshot['quarantine_settings']!,
-            };
+            if (useLegacyDatabases) {
+              values['settings'] = {
+                ...values['settings']!,
+                DatabaseBackupV2.quarantineSettingsKey:
+                    _snapshot['quarantine_settings']!,
+              };
+            }
             // The existing vault will create an empty catalog on normal launch.
             if (key == null) values.remove('accounts');
           } else {

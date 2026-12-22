@@ -102,7 +102,7 @@ Future<void> runBackgroundMessageAlerts(
       return;
     }
 
-    final dio = createWebexRestDio(adapter: adapter, logResponses: false);
+    final dio = createWebexRestDio(adapter: adapter, logDiagnostics: false);
     if (diagnostic != null) {
       dio.httpClientAdapter = _BackgroundRequestDiagnostics(
         dio.httpClientAdapter,

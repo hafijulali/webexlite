@@ -1,5 +1,6 @@
 package dev.hafijul.webexlite
 
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -24,6 +25,8 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
@@ -34,115 +37,162 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = withContext(Dispatchers.Main.immediate) {
         Log.i(LOG_TAG, "worker_entry")
-        val store = store(applicationContext)
-        if (store.getBoolean("startupSuspended", false) && store.contains("account")) {
-            Log.i(LOG_TAG, "retry=startup_suspended")
-            return@withContext Result.retry()
-        }
-        val scope = store.getString("scope", null)
-        val expiry = store.getLong("expiry", 0)
-        val skip = when {
-            scope == null -> "no_scope"
-            System.currentTimeMillis() >= expiry -> "lease_expired"
-            channelId(applicationContext) == null -> "channel_unavailable"
-            foreground -> "foreground"
-            else -> null
-        }
-        if (skip != null) {
-            Log.i(LOG_TAG, "skip=$skip")
-            if (skip != "foreground") BackgroundWorkerNotification.hide(applicationContext)
-            return@withContext Result.success()
-        }
-
-        val outcome = CompletableDeferred<Boolean>()
-        val engine = FlutterEngine(applicationContext, null, false)
-        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
-        val invalidateRun = { channel.invokeMethod("invalidate", null) }
-        invalidateActiveRun = invalidateRun
-        try {
-            engine.plugins.add(FlutterSecureStoragePlugin())
-            channel.setMethodCallHandler { call, reply ->
-                val resolved = channelId(applicationContext)
-                val valid = scope == store.getString("scope", null) &&
-                    System.currentTimeMillis() < expiry && resolved != null &&
-                    !foreground && !isStopped
-                when (call.method) {
-                    "start" -> reply.success(if (valid) mapOf(
-                        "scope" to scope,
-                        "cursor" to store.getString("cursor", null),
-                        "since" to store.getLong("since", 0),
-                        "defer" to store.getLong("defer", 0),
-                        "lastCompleted" to store.getLong("lastCompleted", 0)
-                    ) else null)
-                    "valid" -> reply.success(valid)
-                    "checkpoint" -> {
-                        if (!valid) {
-                            reply.success(false)
-                        } else {
-                            val cursor = call.argument<String>("cursor")
-                            val since = call.argument<Number>("since")!!.toLong()
-                            val edit = store.edit().putString("cursor", cursor).putLong("since", since)
-                            if (cursor == null && store.getString("cursor", null) != null &&
-                                since > store.getLong("since", 0)
-                            ) edit.putLong("lastCompleted", System.currentTimeMillis())
-                            reply.success(edit.commit())
-                        }
-                    }
-                    "defer" -> {
-                        reply.success(valid && store.edit()
-                            .putLong("defer", (call.arguments as Number).toLong()).commit())
-                    }
-                    "post" -> {
-                        val fields = call.arguments<Map<String, String>>()!!
-                        reply.success(if (valid) post(applicationContext, store, fields, resolved,
-                            authorized = {
-                                scope == store.getString("scope", null) &&
-                                    System.currentTimeMillis() < expiry && !foreground && !isStopped &&
-                                    channelId(applicationContext) == resolved
-                            }) else null)
-                    }
-                    "diagnostic" -> {
-                        Log.i(LOG_TAG, call.arguments as String)
-                        reply.success(null)
-                    }
-                    "finish" -> {
-                        reply.success(null)
-                        outcome.complete(call.arguments == true)
-                    }
-                    else -> reply.notImplemented()
-                }
-            }
-            val bundle = FlutterInjector.instance().flutterLoader().findAppBundlePath()
-            engine.dartExecutor.executeDartEntrypoint(
-                DartExecutor.DartEntrypoint(bundle, "messageAlertWorker")
-            )
-            val completed = withTimeoutOrNull(150_000) { outcome.await() }
-            if (completed == true && !store.getBoolean("startupSuspended", false)) {
-                Result.success()
-            } else {
-                val reason = when {
-                    store.getBoolean("startupSuspended", false) -> "startup_suspended"
-                    completed == null -> "worker_timeout"
-                    else -> "worker_result"
-                }
-                Log.i(LOG_TAG, "retry=$reason")
-                Result.retry()
-            }
-        } finally {
-            withContext(NonCancellable) {
-                if (invalidateActiveRun === invalidateRun) invalidateActiveRun = null
-                channel.setMethodCallHandler(null)
-                engine.destroy()
-            }
-        }
+        return@withContext scan(applicationContext, service = false) { !isStopped }
     }
 
     companion object {
+        internal suspend fun scan(context: Context, service: Boolean, running: () -> Boolean): Result {
+            val store = store(context)
+            if (store.getBoolean("startupSuspended", false) && store.contains("account")) {
+                Log.i(LOG_TAG, "retry=startup_suspended")
+                return Result.retry()
+            }
+            val scope = store.getString("scope", null)
+            val expiry = store.getLong("expiry", 0)
+            val skip = when {
+                AlertForegroundService.backgroundStopped(context) -> "user_stopped"
+                service != AlertForegroundService.ownsPolling -> "other_owner"
+                scanJob != null -> "scan_busy"
+                scope == null -> "no_scope"
+                scope == store.getString("rejectedScope", null) -> "lease_rejected"
+                System.currentTimeMillis() >= expiry -> "lease_expired"
+                channelId(context) == null ->
+                    if (BackgroundWorkerNotification.appAllowed(context)) {
+                        "messages_unavailable"
+                    } else "app_blocked"
+                pollingRegistered(context) && !BackgroundWorkerNotification.channelAllowed(context) ->
+                    "background_blocked"
+                foreground -> "foreground"
+                else -> null
+            }
+            if (skip != null) {
+                Log.i(LOG_TAG, "skip=$skip")
+                if (skip == "scan_busy") return Result.retry()
+                return Result.success()
+            }
+
+            val outcome = CompletableDeferred<Boolean>()
+            val engine = FlutterEngine(context, null, false)
+            val job = currentCoroutineContext()[Job]
+            scanJob = job
+            var revoked = false
+            fun authorized() = !revoked && running() && !foreground &&
+                service == AlertForegroundService.ownsPolling &&
+                (!(service || pollingRegistered(context)) || BackgroundWorkerNotification.channelAllowed(context)) &&
+                scope == store.getString("scope", null) && System.currentTimeMillis() < expiry
+            val channel = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
+            val invalidateRun = {
+                revoked = true
+                runCatching { channel.invokeMethod("invalidate", null) }
+                Unit
+            }
+            invalidateActiveRun = invalidateRun
+            try {
+                engine.plugins.add(FlutterSecureStoragePlugin())
+                channel.setMethodCallHandler { call, reply ->
+                    val resolved = channelId(context)
+                    val valid = authorized() && resolved != null
+                    when (call.method) {
+                        "start" -> reply.success(if (valid) mapOf(
+                            "scope" to scope,
+                            "cursor" to store.getString("cursor", null),
+                            "since" to store.getLong("since", 0),
+                            "defer" to store.getLong("defer", 0),
+                            "lastCompleted" to store.getLong("lastCompleted", 0)
+                        ) else null)
+                        "valid" -> reply.success(valid)
+                        "checkpoint" -> {
+                            if (!valid) {
+                                reply.success(false)
+                            } else {
+                                val cursor = call.argument<String>("cursor")
+                                val since = call.argument<Number>("since")!!.toLong()
+                                val edit = store.edit().putString("cursor", cursor).putLong("since", since)
+                                if (cursor == null && store.getString("cursor", null) != null &&
+                                    since > store.getLong("since", 0)
+                                ) edit.putLong("lastCompleted", System.currentTimeMillis())
+                                reply.success(edit.commit())
+                            }
+                        }
+                        "defer" -> {
+                            reply.success(valid && store.edit()
+                                .putLong("defer", (call.arguments as Number).toLong()).commit())
+                        }
+                        "post" -> {
+                            val fields = call.arguments<Map<String, String>>()!!
+                            val posted = if (valid) post(context, store, fields, resolved,
+                                authorized = {
+                                    authorized() && channelId(context) == resolved
+                                }) else null
+                            val submission = when (posted) {
+                                "posted" -> "submitted"
+                                "seen" -> "deduplicated"
+                                else -> "not_submitted"
+                            }
+                            Log.i(LOG_TAG, "messages=$submission")
+                            reply.success(posted)
+                        }
+                        "diagnostic" -> {
+                            val record = call.arguments as String
+                            Log.i(LOG_TAG, record)
+                            reply.success(null)
+                            if (valid && record in terminalAuthorityDiagnostics) {
+                                store.edit().putString("rejectedScope", scope).commit()
+                                if (service) AlertForegroundService.stop(context, record.substringAfter('='))
+                            }
+                        }
+                        "finish" -> {
+                            reply.success(null)
+                            outcome.complete(call.arguments == true)
+                        }
+                        else -> reply.notImplemented()
+                    }
+                }
+                val bundle = FlutterInjector.instance().flutterLoader().findAppBundlePath()
+                engine.dartExecutor.executeDartEntrypoint(
+                    DartExecutor.DartEntrypoint(bundle, "messageAlertWorker")
+                )
+                val completed = withTimeoutOrNull(150_000) { outcome.await() }
+                return if (completed == true && !store.getBoolean("startupSuspended", false)) {
+                    Result.success()
+                } else {
+                    val reason = when {
+                        store.getBoolean("startupSuspended", false) -> "startup_suspended"
+                        completed == null -> "worker_timeout"
+                        else -> "worker_result"
+                    }
+                    Log.i(LOG_TAG, "retry=$reason")
+                    Result.retry()
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (invalidateActiveRun === invalidateRun) invalidateActiveRun = null
+                    channel.setMethodCallHandler(null)
+                    try { engine.destroy() } finally { if (scanJob === job) scanJob = null }
+                }
+            }
+        }
+
         private const val LOG_TAG = "WebexLiteAlerts"
         private const val CHANNEL = "webexlite/message_alert_work"
         internal const val JOB = "webexlite.active_message_alerts"
         private const val TAP = "dev.hafijul.webexlite.MESSAGE_ALERT"
         private const val CHANNEL_ID = "basic_channel"
+        private val terminalAuthorityDiagnostics = setOf(
+            "scan=authorization_rejected", "skip=lease_unavailable", "skip=invalid_identity"
+        )
+        private var scanJob: Job? = null
+        internal val scannerBusy get() = scanJob != null
+        internal fun revokeScan() { invalidateActiveRun?.invoke() }
+
+        internal fun account(context: Context): String? = store(context).getString("account", null)
+        internal fun pollingScope(context: Context): String? {
+            val store = store(context)
+            val scope = store.getString("scope", null)
+            return scope.takeIf { cardGate(context, it) == null }
+        }
+        internal fun deferUntil(context: Context): Long = store(context).getLong("defer", 0)
+
         private var pendingScope: String? = null
         private var invalidateActiveRun: (() -> Unit)? = null
         internal var foreground = false
@@ -154,23 +204,87 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
 
         private fun store(context: Context) = context.getSharedPreferences(JOB, Context.MODE_PRIVATE)
 
+        internal fun resolvedMessagesChannel(context: Context): NotificationChannel? {
+            if (android.os.Build.VERSION.SDK_INT < 26) return null
+            val manager = context.getSystemService(NotificationManager::class.java)
+            // AndroidAwnCore resolves the literal key before a suffixed match.
+            return manager.getNotificationChannel(CHANNEL_ID)
+                ?: manager.notificationChannels.firstOrNull { it.id.startsWith("${CHANNEL_ID}_") }
+        }
+
+        internal fun channelAllowed(manager: NotificationManager, channel: NotificationChannel) =
+            channel.importance != NotificationManager.IMPORTANCE_NONE &&
+                (android.os.Build.VERSION.SDK_INT < 28 ||
+                    channel.group?.let { manager.getNotificationChannelGroup(it)?.isBlocked } != true)
+
         internal fun channelId(context: Context): String? {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (!manager.areNotificationsEnabled()) return null
             if (android.os.Build.VERSION.SDK_INT < 26) return CHANNEL_ID
+            val channel = resolvedMessagesChannel(context) ?: return null
+            return channel.id.takeIf { channelAllowed(manager, channel) }
+        }
 
-            // AndroidAwnCore 0.10.0 ChannelManager.getAndroidChannel resolves
-            // the literal key first, then the first matching suffixed key.
-            // Resolve before checking importance so a blocked match stays blocked.
-            val channel = manager.getNotificationChannel(CHANNEL_ID)
-                ?: manager.notificationChannels.firstOrNull { it.id.startsWith("${CHANNEL_ID}_") }
-                ?: return null
-            if (channel.importance == NotificationManager.IMPORTANCE_NONE) return null
-            if (android.os.Build.VERSION.SDK_INT >= 28 &&
-                channel.group?.let { manager.getNotificationChannelGroup(it)?.isBlocked } == true) {
-                return null
+        internal fun notificationStates(context: Context): Map<String, String> {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            fun state(channel: NotificationChannel?) = when {
+                android.os.Build.VERSION.SDK_INT < 26 -> "legacy"
+                channel == null -> "missing"
+                channelAllowed(manager, channel) -> "allowed"
+                else -> "blocked"
             }
-            return channel.id
+            return mapOf(
+                "app" to if (BackgroundWorkerNotification.appAllowed(context)) "allowed" else "blocked",
+                "messages" to state(resolvedMessagesChannel(context)),
+                "background" to state(
+                    if (android.os.Build.VERSION.SDK_INT >= 26)
+                        manager.getNotificationChannel(BackgroundWorkerNotification.CHANNEL) else null
+                )
+            )
+        }
+
+        private fun cardGate(context: Context, scope: String?): String? {
+            val store = store(context)
+            return when {
+                store.getBoolean("startupSuspended", false) -> "startup_suspended"
+                !store.contains("account") -> "account_unavailable"
+                scope == null -> "lease_unavailable"
+                store.getString("scope", null) != scope -> "scope_changed"
+                store.getString("rejectedScope", null) == scope -> "lease_rejected"
+                System.currentTimeMillis() >= store.getLong("expiry", 0) -> "lease_expired"
+                !BackgroundWorkerNotification.appAllowed(context) -> "app_blocked"
+                channelId(context) == null -> "messages_unavailable"
+                else -> null
+            }
+        }
+
+        internal fun serviceGate(context: Context): String? = when {
+            !BackgroundWorkerNotification.appAllowed(context) -> "app_blocked"
+            channelId(context) == null -> "messages_unavailable"
+            !BackgroundWorkerNotification.channelAllowed(context) -> "background_blocked"
+            else -> null
+        }
+
+        private fun pollingRegistered(context: Context) =
+            store(context).getBoolean("pollingRegistered", false)
+
+        internal fun registerPolling(context: Context, report: (String) -> Unit) {
+            serviceGate(context)?.let {
+                report(it)
+                return
+            }
+            if (!store(context).edit().putBoolean("pollingRegistered", true).commit()) {
+                report("state_write_failed")
+                return
+            }
+            val operation = runCatching { enqueue(WorkManager.getInstance(context)).result }.getOrNull()
+            if (operation == null) {
+                report("scheduler_unavailable")
+                return
+            }
+            operation.addListener({
+                report(if (runCatching { operation.get() }.isSuccess) "registered" else "scheduler_failed")
+            }, ContextCompat.getMainExecutor(context))
         }
 
         internal fun suspendStartup(context: Context): Boolean {
@@ -178,7 +292,6 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             val committed = store(context).edit().putBoolean("startupSuspended", true)
                 .remove("scope").remove("expiry").commit()
             invalidateActiveRun?.invoke()
-            BackgroundWorkerNotification.hide(context)
             return committed
         }
 
@@ -194,11 +307,13 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             pendingScope = null
             invalidateActiveRun?.invoke()
             store(context).edit().remove("startupSuspended").remove("scope").remove("expiry")
-                .remove("account").remove("cursor").remove("since").remove("defer")
+                .remove("account").remove("cursor").remove("since").remove("defer").remove("rejectedScope")
                 .remove("lastCompleted").commit()
-            runCatching { WorkManager.getInstance(context).cancelUniqueWork(JOB) }
+            if (!pollingRegistered(context)) {
+                runCatching { WorkManager.getInstance(context).cancelUniqueWork(JOB) }
+            }
             runCatching { cancelPosted(context) }
-            BackgroundWorkerNotification.hide(context, revoke = true)
+            if (!AlertForegroundService.ownsPolling) BackgroundWorkerNotification.hide(context)
         }
 
         fun takeTap(activity: MainActivity): Map<String, String>? {
@@ -228,72 +343,97 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
         internal fun enqueue(jobs: WorkManager) =
             jobs.enqueueUniquePeriodicWork(JOB, ExistingPeriodicWorkPolicy.KEEP, request())
 
+        internal fun activate(context: Context, accountKey: String): String? {
+            val store = store(context)
+            val previous = store.getString("account", null)
+            // Each publication invalidates a running worker's snapshot.
+            val scope = UUID.randomUUID().toString()
+            invalidateActiveRun?.invoke()
+            val edit = store.edit().remove("scope").remove("expiry").remove("rejectedScope")
+            if (accountKey != previous) {
+                cancelPosted(context)
+                if (!AlertForegroundService.ownsPolling) BackgroundWorkerNotification.hide(context)
+                edit.putString("account", accountKey).putLong("since", System.currentTimeMillis())
+                    .remove("cursor").remove("defer").remove("lastCompleted")
+            }
+            pendingScope = if (edit.commit()) scope else null
+            return pendingScope
+        }
+
+        internal fun schedule(
+            context: Context,
+            scope: String,
+            expiry: Long,
+            operation: () -> androidx.work.Operation = { enqueue(WorkManager.getInstance(context)) },
+            report: (Map<String, String>) -> Unit
+        ) {
+            val store = store(context)
+            fun result(job: String, card: String) {
+                val event = if (job == "registered") "schedule_registered" else "schedule=$job"
+                val states = runCatching { notificationStates(context) }.getOrDefault(emptyMap())
+                Log.i(LOG_TAG, "$event card=$card " +
+                    states.entries.joinToString(" ") { "${it.key}=${it.value}" })
+                report(states + mapOf("job" to job, "card" to card))
+            }
+            if (pendingScope != scope) {
+                result("scope_changed", "scope_changed")
+                return
+            }
+            pendingScope = null
+            if (!store.edit().remove("startupSuspended").putString("scope", scope)
+                    .putLong("expiry", expiry).commit()
+            ) {
+                result("state_write_failed", "not_scheduled")
+                return
+            }
+
+            serviceGate(context)?.let {
+                result(it, it)
+                return
+            }
+
+            fun failure(reason: String) {
+                if (store.getString("scope", null) == scope) {
+                    store.edit().remove("scope").commit()
+                }
+                result(reason, "not_scheduled")
+            }
+
+            val future = runCatching { operation().result }.getOrNull()
+            if (future == null) {
+                failure("scheduler_unavailable")
+                return
+            }
+            future.addListener({
+                if (runCatching { future.get() }.isFailure) {
+                    failure("scheduler_failed")
+                } else {
+                    if (store.getString("scope", null) != scope) {
+                        result("registered", "scope_changed")
+                    } else {
+                        result("registered", AlertForegroundService.cardState)
+                    }
+                }
+            }, ContextCompat.getMainExecutor(context))
+        }
+
         fun uiChannel(activity: MainActivity, engine: FlutterEngine): MethodChannel {
             val store = store(activity)
             return MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL).also { channel ->
                 channel.setMethodCallHandler { call, reply ->
                     when (call.method) {
+                        "prepareNotificationChannels" ->
+                            reply.success(activity.notificationEnable.prepareChannels())
+                        "enableNotificationChannels" ->
+                            activity.notificationEnable.enable { reply.success(it) }
                         "prepareStartup" -> {
                             reply.success(prepareStartup(activity, call.arguments as String?))
                         }
-                        "activate" -> {
-                            val key = call.arguments as String
-                            val previous = store.getString("account", null)
-                            // Each publication invalidates a running worker's snapshot.
-                            val scope = UUID.randomUUID().toString()
-                            invalidateActiveRun?.invoke()
-                            val edit = store.edit().remove("scope").remove("expiry")
-                            if (key != previous) {
-                                cancelPosted(activity)
-                                BackgroundWorkerNotification.hide(activity, revoke = true)
-                                edit.putString("account", key).putLong("since", System.currentTimeMillis())
-                                    .remove("cursor").remove("defer").remove("lastCompleted")
-                            }
-                            pendingScope = if (edit.commit()) scope else null
-                            reply.success(pendingScope)
-                        }
+                        "activate" -> reply.success(activate(activity, call.arguments as String))
                         "schedule" -> {
                             val scope = call.argument<String>("scope")!!
                             val expiry = call.argument<Number>("expiry")!!.toLong()
-                            if (pendingScope != scope) {
-                                reply.success(false)
-                                return@setMethodCallHandler
-                            }
-                            pendingScope = null
-                            if (!store.edit().remove("startupSuspended")
-                                    .putString("scope", scope).putLong("expiry", expiry).commit()) {
-                                reply.success(false)
-                            } else {
-                                val operation = runCatching {
-                                    enqueue(WorkManager.getInstance(activity)).result
-                                }.getOrNull()
-                                if (operation == null) {
-                                    store.edit().remove("scope").commit()
-                                    BackgroundWorkerNotification.hide(activity)
-                                    reply.success(false)
-                                    return@setMethodCallHandler
-                                }
-                                operation.addListener({
-                                    try {
-                                        operation.get()
-                                        Log.i(LOG_TAG, "schedule_registered")
-                                        if (store.getString("scope", null) == scope) {
-                                            if (System.currentTimeMillis() < expiry && channelId(activity) != null) {
-                                                BackgroundWorkerNotification.show(activity)
-                                            } else {
-                                                BackgroundWorkerNotification.hide(activity)
-                                            }
-                                        }
-                                        reply.success(true)
-                                    } catch (_: Exception) {
-                                        if (store.getString("scope", null) == scope) {
-                                            store.edit().remove("scope").commit()
-                                            BackgroundWorkerNotification.hide(activity)
-                                        }
-                                        reply.success(false)
-                                    }
-                                }, ContextCompat.getMainExecutor(activity))
-                            }
+                            schedule(activity, scope, expiry) { reply.success(it) }
                         }
                         "pause", "disable" -> {
                             if (call.method == "pause" && call.arguments == true) {
@@ -302,13 +442,17 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             }
                             pendingScope = null
                             invalidateActiveRun?.invoke()
-                            val edit = store.edit().remove("scope").remove("expiry")
+                            val edit = store.edit().remove("scope").remove("expiry").remove("rejectedScope")
                             if (call.method == "disable") {
+                                activity.notificationEnable.cancelLaunch()
+                                AlertForegroundService.stop(activity, "alerts_disabled")
                                 edit.remove("startupSuspended").remove("account").remove("cursor").remove("since")
                                     .remove("defer").remove("lastCompleted")
-                                runCatching { WorkManager.getInstance(activity).cancelUniqueWork(JOB) }
+                                if (!pollingRegistered(activity)) {
+                                    runCatching { WorkManager.getInstance(activity).cancelUniqueWork(JOB) }
+                                }
                                 runCatching { cancelPosted(activity) }
-                                BackgroundWorkerNotification.hide(activity, revoke = true)
+                                if (!AlertForegroundService.ownsPolling) BackgroundWorkerNotification.hide(activity)
                             }
                             reply.success(edit.commit())
                         }

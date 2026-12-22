@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/services/notification_platform.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
@@ -53,6 +54,8 @@ class _ImmediatelyFailingApi extends Fake implements WebexApis {
 }
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('immediate Mercury failure still starts fallback after token binding',

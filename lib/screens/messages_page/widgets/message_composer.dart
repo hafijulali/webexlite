@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
+import '../../../core/services/app_logging.dart';
 import '../../../core/services/room_participants.dart';
 import '../../../core/services/message_drafts.dart';
 import '../../../init.dart'
@@ -37,6 +39,9 @@ class MessageComposer extends StatefulWidget {
 class _MessageComposerState extends State<MessageComposer> {
   final _controller = MentionDraftController();
   late final _focus = FocusNode(onKeyEvent: _onKey);
+  // The keyboard can report an edit before the next frame makes this read-only.
+  late final _sendInputFormatter = TextInputFormatter.withFunction(
+      (previous, next) => _sending ? previous : next);
   bool _sending = false;
   bool _failed = false;
   int _roomGeneration = 0;
@@ -311,9 +316,7 @@ class _MessageComposerState extends State<MessageComposer> {
     if (_sending || draft.trim().isEmpty || widget.roomId.isEmpty) return;
     final generation = _roomGeneration;
     final onSent = widget.onSent;
-    final parentId = widget.parentId;
     final targetGeneration = _targetGeneration;
-    final sentValue = _controller.value;
     final sentLease = _draftLease;
     final sentRevision = _draftRevision;
     final sentTarget = _draftTarget;
@@ -321,40 +324,49 @@ class _MessageComposerState extends State<MessageComposer> {
       _sending = true;
       _failed = false;
     });
+    final readOnlyFrame = WidgetsBinding.instance.endOfFrame;
+    bool isSameSession() =>
+        mounted &&
+        generation == _roomGeneration &&
+        _accountGeneration == currentAccountGeneration;
+    final clock = appDebugLoggingEnabled ? (Stopwatch()..start()) : null;
+    var outcome = AppDebugOutcome.failed;
     try {
-      final result = await _api!.postMessage(
-          _controller.message(roomId: widget.roomId, parentId: parentId));
+      final sentMessage = _controller.message(
+          roomId: sentTarget.roomId, parentId: sentTarget.parentId);
+      final result = await _api!.postMessage(sentMessage);
       // Never discard a draft until the server confirms a created message.
       if (result['id'] == null) throw StateError('Message was not confirmed');
-      // The send can finish after its composer was removed. A current lease
-      // may clear only the exact submitted revision, never subsequent edits.
-      if (sentRevision != null) {
-        sentLease?.clearIfRevision(sentTarget, sentRevision);
+      clock?.stop();
+      outcome = AppDebugOutcome.complete;
+      final sameSession = isSameSession();
+      final clearDraft = sameSession &&
+          _targetGeneration == targetGeneration &&
+          mapEquals(
+              sentMessage,
+              _controller.message(
+                  roomId: sentTarget.roomId, parentId: sentTarget.parentId));
+      // The editor can return to the submitted content after an IME update.
+      // If the composer moved on, only its original revision can be cleared.
+      final revision = clearDraft ? _draftRevision : sentRevision;
+      if (revision != null) {
+        sentLease?.clearIfRevision(sentTarget, revision);
       }
-      if (!mounted ||
-          generation != _roomGeneration ||
-          _accountGeneration != currentAccountGeneration) {
-        return;
-      }
-      if (_targetGeneration == targetGeneration &&
-          _controller.value == sentValue) {
-        _resetting = true;
-        _controller.clear();
-        _resetting = false;
-        _draftRevision = null;
-      }
+      if (!sameSession) return;
+      if (clearDraft) _applyStoredDraft(null);
+      // A fast confirmation must still retire the old keyboard connection.
+      await readOnlyFrame;
+      if (!isSameSession()) return;
       setState(() => _sending = false);
       onSent?.call();
     } catch (_) {
-      if (!mounted ||
-          generation != _roomGeneration ||
-          _accountGeneration != currentAccountGeneration) {
-        return;
-      }
+      if (!isSameSession()) return;
       setState(() {
         _sending = false;
         _failed = _targetGeneration == targetGeneration;
       });
+    } finally {
+      logAppDebug(AppDebugEvent.messageSend, outcome, clock: clock);
     }
   }
 
@@ -459,6 +471,7 @@ class _MessageComposerState extends State<MessageComposer> {
                   key: const ValueKey('message-draft'),
                   focusNode: _focus,
                   controller: _controller,
+                  inputFormatters: [_sendInputFormatter],
                   readOnly: _sending,
                   minLines: 1,
                   maxLines: 6,

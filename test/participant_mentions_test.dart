@@ -10,6 +10,10 @@ import 'package:hive_ce/hive.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/accounts/account_coordinator.dart';
+import 'package:webexlite/core/accounts/account_model.dart';
+import 'package:webexlite/core/accounts/account_storage.dart';
+import 'package:webexlite/core/services/message_drafts.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/messages_page/widgets/message_composer.dart';
 import 'package:webexlite/screens/messages_page/widgets/message_body.dart';
@@ -76,11 +80,14 @@ class _MentionApi implements WebexApis {
   final _MembersClient apiClient = _MembersClient();
   final sent = <Map<String, dynamic>>[];
   bool failSend = false;
+  Future<Map<String, dynamic>>? sendResponse;
 
   @override
   Future<Map<String, dynamic>> postMessage(Map<String, dynamic> message) async {
     sent.add(Map<String, dynamic>.from(message));
     if (failSend) throw StateError('temporary send failure');
+    final response = sendResponse;
+    if (response != null) return response;
     return {'id': 'confirmed'};
   }
 
@@ -105,6 +112,13 @@ class _MemoryPreferences implements Box<dynamic> {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnsupportedError('${invocation.memberName}');
+}
+
+class _DraftAccount extends Fake implements AccountCoordinator {
+  _DraftAccount(this.currentContext);
+
+  @override
+  final AccountContext currentContext;
 }
 
 Finder get _draft => find.byKey(const ValueKey('message-draft'));
@@ -841,6 +855,142 @@ void main() {
       expect(RegExp(r'<@personId:').allMatches(markdown), hasLength(1));
     });
   }
+
+  testWidgets('confirmed send clears the draft after caret and IME changes',
+      (tester) async {
+    final response = Completer<Map<String, dynamic>>();
+    final api = _MentionApi()..sendResponse = response.future;
+    await _show(tester, api);
+    await _type(tester, 'Submitted draft');
+    final controller = _controller(tester);
+    controller.value = controller.value.copyWith(
+      composing: const TextRange(start: 10, end: 15),
+    );
+    await _send(tester);
+    expect(controller.text, 'Submitted draft');
+    expect(api.sent.single['text'], 'Submitted draft');
+
+    controller.value = controller.value.copyWith(
+      selection: const TextSelection.collapsed(offset: 2),
+      composing: TextRange.empty,
+    );
+    response.complete({'id': 'confirmed'});
+    await tester.pump();
+
+    expect(controller.text, isEmpty);
+    final sendButton = tester.widget<IconButton>(
+        find.widgetWithIcon(IconButton, Icons.send_outlined));
+    expect(sendButton.onPressed, isNull);
+  });
+
+  testWidgets('confirmed send preserves a newer mention with the same text',
+      (tester) async {
+    final response = Completer<Map<String, dynamic>>();
+    final api = _MentionApi()..sendResponse = response.future;
+    await _show(tester, api);
+    await _type(tester, '@ali');
+    await _pick(tester);
+    final controller = _controller(tester) as MentionDraftController;
+    final submitted = controller.draftSnapshot();
+    await _send(tester);
+    expect(api.sent.single['markdown'], '<@personId:$_aliceId|Alice Cooper> ');
+
+    final mention = (submitted['mentions'] as List).single as Map;
+    controller.restoreDraft({
+      ...submitted,
+      'mentions': [
+        {...mention, 'personId': _secondId},
+      ],
+    });
+    response.complete({'id': 'confirmed'});
+    await tester.pump();
+
+    expect(controller.text, '@Alice Cooper ');
+    expect(controller.message(roomId: 'room-a')['markdown'],
+        '<@personId:$_secondId|Alice Cooper> ');
+  });
+
+  testWidgets('confirmed send clears an identical stored draft after a rewrite',
+      (tester) async {
+    const uid = '11111111-1111-4111-8111-111111111111';
+    const target = DraftTarget('room-a');
+    const submitted = 'Submitted draft';
+    final response = Completer<Map<String, dynamic>>();
+    final api = _MentionApi()..sendResponse = response.future;
+    final box = await Hive.openBox<dynamic>(
+        AccountStorage.namespace(uid, 'drafts'),
+        bytes: Uint8List(0));
+    final lease = messageDrafts.bind(accountUid: uid, box: box);
+    final previousAccount = app.accountCoordinator;
+    app.accountCoordinator = _DraftAccount(AccountContext(
+      uid: uid,
+      epoch: 1,
+      api: api,
+      storage: AccountBoxes({'drafts': box}),
+      account: AccountRecord(
+        uid: uid,
+        userId: 'synthetic-user',
+        authState: AccountAuthState.signInRequired,
+      ),
+    ));
+    addTearDown(() async {
+      app.accountCoordinator = previousAccount;
+      messageDrafts.detach();
+      await messageDrafts.drain;
+      await box.close();
+    });
+    await _show(tester, api);
+    await _type(tester, submitted);
+    final sentRevision = lease.read(target)!.revision;
+    final controller = _controller(tester);
+
+    await tester.tap(find.byTooltip('Send message'));
+    controller.text = '$submitted ';
+    controller.text = submitted;
+    await tester.pump();
+    expect(api.sent.single['text'], submitted);
+    expect(_controller(tester).text, submitted);
+    expect(lease.read(target)!.revision, isNot(sentRevision));
+
+    response.complete({'id': 'confirmed'});
+    await tester.pump();
+    expect(_controller(tester).text, isEmpty);
+    expect(lease.read(target)?.snapshot['text'] ?? '', isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('confirmed send ignores queued Android keyboard edits',
+      (tester) async {
+    const submitted = 'Submitted draft';
+    final response = Completer<Map<String, dynamic>>();
+    final api = _MentionApi()..sendResponse = response.future;
+    await _show(tester, api);
+    await _type(tester, submitted);
+    expect(tester.testTextInput.isVisible, isTrue);
+    tester.testTextInput.updateEditingValue(const TextEditingValue(
+      text: submitted,
+      selection: TextSelection.collapsed(offset: submitted.length),
+      composing: TextRange(start: 10, end: submitted.length),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Send message'));
+    tester.testTextInput.enterText('$submitted ');
+    await tester.idle();
+    expect(api.sent.single['text'], submitted);
+    expect(_controller(tester).text, submitted);
+
+    response.complete({'id': 'confirmed'});
+    await tester.idle();
+    expect(_controller(tester).text, isEmpty);
+    tester.testTextInput.enterText(submitted);
+    await tester.pumpAndSettle();
+    expect(_controller(tester).text, isEmpty);
+
+    expect(tester.testTextInput.isVisible, isTrue);
+    tester.testTextInput.enterText('New draft');
+    await tester.pump();
+    expect(_controller(tester).text, 'New draft');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets(
       'multiword query and duplicate names retain selected person identity',

@@ -1,6 +1,3 @@
-import 'package:webexapis/webexapis.dart';
-import 'package:provider/provider.dart';
-
 import 'package:packer/logging/file_logger.dart';
 import 'log_viewer_page.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +5,7 @@ import 'package:packer/widgets/snack_bar.dart';
 
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
+import '../../core/services/cache_strategy.dart';
 import '../../core/services/notification_platform.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_notification_preferences.dart';
@@ -47,7 +45,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   MessageNotifications get _notifications =>
       widget.notifications ?? messageNotifications;
-  int _cacheExpiryTime = 60; // Default to 60 minutes
+  late int _cacheExpiryTime;
 
   Widget _cacheExpiryTimeDropdown(BuildContext context) {
     final List<int> expiryOptions = [
@@ -61,8 +59,8 @@ class _SettingsPageState extends State<SettingsPage> {
       480, // 8 hours
     ];
 
-    List<DropdownMenuEntry<int>> dropdownMenuEntries() {
-      final List<DropdownMenuEntry<int>> menuItems = List.empty(growable: true);
+    List<DropdownMenuItem<int>> dropdownMenuItems() {
+      final List<DropdownMenuItem<int>> menuItems = List.empty(growable: true);
       for (final int value in expiryOptions) {
         String text;
         if (value < 60) {
@@ -73,9 +71,9 @@ class _SettingsPageState extends State<SettingsPage> {
           text = '${value ~/ 60} hours';
         }
         menuItems.add(
-          DropdownMenuEntry<int>(
+          DropdownMenuItem<int>(
             value: value,
-            label: text,
+            child: Text(text),
           ),
         );
       }
@@ -85,10 +83,11 @@ class _SettingsPageState extends State<SettingsPage> {
     return SettingsChoiceTile(
       icon: Icons.timer_outlined,
       title: 'Cache refresh interval',
-      control: DropdownMenu<int>(
-        initialSelection: _cacheExpiryTime,
-        dropdownMenuEntries: dropdownMenuEntries(),
-        onSelected: (value) {
+      control: SettingsDropdown<int>(
+        value:
+            expiryOptions.contains(_cacheExpiryTime) ? _cacheExpiryTime : null,
+        items: dropdownMenuItems(),
+        onChanged: (value) {
           if (value != null) {
             logger?.debug("setting cache expiry time to $value minutes",
                 source: 'SettingsPage');
@@ -103,10 +102,10 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  SwitchListTile _enableDebugLogs(BuildContext context) {
-    return SwitchListTile(
-      title: const Text('Enable app debug logs'),
-      subtitle: const Text('Warning, may contain sensitive data'),
+  Widget _enableDebugLogs(BuildContext context) {
+    return SettingsSwitchTile(
+      title: 'Enable app debug logs',
+      description: 'Warning, may contain sensitive data',
       value: enableDebug,
       onChanged: (bool value) {
         setState(() {
@@ -114,13 +113,11 @@ class _SettingsPageState extends State<SettingsPage> {
         });
         if (enableDebug) {
           logger?.log("Debug logs enabled", source: 'SettingsPage');
-          context.read<WebexApis>().apiClient.enableDebugLogs();
         } else {
           logger?.log("Debug logs disabled", source: 'SettingsPage');
-          context.read<WebexApis>().apiClient.disableDebugLogs();
         }
       },
-      secondary: const Icon(Icons.design_services_outlined),
+      icon: Icons.design_services_outlined,
     );
   }
 
@@ -170,7 +167,7 @@ class _SettingsPageState extends State<SettingsPage> {
             context.mounted &&
             generation == currentAccountGeneration) {
           try {
-            if (accounts != null && !accounts.legacyMode) {
+            if (accounts != null) {
               if (uid != null) {
                 await accounts.signOut(uid);
               }
@@ -199,9 +196,7 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     logger?.debug("initState", source: 'SettingsPage');
-    _cacheExpiryTime =
-        settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey) ??
-            60; // Default to 60 minutes
+    _cacheExpiryTime = CacheStrategy.shortMinutes(settingsDatabase);
   }
 
   ListTile _viewLogs(BuildContext context) {

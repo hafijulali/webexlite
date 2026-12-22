@@ -15,12 +15,13 @@ import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
 
-import 'webex_message_response_log.dart';
+import 'webex_rest_diagnostics.dart';
 import 'webex_rest_transport_stub.dart'
     if (dart.library.io) 'webex_rest_transport_native.dart' as platform;
 
 /// One REST pool per signed-in API, never shared with OAuth or attachments.
-Dio createWebexRestDio({HttpClientAdapter? adapter, bool logResponses = true}) {
+Dio createWebexRestDio(
+    {HttpClientAdapter? adapter, bool logDiagnostics = true}) {
   final dio = Dio(BaseOptions(
     baseUrl: 'https://webexapis.com/v1',
     contentType: Headers.jsonContentType,
@@ -32,7 +33,7 @@ Dio createWebexRestDio({HttpClientAdapter? adapter, bool logResponses = true}) {
     receiveTimeout: const Duration(seconds: 30),
   ));
   dio.httpClientAdapter = adapter ?? platform.createWebexRestAdapter();
-  if (logResponses) attachWebexMessageResponseLog(dio);
+  if (logDiagnostics) attachWebexRestDiagnostics(dio);
   return dio;
 }
 

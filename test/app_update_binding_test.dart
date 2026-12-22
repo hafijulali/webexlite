@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/app_updates.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/init.dart' as app;
 
 class _FlushBox implements Box<dynamic> {
@@ -35,6 +36,9 @@ void main() {
   test('update handoff flushes legacy stores without closing or resetting them',
       () async {
     final box = _FlushBox();
+    final legacyWasEnabled = useLegacyDatabases;
+    useLegacyDatabases = true;
+    addTearDown(() => useLegacyDatabases = legacyWasEnabled);
     app.legacyDatabaseBoxes['messages'] = box;
     await prepareForAppUpdateHandoff();
     expect(box.flushes, 1);

@@ -11,6 +11,7 @@ import 'automatic_database_recovery.dart';
 import 'database_capacity.dart';
 import 'android_storage_budget.dart';
 import 'history_segments.dart';
+import 'legacy_database_policy.dart';
 import 'history_storage_limits.dart';
 import 'protected_database_box.dart';
 import 'hive_capacity_stub.dart'
@@ -91,6 +92,7 @@ class HistoryStorage {
   /// Mask legacy downloads as well as current records so they cannot reappear.
   Future<void> clearDownloadedChatCache({String? accountUid}) =>
       runExclusive(() async {
+        if (accountUid == null) requireLegacyDatabases();
         final root = directory;
         if (root == null || !segmentRecords) {
           throw UnsupportedError('Native chat cache recovery is unavailable.');

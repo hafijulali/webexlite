@@ -23,35 +23,74 @@ internal object BackgroundWorkerNotification {
     private fun preferences(context: Context) =
         context.getSharedPreferences(CHANNEL, Context.MODE_PRIVATE)
 
-    fun show(context: Context) {
+    private const val CHANNEL_NAME = "Background Notification"
+
+    fun registerChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val existing = manager.getNotificationChannel(CHANNEL)
+        if (existing?.name == CHANNEL_NAME) return
+        val channel = existing ?: NotificationChannel(
+            CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        channel.name = CHANNEL_NAME
+        manager.createNotificationChannel(channel)
+    }
+
+    fun needsRuntimePermission(context: Context) =
+        Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) != PackageManager.PERMISSION_GRANTED
+
+    fun appAllowed(context: Context) = !needsRuntimePermission(context) &&
+        context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    fun channelAllowed(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return true
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val channel = manager.getNotificationChannel(CHANNEL) ?: return false
+        return MessageAlertWork.channelAllowed(manager, channel)
+    }
+
+    fun foregroundVisible(context: Context): Boolean =
+        context.getSystemService(NotificationManager::class.java).activeNotifications.any {
+            it.id == ID && it.tag == null &&
+                (Build.VERSION.SDK_INT < 26 || it.notification.channelId == CHANNEL)
+        }
+
+    fun resetDismissal(context: Context) {
+        preferences(context).edit().remove(DISMISSED).remove(ENROLLMENT).apply()
+    }
+
+    fun show(context: Context): String = submit(context) { manager, notification ->
+        manager.notify(CHANNEL, ID, notification)
+    }
+
+    internal fun submit(
+        context: Context,
+        foreground: Boolean = false,
+        notify: (NotificationManager, android.app.Notification) -> Unit
+    ): String {
         // Status delivery is best effort and cannot affect polling or chat.
-        runCatching {
+        return runCatching {
             val manager = context.getSystemService(NotificationManager::class.java)
-            if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(CHANNEL, "Background worker", NotificationManager.IMPORTANCE_LOW)
-                        .apply {
-                            setSound(null, null)
-                            enableVibration(false)
-                            setShowBadge(false)
-                        }
-                )
-            }
-            if (!manager.areNotificationsEnabled() ||
-                (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
-                    context, Manifest.permission.POST_NOTIFICATIONS
-                ) != PackageManager.PERMISSION_GRANTED) ||
-                (Build.VERSION.SDK_INT >= 26 &&
-                    manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE)
-            ) return@runCatching
+            registerChannel(context)
+            if (!appAllowed(context)) return@runCatching "app_blocked"
+            if (!channelAllowed(context)) return@runCatching "background_blocked"
 
             val preferences = preferences(context)
-            if (preferences.getBoolean(DISMISSED, false) ||
-                manager.activeNotifications.any { it.tag == CHANNEL && it.id == ID }
-            ) return@runCatching
+            if (preferences.getBoolean(DISMISSED, false)) return@runCatching "dismissed"
+            if (!foreground && manager.activeNotifications.any { it.tag == CHANNEL && it.id == ID }) {
+                return@runCatching "already_visible"
+            }
 
-            val enrollment = preferences.getString(ENROLLMENT, null) ?: UUID.randomUUID().toString()
-            if (!preferences.edit().putString(ENROLLMENT, enrollment).commit()) return@runCatching
+            val enrollment = preferences.getString(ENROLLMENT, null).takeUnless { foreground }
+                ?: UUID.randomUUID().toString()
+            if (!preferences.edit().putString(ENROLLMENT, enrollment).commit()) return@runCatching "failed"
             val dismissal = PendingIntent.getBroadcast(
                 context, 0, Intent(context, BackgroundWorkerDismissalReceiver::class.java)
                     .setData(Uri.fromParts("webexlite-status", enrollment, null)),
@@ -68,17 +107,23 @@ internal object BackgroundWorkerNotification {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setDeleteIntent(dismissal)
+                .setForegroundServiceBehavior(if (foreground) NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE
+                    else NotificationCompat.FOREGROUND_SERVICE_DEFAULT)
                 .build()
-            manager.notify(CHANNEL, ID, notification)
-        }
+            if (foreground) manager.cancel(CHANNEL, ID)
+            notify(manager, notification)
+            "submitted"
+        }.getOrDefault("failed")
     }
 
     fun dismiss(context: Context, enrollment: String) {
         val preferences = preferences(context)
         if (preferences.getString(ENROLLMENT, null) != enrollment) return
+        if (AlertForegroundService.ownsPolling) {
+            android.util.Log.i("WebexLiteAlerts", "card_swiped")
+            return
+        }
         preferences.edit().putBoolean(DISMISSED, true).apply()
-        // A registration callback may have refreshed the card while the
-        // system's dismissal broadcast was in flight.
         hide(context)
     }
 

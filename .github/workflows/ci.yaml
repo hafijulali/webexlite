@@ -145,9 +145,9 @@ jobs:
         env:
           WEBEXLITE_PUBLIC_CLIENT_ID: ${{ vars.WEBEXLITE_PUBLIC_CLIENT_ID }}
         run: |
-          python -B tool/public_build_config_test.py
-          python tool/public_build_config.py require-signin
-          python tool/public_build_config.py write .env
+          python3 -B tool/public_build_config_test.py
+          python3 tool/public_build_config.py require-signin
+          python3 tool/public_build_config.py write .env
 
       - name: Configure Android signing
         if: matrix.platform == 'android'

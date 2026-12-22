@@ -1,9 +1,11 @@
+import 'package:webexlite/core/services/app_logging.dart';
 import 'dart:async';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
+import 'package:webexlite/core/services/cache_strategy.dart';
 import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'rooms_event.dart';
@@ -11,6 +13,8 @@ import 'rooms_state.dart';
 
 class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final WebexApis webexApis;
+  final CacheStrategy cacheStrategy;
+  final _settings = settingsDatabase;
   final Box<dynamic>? _rooms = roomsDatabase;
   final Box<dynamic>? _blocks = blockDatabase;
   final RoomInboxCache? _inbox;
@@ -18,6 +22,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final _initialNetwork = Completer<void>();
   final _initialRows = <Future<Room?>>{};
   Future<List<dynamic>?>? _legacyRows;
+  int? _fetchedAt;
 
   Future<void> get initialNetworkReady => _initialNetwork.future;
   bool get _canRead =>
@@ -137,6 +142,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
 
   RoomsBloc({
     required this.webexApis,
+    this.cacheStrategy = CacheStrategy.short,
     this.beforeInitialRefresh,
     RoomInboxCache? inboxCache,
   })  : _inbox = inboxCache ?? _scopedInbox(),
@@ -144,8 +150,6 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     if (beforeInitialRefresh == null) _allowNetwork();
     on<LoadRooms>((event, emit) => _serialize(() async {
           if (emit.isDone) return;
-          _visitedPageLinks.clear();
-          _validatedRoomIds = null;
           if (state is! RoomsLoaded) {
             if (_inbox == null) {
               // An injected eager box is synchronous; preserve existing
@@ -158,10 +162,21 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
           if (!_active || emit.isDone) return;
 
           final previous = state is RoomsLoaded ? state as RoomsLoaded : null;
+          if (previous != null) {
+            logAppDebug(AppDebugEvent.inboxCache, AppDebugOutcome.hit);
+          }
+          final useFreshCache = previous != null &&
+              !event.forceRefresh &&
+              cacheStrategy.isFresh(_fetchedAt,
+                  now: DateTime.now(), settings: _settings);
           final background = previous != null;
-          emit(background
-              ? previous.copyWith(isRefreshing: true)
-              : RoomsLoading());
+          if (!useFreshCache) {
+            _visitedPageLinks.clear();
+            _validatedRoomIds = null;
+            emit(background
+                ? previous.copyWith(isRefreshing: true)
+                : RoomsLoading());
+          }
 
           try {
             if (!_initialNetwork.isCompleted) {
@@ -176,8 +191,17 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
               _allowNetwork();
             }
             if (!_canRead || emit.isDone) return;
-            logger?.debug('LoadRooms: requesting maxItems=$maxItems',
-                source: 'RoomsBloc');
+            if (useFreshCache) {
+              if (previous.isRefreshing) {
+                emit(previous.copyWith(isRefreshing: false));
+              }
+              return;
+            }
+            logAppDebug(
+                AppDebugEvent.inboxCache,
+                background || event.forceRefresh
+                    ? AppDebugOutcome.refresh
+                    : AppDebugOutcome.fetch);
             final response = await webexApis.getRooms(max: maxItems);
             if (!_active || emit.isDone) return;
             if (response['items'] != null) {
@@ -185,14 +209,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   .map((item) {
                     try {
                       return Room.fromJson(item as Map<String, dynamic>);
-                    } catch (e, st) {
-                      logger?.error(
-                        'Error parsing API room',
-                        source: 'RoomsBloc',
-                        stackTrace: st,
-                        extra: {'json_data': item},
-                        tags: {'parsing_context': 'api_room'},
-                      );
+                    } catch (_) {
+                      logger?.error('Error parsing API room',
+                          source: 'RoomsBloc');
                       return null;
                     }
                   })
@@ -215,10 +234,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 }
               }
               final visibleRooms = mergedRooms.values.toList();
-              logger?.debug(
-                  'LoadRooms: items=${rooms.length}, nextLink=${nextLink != null}',
-                  source: 'RoomsBloc');
 
+              _fetchedAt =
+                  completePage ? DateTime.now().millisecondsSinceEpoch : null;
               await _cacheRooms(visibleRooms, rooms, nextLink);
               if (!_active || emit.isDone) return;
               _hasFreshRooms = true;
@@ -234,11 +252,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                       refreshError: 'Could not refresh spaces.')
                   : RoomsError(response['message'] ?? 'Failed to load rooms'));
             }
-          } catch (e, st) {
-            logger?.error('Error during API call',
-                source: 'RoomsBloc',
-                stackTrace: st,
-                extra: {'error': e.toString()});
+          } catch (e) {
+            logger?.error('Error during API call', source: 'RoomsBloc');
             if (_active && !emit.isDone) {
               emit(background
                   ? previous.copyWith(
@@ -264,9 +279,6 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
           emit(loadingState);
 
           try {
-            logger?.debug('LoadMoreRooms: nextLink=${currentState.nextLink}',
-                source: 'RoomsBloc');
-
             final response =
                 await webexApis.getRoomsFromLink(currentState.nextLink!);
 
@@ -280,22 +292,14 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                   .map((item) {
                     try {
                       return Room.fromJson(item as Map<String, dynamic>);
-                    } catch (e, st) {
-                      logger?.error(
-                        'Error parsing API room (load more)',
-                        source: 'RoomsBloc',
-                        stackTrace: st,
-                        extra: {'json_data': item},
-                        tags: {'parsing_context': 'api_room'},
-                      );
+                    } catch (_) {
+                      logger?.error('Error parsing API room (load more)',
+                          source: 'RoomsBloc');
                       return null;
                     }
                   })
                   .whereType<Room>()
                   .toList();
-
-              logger?.debug('LoadMoreRooms: newRooms=${newRooms.length}',
-                  source: 'RoomsBloc');
 
               // Retain row positions, but accept fresh metadata for rooms that
               // are already visible from cache or an earlier page.
@@ -338,11 +342,8 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
             } else {
               throw StateError('Missing room page items');
             }
-          } catch (e, st) {
-            logger?.error('Error loading more rooms',
-                source: 'RoomsBloc',
-                stackTrace: st,
-                extra: {'error': e.toString()});
+          } catch (_) {
+            logger?.error('Error loading more rooms', source: 'RoomsBloc');
             if (_active && !emit.isDone && identical(state, loadingState)) {
               emit(currentState.copyWith(
                 isLoadingMore: false,
@@ -375,6 +376,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
       } catch (_) {/* Fall back to legacy rows. */}
       if (!_canRead || emit.isDone) return;
       if (index != null) {
+        _fetchedAt = index.fetchedAt;
         emit(RoomsLoaded.fromRows(
           rows: index.order.map((row) => _storedRow(row, cache)).toList(),
           hasMore: index.cursor != null,
@@ -394,6 +396,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
         final restored = await cache.readColdIndex();
         if (!_canRead || emit.isDone) return;
         if (restored != null) {
+          _fetchedAt = restored.fetchedAt;
           emit(RoomsLoaded.fromRows(
             rows: restored.order.map((row) => _storedRow(row, cache)).toList(),
             hasMore: restored.cursor != null,
@@ -412,7 +415,11 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
       final rawCursor = cache == null
           ? _rooms?.get('rooms_next_link')
           : await cache.readLegacyCursor();
+      final fetchedAt = cache == null
+          ? _rooms?.get('rooms_cached_at')
+          : await cache.readLegacyFetchedAt();
       if (!_canRead || emit.isDone) return;
+      _fetchedAt = fetchedAt is int ? fetchedAt : null;
       final cursor = rawCursor is String ? rawCursor : null;
       emit(RoomsLoaded.fromRows(
         rows: _cachedRows(raw),
@@ -432,13 +439,14 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
             order: rows.map((row) => row.reference),
             rooms: fetched,
             cursor: nextLink,
+            fetchedAt: _fetchedAt,
             isCurrent: () => _canRead);
         return;
       }
       await _rooms?.putAll({
         'rooms': rows.map((row) => row.cacheValue).nonNulls.toList(),
         'rooms_next_link': nextLink,
-        'rooms_cached_at': DateTime.now().millisecondsSinceEpoch,
+        'rooms_cached_at': _fetchedAt,
       });
     } catch (_) {/* A cache failure must not discard fetched rows. */}
   }

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/services/database_backup_app.dart';
 import 'package:webexlite/core/services/database_backup_export.dart';
@@ -13,6 +14,8 @@ import 'package:webexlite/core/services/database_backup_import.dart';
 import 'package:webexlite/init.dart' as app;
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   late Directory directory;
   late Map<String, Box<dynamic>> boxes;
   final constants = Constants();

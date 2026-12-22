@@ -17,10 +17,11 @@ class InboxRoomReference {
 }
 
 class RoomInboxIndex {
-  const RoomInboxIndex(this.order, this.cursor);
+  const RoomInboxIndex(this.order, this.cursor, {this.fetchedAt});
 
   final List<InboxRoomReference> order;
   final String? cursor;
+  final int? fetchedAt;
 }
 
 /// The projection contains order/cursor and independently readable summaries.
@@ -72,7 +73,9 @@ class RoomInboxCache {
       order.add(InboxRoomReference(row[0] as String, row[1] as String?,
           indexed: useSummaries && (row[2] as bool)));
     }
-    return RoomInboxIndex(order, cursor as String?);
+    final fetchedAt = raw['fetchedAt'];
+    return RoomInboxIndex(order, cursor as String?,
+        fetchedAt: fetchedAt is int ? fetchedAt : null);
   }
 
   Future<Room?> readSummary(String id) async {
@@ -101,15 +104,17 @@ class RoomInboxCache {
 
   Future<dynamic> readLegacyRows() => _cold.read(legacyRoomsKey);
   Future<dynamic> readLegacyCursor() => _cold.read('rooms_next_link');
+  Future<dynamic> readLegacyFetchedAt() => _cold.read('rooms_cached_at');
 
   Future<void> persist({
     required Iterable<InboxRoomReference> order,
     required Iterable<Room> rooms,
     required String? cursor,
+    int? fetchedAt,
     bool Function()? isCurrent,
   }) async {
-    final pending = (_publications[_cold] ?? Future<void>.value())
-        .then((_) => _persist(order, rooms, cursor, isCurrent ?? () => true));
+    final pending = (_publications[_cold] ?? Future<void>.value()).then((_) =>
+        _persist(order, rooms, cursor, fetchedAt, isCurrent ?? () => true));
     final tail =
         pending.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     _publications[_cold] = tail;
@@ -124,6 +129,7 @@ class RoomInboxCache {
     Iterable<InboxRoomReference> order,
     Iterable<Room> rooms,
     String? cursor,
+    int? fetchedAt,
     bool Function() isCurrent,
   ) async {
     if (!isCurrent()) return;
@@ -136,6 +142,7 @@ class RoomInboxCache {
               [row.id, row.lastActivity, summaries.contains(row.id)],
           ],
           'cursor': cursor,
+          if (fetchedAt != null) 'fetchedAt': fetchedAt,
         };
     final coldIndex = encodeIndex(const {});
     if (utf8.encode(jsonEncode(coldIndex)).length > _indexBytes) return;

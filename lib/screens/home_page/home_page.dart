@@ -11,6 +11,7 @@ import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../core/constants/constants.dart';
+import '../../core/services/app_logging.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_sections.dart';
 import '../../core/services/webex_rest_transport.dart';
@@ -370,6 +371,9 @@ class _HomePageState extends State<HomePage> {
         selection == _selectionGeneration &&
         account == currentAccountGeneration &&
         identical(api, context.read<WebexApis?>());
+    final personTap = result.type == 'person' && appDebugLoggingEnabled
+        ? (Stopwatch()..start())
+        : null;
     final data = result.data;
     Message? initialMessage;
     String? id;
@@ -380,13 +384,28 @@ class _HomePageState extends State<HomePage> {
     } else if (result.type.toString() == 'person') {
       final personId = data['id'] as String?;
       final displayName = data['displayName'] as String?;
-      if (personId == null || displayName == null) return;
+      final hasPerson = personId != null && displayName != null;
+      logAppDebug(AppDebugEvent.personSearchLookup,
+          hasPerson ? AppDebugOutcome.complete : AppDebugOutcome.unavailable,
+          clock: personTap);
+      if (!hasPerson) return;
+      final resolution = personTap == null ? null : (Stopwatch()..start());
       try {
         final room = await api!.findDirectRoom(
           personId: personId,
           displayName: displayName,
         );
-        if (!mounted || !current()) return;
+        logAppDebug(
+            AppDebugEvent.personSearchDirectRoom,
+            room == null
+                ? AppDebugOutcome.unavailable
+                : AppDebugOutcome.complete,
+            clock: resolution);
+        if (!mounted || !current()) {
+          logAppDebug(AppDebugEvent.personSearchRoute, AppDebugOutcome.stale,
+              clock: personTap);
+          return;
+        }
         if (room == null) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content:
@@ -398,6 +417,9 @@ class _HomePageState extends State<HomePage> {
         title = displayName;
         type = 'direct';
       } catch (error) {
+        logAppDebug(
+            AppDebugEvent.personSearchDirectRoom, AppDebugOutcome.failed,
+            clock: resolution);
         if (!mounted || !current()) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -424,6 +446,26 @@ class _HomePageState extends State<HomePage> {
     _openRoom(
         Room(id: id, title: title, type: type, creatorId: '', created: ''),
         initialMessage: initialMessage);
+    if (personTap != null) {
+      logAppDebug(AppDebugEvent.personSearchRoute, AppDebugOutcome.submitted,
+          clock: personTap);
+    }
+  }
+
+  static String _personSearchTitle(Map<String, dynamic> data) {
+    String namePart(String key) => switch (data[key]) {
+          final String value => value.trim(),
+          _ => '',
+        };
+
+    final displayName = namePart('displayName');
+    if (displayName.isNotEmpty) return displayName;
+    final name = [namePart('firstName'), namePart('lastName')]
+        .where((part) => part.isNotEmpty)
+        .join(' ');
+    if (name.isNotEmpty) return name;
+    final nickname = namePart('nickName');
+    return nickname.isNotEmpty ? nickname : 'Unknown person';
   }
 
   Widget _inbox() {
@@ -479,6 +521,7 @@ class _HomePageState extends State<HomePage> {
                 childFocusNode: _searchFocusNode,
                 crossAxisUnconstrained: false,
                 style: MenuStyle(
+                  padding: const WidgetStatePropertyAll(EdgeInsets.zero),
                   shape: WidgetStatePropertyAll(RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10))),
                   side: WidgetStatePropertyAll(BorderSide(
@@ -490,9 +533,9 @@ class _HomePageState extends State<HomePage> {
                 ),
                 menuChildren: [
                   if (state is SearchError)
-                    Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(state.error)),
+                    const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Text('Search failed. Try a different search.')),
                   if (state case final SearchLoaded loaded)
                     Builder(builder: (context) {
                       final query = loaded.query;
@@ -509,19 +552,29 @@ class _HomePageState extends State<HomePage> {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-                              child: Text(
-                                  loaded.hasWebexResults
-                                      ? 'Search results'
-                                      : 'On this device',
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                      color: colors.onSurfaceVariant)),
-                            ),
-                            if (results.isEmpty && !loaded.isRefreshing)
-                              const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: Text('No matches on this device'),
+                            if (results.isEmpty &&
+                                !loading &&
+                                !loaded.incomplete)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'No matches',
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                                fontWeight: FontWeight.w600),
+                                      ),
+                                      Text(
+                                        'Try a different search.',
+                                        style: theme.textTheme.bodySmall
+                                            ?.copyWith(
+                                                color: colors.onSurfaceVariant),
+                                      ),
+                                    ]),
                               ),
                             if (results.isNotEmpty)
                               SizedBox(
@@ -549,12 +602,15 @@ class _HomePageState extends State<HomePage> {
                                       final message = result.type == 'message';
                                       final direct = data['type'] == 'direct';
                                       final person = result.type == 'person';
-                                      final title = message
-                                          ? '${data['roomTitle'] ?? 'Conversation'} · Message'
-                                          : (data['title'] ??
-                                                  data['displayName'] ??
-                                                  'Conversation')
-                                              .toString();
+                                      final title = switch (result.type) {
+                                        'message' =>
+                                          '${data['roomTitle'] ?? 'Conversation'} · Message',
+                                        'person' => _personSearchTitle(data),
+                                        _ => (data['title'] ??
+                                                data['displayName'] ??
+                                                'Conversation')
+                                            .toString(),
+                                      };
                                       final detail = message
                                           ? MessageBody.plainText(
                                               text: data['text'] as String?,
@@ -630,8 +686,8 @@ class _HomePageState extends State<HomePage> {
                                     Flexible(
                                       child: Text(
                                         loaded.isLoadingMore
-                                            ? 'Loading from Webex…'
-                                            : 'Searching on this device…',
+                                            ? 'Loading more…'
+                                            : 'Searching…',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                       ),
@@ -639,15 +695,22 @@ class _HomePageState extends State<HomePage> {
                                   ],
                                 ),
                               )
-                            else if (loaded.hasMore)
-                              TextButton(
-                                onPressed: () => context
-                                    .read<SearchBloc>()
-                                    .add(const LoadMoreSearchResults()),
-                                child: Text(loaded.incomplete
-                                    ? 'Try again'
-                                    : 'Load more'),
-                              ),
+                            else ...[
+                              if (loaded.incomplete)
+                                const Padding(
+                                  padding: EdgeInsets.fromLTRB(12, 10, 12, 0),
+                                  child: Text('Couldn’t load more results.'),
+                                ),
+                              if (loaded.hasMore)
+                                TextButton(
+                                  onPressed: () => context
+                                      .read<SearchBloc>()
+                                      .add(const LoadMoreSearchResults()),
+                                  child: Text(loaded.incomplete
+                                      ? 'Try again'
+                                      : 'Load more'),
+                                ),
+                            ],
                           ],
                         ),
                       );
@@ -1000,10 +1063,6 @@ class _HomePageState extends State<HomePage> {
     return TeamsPage(
       key: ValueKey((api, currentAccountGeneration)),
       cache: teamsHistory == null ? null : TeamsCache(teamsHistory!),
-      cacheTtl: Duration(
-          minutes: settingsDatabase?.get(Constants().cacheExpiryTimeSettingsKey,
-                  defaultValue: 60) as int? ??
-              60),
       reader: switch (api) {
         WebexTeamsReader reader => reader,
         _ => null,

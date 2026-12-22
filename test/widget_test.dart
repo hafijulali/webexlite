@@ -65,10 +65,11 @@ void main() {
     await tester.pumpAndSettle();
 
     for (final name in ['Dracula', 'Solarized Dark', 'Solarized Light']) {
-      await tester.tap(find.byType(DropdownButton<dynamic>));
+      await tester.tap(find.byType(DropdownButton<String>));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text(name).last);
-      await tester.tap(find.text(name).last);
+      final option = find.textContaining(name, findRichText: true).last;
+      await tester.ensureVisible(option);
+      await tester.tap(option);
       await tester.pumpAndSettle();
       final actual = Theme.of(tester.element(find.byType(ListTile)));
       final preset = PackerThemes.getTheme(name);
@@ -93,7 +94,7 @@ void main() {
       home: Scaffold(body: Builder(builder: appTheme)),
     ));
     final dropdown = tester
-        .widget<DropdownButton<dynamic>>(find.byType(DropdownButton<dynamic>));
+        .widget<DropdownButton<String>>(find.byType(DropdownButton<String>));
     await tester.runAsync(() async {
       final directory = await Directory.systemTemp.createTemp('webex-themes-');
       Hive.init(directory.path);

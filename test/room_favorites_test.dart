@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -62,6 +66,8 @@ class _FavoriteWriteBox extends Fake implements Box<dynamic> {
   final bool failWrite;
   final bool failFlush;
   int flushes = 0;
+  Completer<void>? flushGate;
+  bool flushCompleted = false;
   @override
   bool get isOpen => inner.isOpen;
   @override
@@ -87,15 +93,51 @@ class _FavoriteWriteBox extends Fake implements Box<dynamic> {
   Future<void> flush() async {
     flushes++;
     if (failFlush) throw StateError('synthetic-private-flush-detail');
+    await flushGate?.future;
     await inner.flush();
+    flushCompleted = true;
   }
 }
 
+class _FavoritesCaptureBinding extends AutomatedTestWidgetsFlutterBinding {
+  @override
+  bool get disableShadows => false;
+}
+
 void main() {
+  final captureDirectory =
+      Platform.environment['WEBEXLITE_FAVORITES_CAPTURE_DIR'];
+  if (captureDirectory != null) _FavoritesCaptureBinding();
   late Directory directory;
   late _FavoritesApi api;
   late RoomsBloc bloc;
   late int generation;
+  const captureKey = ValueKey('favorites-capture');
+
+  setUpAll(() async {
+    final font = Platform.environment['WEBEXLITE_CAPTURE_FONT'];
+    final icons = Platform.environment['WEBEXLITE_CAPTURE_ICONS'];
+    for (final (family, path) in [('Roboto', font), ('MaterialIcons', icons)]) {
+      if (path == null) continue;
+      await (FontLoader(family)
+            ..addFont(Future.value(
+                ByteData.sublistView(await File(path).readAsBytes()))))
+          .load();
+    }
+  });
+
+  Future<void> captureConfirmation(WidgetTester tester, String name) async {
+    if (captureDirectory == null) return;
+    final boundary =
+        tester.renderObject<RenderRepaintBoundary>(find.byKey(captureKey));
+    await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      await File('$captureDirectory/$name.png')
+          .writeAsBytes(bytes!.buffer.asUint8List());
+      image.dispose();
+    });
+  }
 
   setUp(() async {
     await app.chatNotificationPreferences.drain;
@@ -153,9 +195,9 @@ void main() {
     expect(completed(), isTrue, reason: 'Favorite action did not complete');
   }
 
-  Future<void> mountConversation(
-      WidgetTester tester, ValueNotifier<Room> room) async {
-    tester.view.physicalSize = const Size(450, 850);
+  Future<void> mountConversation(WidgetTester tester, ValueNotifier<Room> room,
+      {GlobalKey<NavigatorState>? navigator}) async {
+    tester.view.physicalSize = const Size(390, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -164,9 +206,19 @@ void main() {
       child: BlocProvider<MessagesBloc>(
         create: (_) => MessagesBloc(webexApis: api),
         child: MaterialApp(
+          navigatorKey: navigator,
+          theme: AppTheme.light,
+          debugShowCheckedModeBanner: false,
+          builder: (_, child) => RepaintBoundary(key: captureKey, child: child),
           home: ValueListenableBuilder<Room>(
             valueListenable: room,
             builder: (context, selected, child) => MessagesPage(
+                room: Room(
+                    id: selected.id,
+                    title: 'Stored room title',
+                    type: selected.type,
+                    creatorId: selected.creatorId,
+                    created: selected.created),
                 roomId: selected.id,
                 roomTitle: selected.title,
                 roomType: selected.type),
@@ -183,17 +235,18 @@ void main() {
   }
 
   for (final type in ['direct', 'group']) {
-    testWidgets('conversation $type favorite persists across reopen',
+    testWidgets('conversation $type favorite persists and updates Favorites',
         (tester) async {
       final room = Room(
           id: '$type-room',
-          title: '$type chat',
+          title: type == 'group' ? 'Juniper Studio' : '$type chat',
           type: type,
           creatorId: 'synthetic',
           created: '2026-01-01T00:00:00Z');
       final selected = ValueNotifier(room);
+      final navigator = GlobalKey<NavigatorState>();
       addTearDown(selected.dispose);
-      await mountConversation(tester, selected);
+      await mountConversation(tester, selected, navigator: navigator);
 
       Future<void> toggle(String label) async {
         await openConversationOptions(tester);
@@ -212,12 +265,47 @@ void main() {
             app.favoritesDatabase = await Hive.openBox<dynamic>('favorites');
           });
 
+      Future<void> openFavorites() async {
+        navigator.currentState!.push(MaterialPageRoute<void>(
+            builder: (_) => BlocProvider<RoomsBloc>.value(
+                  value: bloc,
+                  child: const Scaffold(body: RoomsPage(favoritesOnly: true)),
+                )));
+        await tester.pumpAndSettle();
+      }
+
       await toggle('Add to Favorites');
+      final confirmation = find.text('Added ${room.title} to favorites');
+      await finishFavoriteAction(
+          tester, () => confirmation.evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(confirmation, findsOneWidget);
+      final bar = tester.widget<SnackBar>(find.byType(SnackBar));
+      expect(bar.behavior, SnackBarBehavior.floating);
+      expect(bar.showCloseIcon, isTrue);
+      expect(bar.action, isNull);
+      expect(
+          tester.getBottomLeft(confirmation).dy,
+          lessThan(tester
+              .getTopLeft(find.byKey(const ValueKey('message-draft')))
+              .dy));
+      if (type == 'group') {
+        await captureConfirmation(tester, 'favorite-added-conversation');
+      }
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pumpAndSettle();
       await reopen();
       expect(app.favoritesDatabase!.get(room.id), containsPair('type', type));
+      await openFavorites();
+      expect(find.byKey(ValueKey('room-${room.id}')), findsOneWidget);
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
       await toggle('Remove from Favorites');
+      expect(find.byType(SnackBar), findsNothing);
       await reopen();
       expect(app.favoritesDatabase!.containsKey(room.id), isFalse);
+      await openFavorites();
+      expect(find.text('No favorites yet'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -349,8 +437,50 @@ void main() {
       expect(find.text('Could not save favorite. Please try again.'),
           findsOneWidget);
       expect(find.textContaining('synthetic-private'), findsNothing);
+      expect(find.textContaining(' to favorites'), findsNothing);
       expect(tester.takeException(), isNull);
       if (!failWrite) expect(captured.flushes, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final change in ['room', 'account', 'remount']) {
+    testWidgets('pending add suppresses confirmation after $change changes',
+        (tester) async {
+      final original = app.favoritesDatabase!;
+      final gate = Completer<void>();
+      final captured = _FavoriteWriteBox(original)..flushGate = gate;
+      app.favoritesDatabase = captured;
+      final room = _FavoritesApi.room;
+      final selected = ValueNotifier(room);
+      addTearDown(selected.dispose);
+      await mountConversation(tester, selected);
+      await openConversationOptions(tester);
+      await tester.runAsync(() => tester.tap(find.text('Add to Favorites')));
+      await finishFavoriteAction(tester, () => captured.flushes == 1);
+      expect(find.byType(SnackBar), findsNothing);
+      if (change == 'room') {
+        selected.value = Room(
+            id: 'another-room',
+            title: 'Another room',
+            type: 'group',
+            creatorId: 'synthetic',
+            created: '2026-01-01T00:00:00Z');
+        await tester.pumpAndSettle();
+        selected.value = room;
+        await tester.pumpAndSettle();
+      } else if (change == 'account') {
+        app.currentAccountGeneration++;
+      } else {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await mountConversation(tester, selected);
+      }
+      gate.complete();
+      await finishFavoriteAction(tester, () => captured.flushCompleted);
+      await tester.pumpAndSettle();
+      expect(original.containsKey(room.id), isTrue);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -360,12 +490,36 @@ void main() {
         'room padding opens menu with ${secondaryClick ? 'right click' : 'long press'}',
         (tester) async {
       var opened = 0;
+      tester.view.physicalSize = const Size(390, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       await tester.pumpWidget(Provider<WebexApis?>.value(
         value: api,
         child: BlocProvider<RoomsBloc>.value(
           value: bloc,
           child: MaterialApp(
-            home: Scaffold(body: RoomsPage(onRoomSelected: (_) => opened++)),
+            theme: AppTheme.light,
+            debugShowCheckedModeBanner: false,
+            builder: (_, child) =>
+                RepaintBoundary(key: captureKey, child: child),
+            home: Scaffold(
+              appBar: AppBar(title: const Text('Messages')),
+              body: RoomsPage(onRoomSelected: (_) => opened++),
+              bottomNavigationBar: NavigationBar(destinations: const [
+                NavigationDestination(
+                    icon: Icon(Icons.chat_bubble_rounded), label: 'Messages'),
+                NavigationDestination(
+                    icon: Icon(Icons.call_outlined), label: 'Calls'),
+                NavigationDestination(
+                    icon: Icon(Icons.calendar_month_outlined),
+                    label: 'Meetings'),
+                NavigationDestination(
+                    icon: Icon(Icons.groups_outlined), label: 'Teams'),
+                NavigationDestination(
+                    icon: Icon(Icons.smart_toy_outlined), label: 'AI'),
+              ]),
+            ),
           ),
         ),
       ));
@@ -390,6 +544,20 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(app.favoritesDatabase!.containsKey('favorite-room'), isTrue);
+      final confirmation =
+          find.text('Added ${_FavoritesApi.room.title} to favorites');
+      await finishFavoriteAction(
+          tester, () => confirmation.evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(confirmation, findsOneWidget);
+      final bar = tester.widget<SnackBar>(find.byType(SnackBar));
+      expect(bar.margin, const EdgeInsets.all(20));
+      expect(tester.getBottomLeft(confirmation).dy,
+          lessThan(tester.getTopLeft(find.byType(NavigationBar)).dy));
+      if (!secondaryClick) {
+        await captureConfirmation(tester, 'favorite-added-chat-list');
+      }
+      expect(bar.showCloseIcon, isTrue);
       expect(opened, 0);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());

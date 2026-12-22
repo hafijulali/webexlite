@@ -5,6 +5,8 @@ import 'package:cryptography/dart.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart' as app;
+import 'app_logging.dart';
+import 'cache_strategy.dart';
 import 'history_storage.dart';
 
 class PersonCacheEntry {
@@ -16,7 +18,8 @@ class PersonCacheEntry {
 /// Account-owned person rows stay raw maps so existing local search can use them.
 /// Freshness metadata deliberately has no person ID and cannot become a hit.
 class PersonCache {
-  PersonCache(this.api, {DateTime Function()? now})
+  PersonCache(this.api,
+      {this.cacheStrategy = CacheStrategy.long, DateTime Function()? now})
       : now = now ?? DateTime.now,
         _generation = app.currentAccountGeneration,
         _people = app.peopleDatabase,
@@ -24,7 +27,6 @@ class PersonCache {
         _users = app.currentUserDatabase,
         _activeApi = app.activeWebexApi.value;
 
-  static const ttl = Duration(hours: 8);
   static const _timesKey = '_personCacheTimes.v1';
   static const _timePrefix = '_personCachedAt.v2:';
   static const _displayPrefix = '_personDisplay.v1:';
@@ -40,7 +42,9 @@ class PersonCache {
       !key.startsWith(_displayPrefix);
   static final _requests = Expando<Map<String, Future<Map<String, dynamic>>>>();
   final WebexApis api;
+  final CacheStrategy cacheStrategy;
   final DateTime Function() now;
+  final _settings = app.settingsDatabase;
   final int _generation;
   final Box<dynamic>? _people;
   final HistoryCache? _deferred;
@@ -71,7 +75,6 @@ class PersonCache {
     final coordinator = app.accountCoordinator;
     final context = coordinator?.currentContext;
     return context != null &&
-            coordinator?.legacyMode == false &&
             coordinator?.activeUid == context.uid &&
             context.account.uid == context.uid &&
             identical(context.api, api)
@@ -116,22 +119,21 @@ class PersonCache {
         : [if (personId != null) personId, if (email != null) _email(email)];
     try {
       if (box == null || !box.isOpen) return null;
-      final times = box.get(_timesKey);
       for (final key in keys) {
         final row = _validated(box.get(key),
             email: email, personId: personId, self: self);
         if (row == null) continue;
+        if (cacheStrategy == CacheStrategy.long) return _entry(row, null);
+        final times = box.get(_timesKey);
         return _entry(row, times is Map ? times[key] : null);
       }
     } catch (_) {/* Missing or malformed storage is a cache miss. */}
     return null;
   }
 
-  PersonCacheEntry _entry(Map<String, dynamic> row, dynamic fetchedAt) {
-    final age =
-        fetchedAt is int ? now().millisecondsSinceEpoch - fetchedAt : -1;
-    return PersonCacheEntry(row, age >= 0 && age < ttl.inMilliseconds);
-  }
+  PersonCacheEntry _entry(Map<String, dynamic> row, Object? fetchedAt) =>
+      PersonCacheEntry(row,
+          cacheStrategy.isFresh(fetchedAt, now: now(), settings: _settings));
 
   static String _timeKey(String key) => '$_timePrefix$key';
 
@@ -169,6 +171,7 @@ class PersonCache {
         final row =
             _validated(raw, email: email, personId: personId, self: false);
         if (row == null) continue;
+        if (cacheStrategy == CacheStrategy.long) return _entry(row, null);
         // Old stores used a single freshness map. Keep those rows readable
         // while writing new timestamps as individual keys.
         var fetchedAt = await store.read(_timeKey(key));
@@ -193,12 +196,17 @@ class PersonCache {
       throw StateError('Person unavailable');
     }
     final deferred = self ? null : _deferred;
+    var refresh = force;
     if (!force) {
       final cached = deferred == null
           ? read(email: email, personId: personId, self: self)
           : await readDeferred(email: email, personId: personId);
       if (!current()) throw StateError('Person unavailable');
-      if (cached?.isFresh == true) return cached!.data;
+      if (cached?.isFresh == true) {
+        logAppDebug(AppDebugEvent.personCache, AppDebugOutcome.hit);
+        return cached!.data;
+      }
+      refresh = cached != null;
     }
     final box = self ? _users : _people;
     final requests = _requests[api] ??= {};
@@ -208,6 +216,8 @@ class PersonCache {
       self ? 'me' : personId ?? _email(email!),
     ]);
     final response = await requests.putIfAbsent(key, () async {
+      logAppDebug(AppDebugEvent.personCache,
+          refresh ? AppDebugOutcome.refresh : AppDebugOutcome.fetch);
       try {
         if (self) return await api.getMe();
         if (personId != null) return await api.getPerson(personId);

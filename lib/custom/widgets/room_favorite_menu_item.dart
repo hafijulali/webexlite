@@ -9,7 +9,10 @@ import '../../init.dart';
 PopupMenuItem<T> roomFavoriteMenuItem<T>(
   BuildContext context,
   Room room, {
+  required String displayTitle,
   bool Function()? isCurrent,
+  bool Function()? canConfirm,
+  double Function()? confirmationBottomInset,
   ValueChanged<PopupRoute<dynamic>>? onMenuRoute,
 }) {
   final favorites = favoritesDatabase;
@@ -31,21 +34,37 @@ PopupMenuItem<T> roomFavoriteMenuItem<T>(
   return PopupMenuItem<T>(
     onTap: () async {
       if (!current()) return;
+      final adding = !favorite();
       try {
         if (api == null || favorites == null || !favorites.isOpen) {
           throw StateError('Favorite storage is unavailable');
         }
-        if (favorite()) {
-          await favorites.delete(room.id);
-        } else {
+        if (adding) {
           await favorites.put(room.id, room.toJson());
+        } else {
+          await favorites.delete(room.id);
         }
         await favorites.flush();
       } catch (_) {
-        if (current()) {
+        if (context.mounted && current()) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
               content: Text('Could not save favorite. Please try again.')));
         }
+        return;
+      }
+      if (adding &&
+          context.mounted &&
+          current() &&
+          favorite() &&
+          (canConfirm?.call() ?? true) &&
+          ModalRoute.of(context)?.isCurrent != false) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Added $displayTitle to favorites'),
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(
+              20, 20, 20, 20 + (confirmationBottomInset?.call() ?? 0)),
+          showCloseIcon: true,
+        ));
       }
     },
     child: StreamBuilder<BoxEvent>(

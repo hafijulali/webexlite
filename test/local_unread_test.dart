@@ -41,7 +41,7 @@ class _SavedAccount extends Fake implements AccountCoordinator {
   @override
   String get activeUid => currentContext.uid;
   @override
-  bool get legacyMode => false;
+  bool get pendingCredentialRecovery => false;
 }
 
 class _TrackingSettings extends Fake implements Box<dynamic> {

@@ -517,15 +517,16 @@ void _backgroundSyncTests() {
         .firstWhere((state) => state is RoomsLoaded) as RoomsLoaded;
     expect(cached.rooms.single.id, 'r');
     expect(cached.isRefreshing, isTrue);
-    await requestStarted.future.timeout(const Duration(seconds: 3));
-    expect(api.loads, 1,
-        reason: 'Showing cache must also start the initial REST refresh');
+    expect(api.loads, 0, reason: 'A fresh snapshot supplies the initial list.');
     sync = BackgroundSync(
         api: api,
         rooms: rooms,
         unread: unread,
         debounce: const Duration(milliseconds: 20));
     addTearDown(() => sync?.dispose());
+    await requestStarted.future.timeout(const Duration(seconds: 3));
+    expect(api.loads, 1,
+        reason: 'Startup reconciliation still checks for offline changes.');
     await unread.observeRooms(const []);
     expect(api.requests, 1);
     api.messages = [unreadMessage(2)];

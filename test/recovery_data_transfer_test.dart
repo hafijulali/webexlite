@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/services/database_backup_export.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/core/accounts/account_storage.dart';
@@ -57,6 +58,8 @@ class _Data implements RecoveryDataOperations {
 }
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   late Directory root;
   setUp(() async =>
       root = await Directory.systemTemp.createTemp('webex-recovery-data-'));

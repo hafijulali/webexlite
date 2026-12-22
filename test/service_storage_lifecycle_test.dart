@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart' as app;
@@ -50,6 +51,8 @@ class SessionApi extends Fake implements WebexApis {
 }
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   tearDown(() {
     app.settingsDatabase = null;
     app.token = null;

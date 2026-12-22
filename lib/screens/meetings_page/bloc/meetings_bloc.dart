@@ -8,7 +8,7 @@ import 'package:webexapis/core/apiexception.dart';
 import 'package:webexapis/routes/meetings/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/init.dart';
-import '../../../core/constants/constants.dart';
+import '../../../core/services/cache_strategy.dart';
 
 import 'meetings_event.dart';
 import 'meetings_state.dart';
@@ -32,6 +32,7 @@ Map<String, dynamic> _failureDetails(Object error) {
 
 class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   final WebexApis webexApis;
+  final CacheStrategy cacheStrategy;
   final _meetings = meetingsHistory;
   late final _pages = HistorySnapshotPages(_meetings, 'meetings');
   HistorySnapshotIndex? _index;
@@ -63,10 +64,11 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
   Future<void> _cacheWrites = Future.value();
   final _visitedPageLinks = <String>{};
   bool _loading = false;
+  bool _requestStarted = false;
   bool _cacheNeedsRepair = false;
   bool _hasSavedSnapshot = false;
   bool _replaceWhenComplete = false;
-  Completer<void>? _loadFinished;
+  Completer<bool>? _loadFinished;
   Completer<void>? _pullRefresh;
 
   /// Completes after the actual refresh (including persistence), not cache emit.
@@ -79,23 +81,27 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
     return completion.future;
   }
 
-  MeetingsBloc({required this.webexApis}) : super(MeetingsInitial()) {
-    final cacheExpiryTime = _settings
-            ?.get(Constants().cacheExpiryTimeSettingsKey, defaultValue: 60) ??
-        60;
-    _timer = Timer.periodic(Duration(minutes: cacheExpiryTime), (timer) {
-      if (!_active || !_visible) return;
-      logger?.debug('Cache expired, forcing refresh', source: 'MeetingsBloc');
-      add(const LoadMeetings(forceRefresh: true, onlyWhileVisible: true));
-    });
+  MeetingsBloc({
+    required this.webexApis,
+    this.cacheStrategy = CacheStrategy.mid,
+  }) : super(MeetingsInitial()) {
+    if (cacheStrategy.maxAge(settings: _settings) case final interval?) {
+      _timer = Timer.periodic(interval, (_) {
+        if (!_active || !_visible) return;
+        add(const LoadMeetings(onlyWhileVisible: true));
+      });
+    }
 
     on<LoadMeetings>((event, emit) => _completeRefresh(event, () async {
           bool wantsLoad() => !event.onlyWhileVisible || _visible;
           if (!_active || !wantsLoad()) return;
-          if (_loading) {
-            // A pull during the initial/background refresh joins that real request.
-            if (event.completion != null) await _loadFinished?.future;
-            return;
+          while (_loading) {
+            if (!event.forceRefresh ||
+                (_requestStarted && event.completion == null)) {
+              return;
+            }
+            // A cache-only load cannot satisfy a manual refresh.
+            if (await _loadFinished!.future || !_active || !wantsLoad()) return;
           }
           var generation = _generation;
           final now = DateTime.now();
@@ -104,7 +110,8 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
           MeetingsLoaded? previous =
               state is MeetingsLoaded ? state as MeetingsLoaded : null;
           _loading = true;
-          _loadFinished = Completer<void>();
+          _loadFinished = Completer<bool>();
+          _requestStarted = false;
           try {
             if (previous == null) {
               try {
@@ -203,10 +210,8 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             final currentQuery = _snapshotQueryDay == queryDay;
             final stale = !currentQuery ||
                 _cacheNeedsRepair ||
-                _snapshotFetchedAt == null ||
-                now.millisecondsSinceEpoch < _snapshotFetchedAt! ||
-                now.millisecondsSinceEpoch - _snapshotFetchedAt! >=
-                    Duration(minutes: cacheExpiryTime).inMilliseconds;
+                !cacheStrategy.isFresh(_snapshotFetchedAt,
+                    now: now, settings: _settings);
             if (previous != null && !currentQuery) {
               previous = previous.copyWith(
                   hasMore: hasSavedPage,
@@ -246,6 +251,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             }
 
             if (stopForHiddenTab()) return;
+            _requestStarted = true;
             final response =
                 await webexApis.getMeetingsFromLink(query.toString());
             if (!_active || emit.isDone || generation != _generation) return;
@@ -308,7 +314,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             }
           } finally {
             _loading = false;
-            _loadFinished?.complete();
+            _loadFinished?.complete(_requestStarted);
             _loadFinished = null;
           }
         }));

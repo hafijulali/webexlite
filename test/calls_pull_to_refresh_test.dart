@@ -236,6 +236,32 @@ void main() {
     await bloc.close();
   });
 
+  test('refresh during a fresh legacy cache read still makes a request',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('calls-refresh-');
+    Hive.init(directory.path);
+    final box = app.callsDatabase = await Hive.openBox<dynamic>('calls');
+    final api = _Api();
+    final bloc = CallsBloc(webexApis: api);
+    addTearDown(() async {
+      await bloc.close();
+      app.callsDatabase = null;
+      await Hive.close();
+      await directory.delete(recursive: true);
+    });
+    await box.putAll({
+      'calls_history_schema': 1,
+      'calls_cached_at': DateTime.now()
+          .subtract(const Duration(hours: 23))
+          .millisecondsSinceEpoch,
+      'calls': [],
+    });
+    bloc.add(const LoadCalls());
+    await bloc.refresh();
+    expect(api.loads, 1);
+    expect(bloc.state, isA<CallsLoaded>());
+  });
+
   test('closing releases a pending refresh without late state', () async {
     final api = _Api();
     final pending = Completer<Map<String, dynamic>>();

@@ -24,6 +24,9 @@ class _ObservedBox implements Box<dynamic> {
   final reads = <String>[];
 
   @override
+  bool get isOpen => true;
+
+  @override
   Iterable<dynamic> get keys => entries.keys;
 
   @override
@@ -117,6 +120,64 @@ class _OfflineApi implements WebexApis {
 }
 
 void main() {
+  for (final minutes in [null, 30]) {
+    test('the room cache uses the saved short interval $minutes', () async {
+      final hot = _ObservedBox();
+      final cold = _ObservedBox();
+      final cache = RoomInboxCache(
+          HistoryCache(() async => hot, isCurrent: () => true),
+          HistoryCache(() async => cold, isCurrent: () => true));
+      final saved = room('saved');
+      final fetchedAt = DateTime.now()
+          .subtract(const Duration(minutes: 20))
+          .millisecondsSinceEpoch;
+      await cache.persist(
+          order: [InboxRoomReference.fresh(saved)],
+          rooms: [saved],
+          cursor: null,
+          fetchedAt: fetchedAt);
+      expect((await cache.readIndex())?.fetchedAt, fetchedAt);
+      expect((await cache.readColdIndex())?.fetchedAt, fetchedAt);
+      final originalSettings = app.settingsDatabase;
+      app.settingsDatabase = _ObservedBox()
+        ..entries['CacheExpiryTime'] = minutes;
+      final api = _OfflineApi();
+      var requests = 0;
+      api.onRooms = () => requests++;
+      final waitingForPaint = Completer<void>();
+      final painted = Completer<void>();
+      final bloc = RoomsBloc(
+          webexApis: api,
+          inboxCache: cache,
+          beforeInitialRefresh: () {
+            waitingForPaint.complete();
+            return painted.future;
+          });
+      addTearDown(() async {
+        if (!painted.isCompleted) painted.complete();
+        await bloc.close();
+        app.settingsDatabase = originalSettings;
+      });
+      final settled = bloc.stream
+          .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
+      bloc.add(const LoadRooms());
+      await waitingForPaint.future.timeout(const Duration(seconds: 2));
+      bool networkReady = false;
+      unawaited(bloc.initialNetworkReady.then((_) => networkReady = true));
+      await Future<void>.delayed(Duration.zero);
+      expect(networkReady, isFalse);
+      expect(requests, 0);
+      painted.complete();
+      final state = await settled as RoomsLoaded;
+      expect(state.roomRows.single.id, 'saved');
+      final automaticRequests = minutes == null ? 1 : 0;
+      expect(requests, automaticRequests);
+      await bloc.refresh();
+      expect(requests, automaticRequests + 1);
+      expect((await cache.readIndex())?.order.single.id, 'saved');
+    });
+  }
+
   test('index, visible summary, and explicit full room are separate reads',
       () async {
     final hot = _ObservedBox();

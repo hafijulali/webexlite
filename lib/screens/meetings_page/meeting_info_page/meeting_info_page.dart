@@ -54,8 +54,8 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
           _isLoading = false;
         });
       }
-    } catch (e) {
-      logger?.debug('No cached meeting found: $e', source: 'MeetingInfoPage');
+    } catch (_) {
+      logger?.debug('Could not read cached meeting', source: 'MeetingInfoPage');
     }
 
     // Paint the selected meeting or its loading state before refreshing it.
@@ -81,14 +81,14 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
       } else {
         throw const FormatException('Missing meeting details');
       }
-    } catch (e) {
+    } catch (_) {
       if (!current()) return;
       // If we had cached data, show it with error indicator
       if (_meeting != null) {
         setState(() {
           _isLoading = false;
         });
-        logger?.warn('Failed to refresh meeting, showing cached: $e',
+        logger?.warn('Failed to refresh meeting, showing cached details',
             source: 'MeetingInfoPage');
       } else {
         setState(() {

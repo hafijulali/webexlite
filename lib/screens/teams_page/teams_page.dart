@@ -7,18 +7,14 @@ import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
     show Team;
 
 import '../../core/services/webex_rest_transport.dart';
+import '../../core/services/app_logging.dart';
 import '../../core/services/teams_cache.dart';
 
 class TeamsPage extends StatefulWidget {
-  const TeamsPage(
-      {super.key,
-      required this.reader,
-      this.cache,
-      this.cacheTtl = const Duration(hours: 1)});
+  const TeamsPage({super.key, required this.reader, this.cache});
 
   final WebexTeamsReader? reader;
   final TeamsCache? cache;
-  final Duration cacheTtl;
 
   @override
   State<TeamsPage> createState() => _TeamsPageState();
@@ -62,15 +58,19 @@ class _TeamsPageState extends State<TeamsPage> {
     });
     try {
       if (!current()) return;
+      var refresh = !initial;
       if (initial && cache != null) {
         final saved = await cache.read().catchError((Object _) => null);
         if (!current()) return;
         if (saved != null) {
+          refresh = true;
+          logAppDebug(AppDebugEvent.teamsCache, AppDebugOutcome.hit);
           setState(() => _teams = saved.teams);
-          final age = DateTime.now().millisecondsSinceEpoch - saved.fetchedAt;
-          if (age >= 0 && age < widget.cacheTtl.inMilliseconds) return;
+          if (cache.isFresh(saved.fetchedAt, now: DateTime.now())) return;
         }
       }
+      logAppDebug(AppDebugEvent.teamsCache,
+          refresh ? AppDebugOutcome.refresh : AppDebugOutcome.fetch);
       final teams = await reader.listTeams(cancelToken: cancel);
       if (!current()) return;
       setState(() => _teams = teams);

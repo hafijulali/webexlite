@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:webexlite/init.dart';
 import 'package:dio/dio.dart';
+import '../../core/services/app_logging.dart';
 import 'dart:typed_data';
 import 'package:image/image.dart' as img; // Import the image package
 
@@ -61,8 +62,6 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
   Future<Uint8List?> _getImageData(String url) async {
     bool current() => mounted && _accountGeneration == currentAccountGeneration;
     if (!current()) return null;
-    logger?.debug('Attempting to fetch image from: $url',
-        source: 'OverlayWidget');
     Uint8List?
         rawImageData; // This will hold either cached or newly fetched raw data
 
@@ -76,10 +75,14 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
 
     // Stored payloads were resized before persistence. Let the visible image
     // widget decode the bytes, without decoding/re-encoding or rewriting here.
-    if (rawImageData != null) return rawImageData;
+    if (rawImageData != null) {
+      logAppDebug(AppDebugEvent.attachmentImage, AppDebugOutcome.hit);
+      return rawImageData;
+    }
 
     // Fetch one requested image on a cache miss.
     {
+      final clock = appDebugLoggingEnabled ? (Stopwatch()..start()) : null;
       try {
         final dio = Dio();
         final response = await dio.get(
@@ -91,23 +94,20 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
         );
         if (!current()) return null;
         if (response.statusCode == 200) {
-          logger?.debug(
-              'Content-Type header: ${response.headers['content-type']?.first}',
-              source: 'OverlayWidget');
           rawImageData = Uint8List.fromList(response.data);
-          logger?.debug(
-              'Successfully fetched image from $url, original size: ${rawImageData.length} bytes',
-              source: 'OverlayWidget');
         }
-      } catch (e) {
-        if (e is DioException) {
-          logger?.error(
-              'Error fetching image from $url: ${e.message}, Status: ${e.response?.statusCode}, Data: ${e.response?.data}',
-              source: 'OverlayWidget');
-        } else {
-          logger?.error('Error fetching image from $url: $e',
-              source: 'OverlayWidget');
-        }
+        logAppDebug(
+            AppDebugEvent.attachmentImage,
+            rawImageData == null
+                ? AppDebugOutcome.failed
+                : AppDebugOutcome.complete,
+            clock: clock,
+            httpStatus: response.statusCode);
+      } catch (error) {
+        logAppDebug(AppDebugEvent.attachmentImage, AppDebugOutcome.failed,
+            clock: clock,
+            httpStatus:
+                error is DioException ? error.response?.statusCode : null);
       }
     }
 
@@ -116,9 +116,6 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
     if (rawImageData != null) {
       img.Image? image = img.decodeImage(rawImageData);
       if (image != null) {
-        logger?.debug(
-            'Image decoded successfully. Original dimensions: ${image.width}x${image.height}',
-            source: 'OverlayWidget');
         // Resize image to a max width of 1000, maintaining aspect ratio
         img.Image resizedImage = img.copyResize(image, width: 1000);
         Uint8List resizedImageData =
@@ -132,19 +129,13 @@ class _ImageOverlayContentState extends State<ImageOverlayContent> {
           // Display the fetched image even if local persistence failed.
         }
         if (!current()) return null;
-        logger?.debug(
-            'Resized and cached image from $url, new dimensions: ${resizedImage.width}x${resizedImage.height}, new size: ${resizedImageData.length} bytes',
-            source: 'OverlayWidget');
         return resizedImageData;
       } else {
-        logger?.error(
-            'Could not decode image from $url. Raw data size: ${rawImageData.length} bytes',
+        logger?.error('Could not decode attachment image',
             source: 'OverlayWidget');
         return null;
       }
     }
-    logger?.debug('Failed to fetch or process image from $url',
-        source: 'OverlayWidget');
     return null;
   }
 

@@ -446,14 +446,14 @@ void main() {
         sessionFactory: (_) =>
             WebexServiceSession(createApi: (value) => _Api(value)));
     await coordinator.initialize();
-    expect(coordinator.legacyMode, isTrue);
+    expect(coordinator.pendingCredentialRecovery, isTrue);
     await expectLater(coordinator.addAccount(token('B')), throwsStateError);
     expect(verifications, 0);
     expect(repository.accounts, isEmpty);
     expect(coordinator.currentContext, isNull);
     pending = false;
     await coordinator.addAccount(token('B'));
-    expect(coordinator.legacyMode, isFalse);
+    expect(coordinator.pendingCredentialRecovery, isFalse);
     expect(coordinator.currentContext!.account.userId, 'B');
     await coordinator.close();
   });
@@ -513,7 +513,7 @@ void main() {
         sessionFactory: (_) =>
             WebexServiceSession(createApi: (value) => _Api(value)));
     await expectLater(coordinator.initialize(), throwsStateError);
-    expect(coordinator.legacyMode, isTrue);
+    expect(coordinator.pendingCredentialRecovery, isTrue);
     expect(coordinator.busy, isFalse);
     await Future<void>.value();
     expect(migrations, 1);
@@ -704,8 +704,8 @@ void main() {
     await coordinator.runRestore(() async {
       await repository.replaceRecords({}, const AccountState());
       pendingLegacy = true;
-    }, legacyMode: true);
-    expect(coordinator.legacyMode, isTrue);
+    }, pendingCredentialRecovery: true);
+    expect(coordinator.pendingCredentialRecovery, isTrue);
     expect(coordinator.currentContext, isNull);
     await expectLater(coordinator.addAccount(token('B')), throwsStateError);
     expect(verifications, 0);

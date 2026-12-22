@@ -7,6 +7,8 @@ import 'package:path/path.dart' as path;
 import '../core/services/account_platform_native.dart';
 import '../core/services/android_storage_budget.dart';
 import '../core/services/recovery_archive.dart';
+import '../core/services/legacy_database_policy.dart';
+import '../core/services/database_backup_export.dart';
 import '../core/services/recovery_profiles.dart';
 import '../core/services/startup_failure.dart';
 import '../core/services/settings_issue.dart';
@@ -98,6 +100,11 @@ class _AndroidRecoveryData implements RecoveryDataOperations {
     'Blocked people journal': 'block.hive',
     'Attachment cache journal': 'webexlite.hive',
   };
+  static bool _permitsSalvage(String filename) =>
+      useLegacyDatabases ||
+      filename.startsWith('settings.') ||
+      !DatabaseBackupV2.legacyNames.contains(filename.split('.').first);
+
   final _archive = RecoveryArchive();
   Map<String, File> _selectedFiles = const {};
   Future<String> _root() async => (await _channel.invokeMethod<String>(
@@ -163,6 +170,7 @@ class _AndroidRecoveryData implements RecoveryDataOperations {
       if (active != root) (root, 'Original location — '),
     ]) {
       for (final entry in _supported.entries) {
+        if (!_permitsSalvage(entry.value)) continue;
         final file = File(path.join(directory, entry.value));
         if (await FileSystemEntity.type(file.path, followLinks: false) ==
             FileSystemEntityType.file) {
@@ -232,6 +240,7 @@ class _AndroidRecoveryData implements RecoveryDataOperations {
               () => withRecoveryProfileLock(root, () async {
                     final file = _selectedFiles[type];
                     if (file == null ||
+                        !_permitsSalvage(path.basename(file.path)) ||
                         await FileSystemEntity.type(file.path,
                                 followLinks: false) !=
                             FileSystemEntityType.file ||
@@ -307,6 +316,7 @@ class _AndroidPreview implements RecoveryImport {
   @override
   Future<void> apply() async {
     try {
+      if (!_preview.canonical) checkLegacyBackupAllowed();
       await withAndroidRecoveryMaintenance(() async => _preview
               .apply(await _root(), storageBudget: await _recoveryBudget(),
                   catalogKey: (existingCatalog) async {

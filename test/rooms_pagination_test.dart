@@ -417,7 +417,7 @@ void main() {
           .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
       bloc.add(const LoadRooms());
       await loaded;
-      expect(api.loads, 2);
+      expect(api.loads, 1);
       expect((bloc.state as RoomsLoaded).nextLink, 'next-page');
       loaded = bloc.stream.firstWhere((state) =>
           state is RoomsLoaded &&
@@ -430,12 +430,12 @@ void main() {
       loaded = bloc.stream.firstWhere((state) => state is RoomsLoaded);
       final refreshed = bloc.stream
           .firstWhere((state) => state is RoomsLoaded && !state.isRefreshing);
-      bloc.add(const LoadRooms());
+      bloc.add(const LoadRooms(forceRefresh: true));
       final cached = await loaded as RoomsLoaded;
       expect(cached.rooms, hasLength(40));
       expect(cached.hasMore, isFalse);
       await refreshed;
-      expect(api.loads, 3);
+      expect(api.loads, 2);
       expect((bloc.state as RoomsLoaded).rooms, hasLength(40),
           reason:
               'A partial refreshed page cannot discard cached later pages.');

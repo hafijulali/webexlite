@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/services/history_segments.dart';
 import 'package:webexlite/core/services/database_capacity.dart';
 import 'package:webexlite/core/services/history_storage.dart';
@@ -437,6 +438,8 @@ void main() {
   test(
       'restore invalidates affected projection indexes and retains source rows',
       () async {
+    useLegacyDatabases = true;
+    addTearDown(() => useLegacyDatabases = false);
     const restoredUid = '11111111-1111-4111-8111-111111111111';
     const untouchedUid = '22222222-2222-4222-8222-222222222222';
     final restoredName = AccountStorage.namespace(restoredUid, 'rooms_inbox');
@@ -505,6 +508,8 @@ void main() {
   });
 
   test('a requested cache clear resumes on a fresh startup', () async {
+    useLegacyDatabases = true;
+    addTearDown(() => useLegacyDatabases = false);
     final settings = await Hive.openBox<dynamic>('settings');
     await settings.put('Token', 'synthetic-legacy');
     await settings.close();
@@ -562,7 +567,7 @@ void main() {
     final stores =
         AccountStorage(historyStorage: HistoryStorage(temporary.path));
     final account = await stores.open(uid);
-    expect(app.legacyDatabaseBoxes.keys, ['settings']);
+    expect(app.legacyDatabaseBoxes, isEmpty);
     expect(account.boxes.keys, isNot(contains('messages')));
     expect(account.boxes.keys, isNot(contains('people')));
     expect(account.boxes.keys, isNot(contains('search')));

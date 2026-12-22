@@ -22,6 +22,7 @@ void main() {
   const eventId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   Map<String, dynamic>? initialAction;
   Completer<bool>? initialization;
+  var appAllowsNotifications = true;
   late NativeNotificationPlatform platform;
   late MessageNotifications notifications;
 
@@ -49,6 +50,7 @@ void main() {
     calls.clear();
     initialAction = null;
     initialization = null;
+    appAllowsNotifications = true;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
@@ -56,6 +58,7 @@ void main() {
         'getLocalTimeZoneIdentifier' || 'getUtcTimeZoneIdentifier' => 'UTC',
         'initialize' => initialization?.future ?? true,
         'getInitialAction' => initialAction,
+        'isNotificationAllowed' => appAllowsNotifications,
         _ => true,
       };
     });
@@ -76,6 +79,64 @@ void main() {
         .setMockMethodCallHandler(channel, null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(workerChannel, null);
+  });
+
+  test(
+      'Enable registers missing Messages through the plugin without an account',
+      () async {
+    final methods = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(workerChannel, (call) async {
+      methods.add(call.method);
+      if (call.method == 'enableNotificationChannels') {
+        expect(call.arguments, isNull);
+      }
+      return switch (call.method) {
+        'prepareNotificationChannels' => true,
+        'enableNotificationChannels' => 'granted',
+        _ => null,
+      };
+    });
+
+    expect(await notifications.enable(), NotificationPermission.granted);
+    expect(
+        methods,
+        containsAllInOrder([
+          'prepareNotificationChannels',
+          'enableNotificationChannels',
+        ]));
+    final registration =
+        calls.singleWhere((call) => call.method == 'setNotificationChannel');
+    expect(registration.arguments['channelKey'], 'basic_channel');
+    expect(registration.arguments['channelName'], 'Messages');
+    expect(calls.any((call) => call.method == 'requestNotifications'), isFalse);
+  });
+
+  test('Enable preserves an existing Messages channel and reports blocked',
+      () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(workerChannel, (call) async {
+      return switch (call.method) {
+        'prepareNotificationChannels' => false,
+        'enableNotificationChannels' => 'denied',
+        _ => null,
+      };
+    });
+    expect(await notifications.enable(), NotificationPermission.denied);
+    expect(
+        calls.any((call) => call.method == 'setNotificationChannel'), isFalse);
+    expect(await platform.getPermission(), NotificationPermission.granted);
+    appAllowsNotifications = false;
+    expect(await notifications.enable(), NotificationPermission.denied);
+    expect(await platform.getPermission(), NotificationPermission.denied);
+  });
+
+  test('Send Test submits on Messages without a signed-in account', () async {
+    expect(await notifications.sendTest(), NotificationDelivery.submitted);
+    final content = calls
+        .singleWhere((call) => call.method == 'createNewNotification')
+        .arguments['content'] as Map;
+    expect(content['channelKey'], 'basic_channel');
   });
 
   test('Android message payload retains canonical target without a closure',

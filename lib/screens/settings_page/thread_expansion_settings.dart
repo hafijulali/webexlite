@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/constants/constants.dart';
 import '../../init.dart';
+import 'settings_choice_tile.dart';
 
 class ThreadExpansionSettings extends StatefulWidget {
   const ThreadExpansionSettings({super.key});
@@ -18,10 +19,10 @@ class _ThreadExpansionSettingsState extends State<ThreadExpansionSettings> {
   Widget build(BuildContext context) {
     final box = accountPreferencesDatabase ?? settingsDatabase;
     final key = Constants().expandMessageThreadsSettingsKey;
-    Widget tile() => SwitchListTile(
-          title: const Text('Expand message threads'),
-          subtitle: const Text('Automatically show replies in conversations.'),
-          secondary: const Icon(Icons.forum_outlined),
+    Widget tile() => SettingsSwitchTile(
+          title: 'Expand message threads',
+          description: 'Automatically show replies in conversations.',
+          icon: Icons.forum_outlined,
           value: box != null && box.isOpen && box.get(key) == true,
           onChanged: _saving ||
                   box == null ||

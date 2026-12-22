@@ -8,6 +8,7 @@ import 'package:webexlite/core/constants/oauth.dart';
 import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/init.dart';
 
+import '../../core/services/legacy_database_policy.dart';
 import 'login_controller.dart';
 
 /// Adapter for the existing OAuth contract. Browser token exchange still needs
@@ -171,6 +172,7 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
               !databaseRestoreNeedsRecovery && (canSave?.call() ?? true));
       return;
     }
+    requireLegacyDatabases();
     final database = settingsDatabase;
     if (database == null || !database.isOpen) {
       throw StateError('Storage unavailable');

@@ -8,6 +8,8 @@ import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
 
+import 'legacy_database_policy.dart';
+
 /// Authority for the active legacy credential, independent of imported cache ownership.
 class LegacyProfileSession {
   const LegacyProfileSession(
@@ -25,6 +27,7 @@ class LegacyProfileSession {
   bool get current => _currentCredential != null;
 
   Token? get _currentCredential {
+    if (!useLegacyDatabases) return null;
     try {
       if (!settings.isOpen || !profileBox.isOpen || !isCurrent()) return null;
       final saved = settings.get('Token');
@@ -64,7 +67,7 @@ class LegacyAccountProfileHydrator {
 
   /// Synchronous lookup for chat attribution under the published legacy API.
   Map<String, dynamic>? verifiedChatIdentity(WebexApis api) {
-    if (_disposed) return null;
+    if (_disposed || !useLegacyDatabases) return null;
     try {
       final session = _currentSession();
       if (session == null || !identical(session.api, api)) return null;
@@ -116,7 +119,7 @@ class LegacyAccountProfileHydrator {
   }
 
   Future<void> refresh() {
-    if (_disposed) return Future<void>.value();
+    if (_disposed || !useLegacyDatabases) return Future<void>.value();
     final running = _running;
     if (running != null) return running;
     final session = _currentSession();

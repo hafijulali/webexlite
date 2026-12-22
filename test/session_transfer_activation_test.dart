@@ -4,6 +4,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/services/session_transfer_platform.dart';
 import 'package:webexlite/init.dart' as app;
@@ -30,6 +31,8 @@ class _BarrierBox extends Fake implements Box<dynamic> {
 }
 
 void main() {
+  setUp(() => useLegacyDatabases = true);
+  tearDown(() => useLegacyDatabases = false);
   Token credential(String name) => Token(
       accessToken: name,
       refreshToken: 'refresh-$name',

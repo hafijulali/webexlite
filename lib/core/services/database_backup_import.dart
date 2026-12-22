@@ -6,6 +6,7 @@ import 'package:collection/collection.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'history_segments.dart';
+import 'legacy_database_policy.dart';
 import 'protected_database_box.dart';
 import 'history_storage.dart';
 import '../accounts/account_storage.dart';
@@ -212,7 +213,7 @@ class DatabaseBackupImporter {
               String name, Map<dynamic, dynamic> data) =>
           name == settingsBoxName
               ? {
-                  for (final key in ['accountState', 'Token'])
+                  for (final key in ['accountState', if (useLegacyDatabases) 'Token'])
                     if (data.containsKey(key)) key: data[key]
                 }
               : name == catalogBoxName
