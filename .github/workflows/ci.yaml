@@ -5,6 +5,11 @@ on:
     branches: [next]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      desktop_candidates:
+        description: Build audited desktop archives without publishing a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,7 +93,7 @@ jobs:
   build-checks:
     name: Check ${{ matrix.platform }} build
     needs: setup
-    if: ${{ !github.event.deleted && needs.setup.outputs.app_version != '0.2.10' && needs.setup.outputs.app_version != '0.2.12' }}
+    if: ${{ !inputs.desktop_candidates && !github.event.deleted && needs.setup.outputs.app_version != '0.2.10' && needs.setup.outputs.app_version != '0.2.12' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -155,9 +160,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: android
-            os: ubuntu-latest
+        include: ${{ fromJSON(inputs.desktop_candidates && '[{"platform":"macos","os":"macos-26-intel"},{"platform":"linux","os":"ubuntu-latest"},{"platform":"windows","os":"windows-latest"}]' || '[{"platform":"android","os":"ubuntu-latest"}]') }}
     env:
       APP_NAME: ${{ needs.setup.outputs.app_name }}
       APP_VERSION: ${{ needs.setup.outputs.app_version }}
@@ -289,6 +292,7 @@ jobs:
           (cd "${bundles[0]}" && zip -qr "$archive" .)
 
       - name: Verify public package configuration
+        if: matrix.platform == 'android'
         run: |
           python3 tool/public_build_config.py audit-android dist/*
           # Build-tools 37 reports certificates per signature scheme. The
@@ -300,6 +304,21 @@ jobs:
             [[ "$signer" == e3609a9b8a85b6ae17a605e2d182f9dabf24b71bfbf9155863aa93ebcfdc6fcd ]] || { echo 'APK signer differs from v0.2.9'; exit 1; }
           done
 
+      - name: Verify desktop candidate package
+        if: inputs.desktop_candidates
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          case "$PLATFORM" in
+            macos) archive="$APP_NAME-$APP_VERSION-macos-universal.zip" ;;
+            linux) archive="$APP_NAME-$APP_VERSION-linux-x64.tar.gz" ;;
+            windows) archive="$APP_NAME-$APP_VERSION-windows-x64.zip" ;;
+            *) exit 1 ;;
+          esac
+          python3 tool/public_build_config.py audit-native "dist/$archive"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf '%s\n' "$GITHUB_SHA" > "dist/$APP_NAME-$APP_VERSION-$PLATFORM-source.sha"
+
       - name: Upload executable packages
         uses: actions/upload-artifact@v4
         with:
@@ -308,7 +327,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish platform packages
-        if: needs.setup.outputs.release_requested == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: matrix.platform == 'android' && !inputs.desktop_candidates && needs.setup.outputs.release_requested == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

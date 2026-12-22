@@ -206,16 +206,18 @@ void main() {
             r'${{ matrix.platform }}-${{ needs.setup.outputs.release_requested }}'));
   });
 
-  test('only the Android Linux runner builds release packages', () {
+  test('desktop candidates use an explicit manual input and never publish', () {
     final workflow = File('.github/workflows/ci.yaml').readAsStringSync();
     final release = workflow.split('\n  build:\n').last;
-    expect(release,
-        contains('- platform: android\n            os: ubuntu-latest'));
+    expect(release, contains('fromJSON(inputs.desktop_candidates'));
+    expect(release, contains('[{"platform":"android","os":"ubuntu-latest"}]'));
     expect(
-        RegExp(r'^\s*- platform: (\w+)$', multiLine: true)
-            .allMatches(release)
-            .map((match) => match.group(1)),
-        ['android']);
+        release, contains('python3 tool/public_build_config.py audit-native'));
+    expect(
+      release,
+      contains(
+          "if: matrix.platform == 'android' && !inputs.desktop_candidates"),
+    );
   });
 
   test('CI builds all platforms without release credentials or uploads', () {
@@ -413,7 +415,9 @@ fi
     }
   });
 
-  test('only Android releases can use the pinned public OAuth pair', () async {
+  test(
+      'native packaging rejects any OAuth pair other than the pinned public pair',
+      () async {
     for (final name in [
       'public_build_config.py',
       'public_build_config_test.py'

@@ -135,6 +135,23 @@ class PublicBuildConfigTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             audit(package, None, android=True)
 
+    def test_native_archive_pins_config_and_rejects_android_package(self):
+        archive_path = self.root / "desktop.zip"
+        config = "data/flutter_assets/.env"
+        with patch("public_build_config.ANDROID_CONFIG_SHA256",
+                   hashlib.sha256(self.private).hexdigest()):
+            for contents, valid in ((self.private, True), (self.public, False)):
+                with zipfile.ZipFile(archive_path, "w") as archive:
+                    archive.writestr(config, contents)
+                if valid:
+                    audit(archive_path, None, native=True)
+                else:
+                    with self.assertRaises(ValueError):
+                        audit(archive_path, None, native=True)
+            apk = archive_path.rename(self.root / "android.apk")
+            with self.assertRaises(ValueError):
+                audit(apk, None, native=True)
+
 
 if __name__ == "__main__":
     unittest.main()

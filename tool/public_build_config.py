@@ -11,7 +11,7 @@ import zipfile
 
 
 # SHA-256 of the two canonical dotenv assignments from the published v0.2.9
-# Android ARM64 APK. Only that intentionally public pair is approved.
+# Android ARM64 APK. Only that intentionally public pair is approved for native apps.
 ANDROID_CONFIG_SHA256 = "a81f2c402b843177d88c313a6ac6ce863bd05016cd5c0a92911f88e7639ef8a9"
 ANDROID_CONFIG_PATH = "assets/flutter_assets/.env"
 
@@ -62,10 +62,13 @@ def is_config(name):
     return False
 
 
-def audit(path, expected, *, android=False):
+def audit(path, expected, *, android=False, native=False):
     configs = []
     if android and (path.suffix.lower() != ".apk" or not path.is_file()):
         raise ValueError("Expected an Android APK")
+    if native and (not path.is_file() or
+                   not (path.suffix.lower() == ".zip" or path.name.endswith(".tar.gz"))):
+        raise ValueError("Expected a native desktop archive")
     if path.is_dir():
         for entry in path.rglob("*"):
             if is_config(entry.relative_to(path).as_posix()):
@@ -92,7 +95,9 @@ def audit(path, expected, *, android=False):
                         configs.append(stream.read())
     else:
         raise ValueError("Unsupported public package format")
-    if android and len(configs) == 1:
+    if android or native:
+        if len(configs) != 1:
+            raise ValueError("Expected exactly one approved public configuration")
         require_approved_android_config(configs[0])
     elif configs != [expected]:
         raise ValueError("Expected exactly one approved public configuration")
@@ -106,6 +111,7 @@ def main():
     commands.add_parser("audit").add_argument("paths", type=Path, nargs="+")
     commands.add_parser("write-android").add_argument("path", type=Path)
     commands.add_parser("audit-android").add_argument("paths", type=Path, nargs="+")
+    commands.add_parser("audit-native").add_argument("paths", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         if args.command == "require-signin":
@@ -116,9 +122,10 @@ def main():
             args.path.write_bytes(public_config())
         else:
             android = args.command == "audit-android"
-            expected = None if android else public_config()
+            native = args.command == "audit-native"
+            expected = None if android or native else public_config()
             for path in args.paths:
-                audit(path, expected, android=android)
+                audit(path, expected, android=android, native=native)
     except ValueError as error:
         parser.exit(1, f"{error}\n")
     except (OSError, tarfile.TarError, zipfile.BadZipFile):
