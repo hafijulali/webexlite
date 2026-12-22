@@ -328,12 +328,12 @@ contain build symbols only.
 
 ### Release tag check
 
-Git does not activate tracked hooks on clone. In an independent checkout
-without an existing hook setup, enable the release-tag check with
-`git config --local core.hooksPath .github/hooks`. For one push, use
-`git -c core.hooksPath=.github/hooks push <remote> <refspec>`. If the checkout
-already runs hooks, keep its configuration and have its pre-push hook invoke
-`.github/hooks/pre-push` with the same arguments and input.
+Git does not activate tracked hooks on clone. Run `make hook` from an
+independent checkout to set this repository's `core.hooksPath` to
+`.github/hooks`. If the checkout already runs custom hooks, keep its
+configuration and have its pre-push hook invoke `.github/hooks/pre-push`
+with the same arguments and ref input. The Git entrypoint runs
+`.github/hooks/pre-push.sh`.
 
 Use the `version:` field in `pubspec.yaml` for both the display version and
 build number. Increment its `+build` segment for a new build and use the

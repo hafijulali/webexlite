@@ -1,7 +1,7 @@
 # Makefile for Flutter projects
 
 .PHONY: all clean install run test format analyze build apk web logs restart killall b64 \
-	help fix test-coverage deps \
+	help hook fix test-coverage deps \
 	create-platform remove-platform \
 	create-android create-ios create-linux create-macos create-web create-windows \
 	remove-android remove-ios remove-linux remove-macos remove-web remove-windows \
@@ -58,6 +58,34 @@ help: ## Show this help message
 	@echo ""
 	@echo "Targets:"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
+
+hook: ## Enable the repository's Git hooks
+	@set -e; \
+		test -x .github/hooks/pre-push && test -x .github/hooks/pre-push.sh || { \
+			echo "Run make hook from the WebexLite repository root with executable hook scripts." >&2; exit 1; \
+		}; \
+		active_hooks=$$(git rev-parse --path-format=absolute --git-path hooks); \
+		target_hooks=$$(cd .github/hooks && pwd -P); \
+		active_dir=$$(cd "$$active_hooks" 2>/dev/null && pwd -P) || active_dir=; \
+		if [ "$$active_dir" = "$$target_hooks" ] && \
+			[ "$$(git config --local --get core.hooksPath)" = .github/hooks ]; then exit 0; fi; \
+		if [ "$$active_dir" != "$$target_hooks" ]; then \
+			for existing in "$$active_hooks"/*; do \
+				case "$$existing" in *.sample) continue ;; esac; \
+				if [ -f "$$existing" ] && [ -x "$$existing" ]; then \
+					printf 'Existing Git hook at %s. Keep its configuration and chain the WebexLite hook.\n' "$$existing" >&2; \
+					exit 1; \
+				fi; \
+			done; \
+			case "$$(git config --show-scope --get core.hooksPath)" in \
+				worktree*|command*) echo "A worktree or command setting overrides core.hooksPath." >&2; exit 1 ;; \
+			esac; \
+		fi; \
+		worktrees=$$(git worktree list --porcelain); \
+		if [ "$$(printf '%s\n' "$$worktrees" | grep -c '^worktree ')" -ne 1 ]; then \
+			echo "Run make hook in an independent clone to avoid changing shared worktree configuration." >&2; exit 1; \
+		fi; \
+		git config --local core.hooksPath .github/hooks
 
 # ==============================================================================
 # Dependency Management
