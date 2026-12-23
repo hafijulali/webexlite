@@ -87,6 +87,8 @@ void main() {
   Future<void> openTeams(WidgetTester tester) async {
     await tester.tap(find.text('Teams'));
     await tester.pump();
+    // The first Teams frame paints the cache before starting the request.
+    await tester.pump();
   }
 
   testWidgets(
@@ -100,7 +102,7 @@ void main() {
     expect(api.requests, isEmpty);
 
     await openTeams(tester);
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.bySemanticsLabel('Refreshing teams'), findsOneWidget);
     api.requests.single.complete([
       _team('engineering', 'Engineering', description: 'Builds tools'),
     ]);
@@ -201,6 +203,7 @@ void main() {
     final replacement = _FixtureTeamsApi();
 
     account.value = replacement;
+    await tester.pump();
     await tester.pump();
     expect(api.cancellations.single?.isCancelled, isTrue);
     replacement.requests.single

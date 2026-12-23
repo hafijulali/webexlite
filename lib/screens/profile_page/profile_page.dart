@@ -1,7 +1,12 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:packer/utils/date_time_utils.dart';
 import 'package:packer/widgets/app_bar.dart';
 import 'package:webexapis/webexapis.dart';
+import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
+    show PersonStatus;
 import 'package:provider/provider.dart';
 
 import '../../init.dart';
@@ -9,6 +14,8 @@ import '../../core/services/cache_strategy.dart';
 import '../../core/services/person_cache.dart';
 import '../../core/services/history_snapshot_pages.dart';
 import '../../core/services/room_inbox_cache.dart';
+import '../../core/services/webex_rest_transport.dart';
+import '../../core/accounts/account_model.dart';
 
 class ProfilePage extends StatefulWidget {
   final String? roomId;
@@ -32,6 +39,9 @@ class _ProfilePageState extends State<ProfilePage> {
   String? _error;
   String _title = 'Profile';
   int _request = 0;
+  CancelToken? _statusRequest;
+  String? _roomStatus;
+  bool Function()? _ownsRoomStatus;
 
   @override
   void initState() {
@@ -39,8 +49,58 @@ class _ProfilePageState extends State<ProfilePage> {
     _loadProfile();
   }
 
+  @override
+  void dispose() {
+    _statusRequest?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadRoomStatus(WebexRoomStatusReader reader, String roomId,
+      Object? type, String selfId, bool Function() ownsStatus) async {
+    if (!ownsStatus()) return;
+    final cancelToken = CancelToken();
+    _statusRequest = cancelToken;
+    try {
+      final String? status;
+      if (type == 'group') {
+        status =
+            switch (await reader.readAnnouncementMode(roomId, cancelToken)) {
+          true => 'Announcement only',
+          false => 'Standard',
+          null => null,
+        };
+      } else if (type == 'direct') {
+        final presence = await reader.readDirectPresence(
+            roomId, selfId, cancelToken, ownsStatus);
+        status = switch (presence) {
+          PersonStatus.active => 'Active',
+          PersonStatus.inactive => 'Inactive',
+          PersonStatus.call => 'In a call',
+          PersonStatus.doNotDisturb => 'Do not disturb',
+          PersonStatus.meeting => 'In a meeting',
+          PersonStatus.outOfOffice => 'Out of office',
+          PersonStatus.pending => 'Pending',
+          PersonStatus.presenting => 'Presenting',
+          _ => null,
+        };
+      } else {
+        return;
+      }
+      if (ownsStatus() && !cancelToken.isCancelled) {
+        setState(() => _roomStatus = status);
+      }
+    } catch (_) {
+      // The rest of Room Details remains usable without status.
+    } finally {
+      if (identical(_statusRequest, cancelToken)) _statusRequest = null;
+    }
+  }
+
   Future<void> _loadProfile({bool force = false}) async {
     final request = ++_request;
+    _statusRequest?.cancel();
+    _roomStatus = null;
+    _ownsRoomStatus = null;
     final generation = currentAccountGeneration;
     final userDatabase = currentUserDatabase;
     final roomBox = roomsDatabase;
@@ -59,6 +119,33 @@ class _ProfilePageState extends State<ProfilePage> {
         identical(activeApi, activeWebexApi.value) &&
         (activeApi == null || identical(activeApi, api)) &&
         identical(api, context.read<WebexApis>());
+
+    void loadRoomStatus(String roomId, Object? type) {
+      final account = accountCoordinator?.currentContext;
+      final reader = api;
+      if (reader is! WebexRoomStatusReader ||
+          account == null ||
+          !identical(account.api, activeApi) ||
+          !identical(account.api, api) ||
+          account.account.authState != AccountAuthState.signedIn) {
+        return;
+      }
+      bool ownsStatus() {
+        final current = accountCoordinator?.currentContext;
+        return ownsRequest() &&
+            widget.roomId == roomId &&
+            current?.uid == account.uid &&
+            current?.epoch == account.epoch &&
+            current?.account.authState == AccountAuthState.signedIn &&
+            current?.account.userId == account.account.userId &&
+            identical(current?.api, api);
+      }
+
+      _ownsRoomStatus = ownsStatus;
+      unawaited(_loadRoomStatus(reader as WebexRoomStatusReader, roomId, type,
+          account.account.userId, ownsStatus));
+    }
+
     if (!ownsRequest()) {
       if (mounted && request == _request) {
         setState(() {
@@ -115,7 +202,10 @@ class _ProfilePageState extends State<ProfilePage> {
             _profileData = data;
             _isLoading = false;
           });
-          if (fresh && !force) return;
+          if (fresh && !force) {
+            loadRoomStatus(roomId, data['type']);
+            return;
+          }
           await afterHistoryFrame();
           if (!ownsRequest()) return;
         }
@@ -131,6 +221,7 @@ class _ProfilePageState extends State<ProfilePage> {
         if (!ownsRequest()) return;
         data = _roomRow(response, roomId);
         if (data == null) throw StateError('Room unavailable');
+        loadRoomStatus(roomId, data['type']);
         try {
           if (rooms != null && ownsRequest()) {
             // Never replace the room-list snapshot with a detail response.
@@ -364,6 +455,20 @@ class _ProfilePageState extends State<ProfilePage> {
         'Type',
         _profileData!['type'] as String,
         Icons.category,
+      ));
+    }
+
+    if (widget.roomId != null) {
+      items.add(ListenableBuilder(
+        listenable:
+            Listenable.merge([activeWebexApi, databaseRestoreInProgress]),
+        builder: (context, _) => _buildInfoRow(
+          'Status',
+          (_ownsRoomStatus?.call() ?? false)
+              ? _roomStatus ?? 'Unknown'
+              : 'Unknown',
+          Icons.monitor_heart_outlined,
+        ),
       ));
     }
 

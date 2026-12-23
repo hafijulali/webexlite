@@ -67,12 +67,14 @@ void main() {
     app.peopleDatabase = await Hive.openBox('people');
     app.messagesDatabase = await Hive.openBox('messages');
     app.searchDatabase = await Hive.openBox('search');
+    app.blockDatabase = await Hive.openBox<dynamic>('blocks');
     client = _Client();
     bloc = SearchBloc(webexApis: _fixtureApi(client));
   });
   tearDown(() async {
     await bloc.close();
     await Hive.close();
+    app.blockDatabase = null;
     app.roomsDatabase =
         app.peopleDatabase = app.messagesDatabase = app.searchDatabase = null;
     await temp.delete(recursive: true);
@@ -91,6 +93,37 @@ void main() {
     bloc.add(const LoadMoreSearchResults());
     return await settled.timeout(const Duration(seconds: 3)) as SearchLoaded;
   }
+
+  test('blocking hides cached and API search results and unblock restores them',
+      () async {
+    final room = {'id': 'blocked', 'title': 'Needle room', 'type': 'group'};
+    final cached = {'id': 'cached', 'roomId': 'blocked', 'text': 'Needle cached'};
+    final remote = {'id': 'remote', 'roomId': 'blocked', 'text': 'Needle remote'};
+    await app.roomsDatabase!.put('rooms', [room]);
+    await app.messagesDatabase!.put('blocked', [cached]);
+    client.response = (path, params) async =>
+        page(path == '/rooms' ? [room] : path == '/messages' ? [remote] : []);
+
+    Future<SearchLoaded> changed() async =>
+        await bloc.stream.where((state) => state is SearchLoaded).first
+            .timeout(const Duration(seconds: 3)) as SearchLoaded;
+
+    expect((await search('Needle')).results.map((r) => r.data['id']),
+        containsAll(['blocked', 'cached']));
+    expect((await more()).results.map((r) => r.data['id']), contains('remote'));
+
+    final hidden = changed();
+    await app.blockDatabase!.put('blocked', '');
+    expect((await hidden).results, isEmpty);
+    expect((await search('Needle')).results, isEmpty);
+    expect((await more()).results, isEmpty);
+
+    final restored = changed();
+    await app.blockDatabase!.delete('blocked');
+    expect((await restored).results.map((r) => r.data['id']),
+        containsAll(['blocked', 'cached', 'remote']));
+    expect(app.messagesDatabase!.get('blocked'), [cached]);
+  });
 
   for (final cached in [true, false]) {
     test(

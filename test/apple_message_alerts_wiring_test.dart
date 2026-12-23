@@ -135,6 +135,9 @@ void main() {
               'enabled': true,
               'rooms': <String, bool>{},
             };
+          case 'activity':
+            expect(call.arguments, 'skip:lease_unavailable');
+            return null;
           case 'finish':
             expect(call.arguments, 'stopped');
             return null;
@@ -145,7 +148,8 @@ void main() {
 
       await entry.appleMessageAlertWorker();
 
-      expect(methods, ['remaining', 'start', 'readLease', 'finish']);
+      expect(
+          methods, ['remaining', 'start', 'readLease', 'activity', 'finish']);
       expect(pluginCalls, isEmpty);
     });
   }

@@ -289,6 +289,18 @@ class _RoomsList extends StatelessWidget {
         ? null
         : notificationPreferences.effectiveEnabled(accountId, room.id);
     final bloc = context.read<RoomsBloc>();
+    final generation = currentAccountGeneration;
+    final blocks = blockDatabase;
+    bool canBlock() =>
+        context.mounted &&
+        !bloc.isClosed &&
+        generation == currentAccountGeneration &&
+        identical(blocks, blockDatabase) &&
+        blocks != null &&
+        blocks.isOpen &&
+        identical(api, context.read<WebexApis?>()) &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery;
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final position = overlay.globalToLocal(details.globalPosition);
     showMenu<void>(
@@ -366,7 +378,37 @@ class _RoomsList extends StatelessWidget {
                 const SizedBox(width: 12),
                 const Flexible(child: Text('Block')),
               ]),
-              onTap: () => bloc.add(BlockRoom(room.id))),
+              onTap: () async {
+                if (!canBlock()) return;
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (dialogContext) {
+                    final colors = Theme.of(dialogContext).colorScheme;
+                    return AlertDialog(
+                      title: Text(room.type == 'direct'
+                          ? 'Block this chat?'
+                          : 'Block this space?'),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(dialogContext, false),
+                          child: const Text('Cancel'),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: colors.error,
+                            foregroundColor: colors.onError,
+                          ),
+                          onPressed: () => Navigator.pop(dialogContext, true),
+                          child: const Text('Block'),
+                        ),
+                      ],
+                    );
+                  },
+                );
+                if (confirmed == true && canBlock()) {
+                  bloc.add(BlockRoom(room.id));
+                }
+              }),
         ]);
   }
 
@@ -708,6 +750,7 @@ class _RoomsList extends StatelessWidget {
     final generation = currentAccountGeneration;
     final full = row.needsSummary ? await row.openRoom() : visible;
     if (full == null ||
+        isRoomBlocked(full.id) ||
         !context.mounted ||
         generation != currentAccountGeneration ||
         databaseRestoreInProgress.value ||

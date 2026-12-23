@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -178,7 +178,9 @@ void main() {
     expect(operations.exports, 1);
     expect(operations.imports, 0);
     expect(picker.saves, 1);
-    expect(picker.savedName, startsWith('webexlite-json-'));
+    final platform = kIsWeb ? 'web' : defaultTargetPlatform.name.toLowerCase();
+    expect(picker.savedName, startsWith('webexlite-json-$platform-'));
+    expect(picker.savedName, endsWith('.zip'));
     final files = ZipDecoder().decodeBytes(picker.saved!, verify: true).files;
     expect(files.map((file) => file.name).toSet(), {
       'manifest.json',
@@ -259,6 +261,9 @@ void main() {
     expect(find.text('Cancel'), findsNothing);
     expect(operations.exports, 1);
     expect(picker.saves, 1);
+    final platform = kIsWeb ? 'web' : defaultTargetPlatform.name.toLowerCase();
+    expect(picker.savedName, startsWith('webexlite-backup-$platform-'));
+    expect(picker.savedName, endsWith('.zip'));
     expect(picker.saved, [1, 2, 3]);
     expectExportOutcome();
   });

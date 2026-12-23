@@ -5,10 +5,13 @@ import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
         ListMessage,
         ListMessageCollectionResponse,
         ListRoomsSortByParameter,
+        MembershipCollectionResponse,
         Person,
         PersonCollectionResponse,
+        PersonStatus,
         Room,
         RoomCollectionResponse,
+        RoomType,
         Team,
         TeamCollectionResponse;
 import 'package:webexapis/core/apicontract.dart';
@@ -58,6 +61,13 @@ abstract interface class WebexTeamsReader {
   Future<List<Team>> listTeams({CancelToken? cancelToken});
 }
 
+abstract interface class WebexRoomStatusReader {
+  Future<bool?> readAnnouncementMode(String roomId, CancelToken cancelToken);
+
+  Future<PersonStatus?> readDirectPresence(String roomId, String selfId,
+      CancelToken cancelToken, bool Function() isCurrent);
+}
+
 typedef WebexSearchPage = ({List<Map<String, dynamic>> rows, Uri? next});
 
 abstract interface class WebexSearchReader {
@@ -69,7 +79,7 @@ abstract interface class WebexSearchReader {
 }
 
 class _OwnedRestApi extends WebexApis
-    implements WebexTeamsReader, WebexSearchReader {
+    implements WebexTeamsReader, WebexSearchReader, WebexRoomStatusReader {
   static const _noRedirectRequest = 'webexlite.noRedirectRequest';
   static final _linkTarget = RegExp(r'[ \t,]*<([^>]*)>');
   static final _linkParameter = RegExp(
@@ -99,6 +109,96 @@ class _OwnedRestApi extends WebexApis
       }
       handler.next(request);
     }));
+  }
+
+  late final _roomStatusMessaging =
+      WebexMessagingGenerated(dio: _rest, interceptors: const []);
+
+  @override
+  Future<bool?> readAnnouncementMode(
+      String roomId, CancelToken cancelToken) async {
+    final result = await _roomStatusMessaging.getRoomsApi().getRoomDetails(
+      roomId: roomId,
+      cancelToken: cancelToken,
+      extra: const {_noRedirectRequest: true},
+    );
+    final room = result.data;
+    return !result.isRedirect &&
+            room?.id == roomId &&
+            room?.type == RoomType.group
+        ? room?.isAnnouncementOnly
+        : null;
+  }
+
+  @override
+  Future<PersonStatus?> readDirectPresence(String roomId, String selfId,
+      CancelToken cancelToken, bool Function() isCurrent) async {
+    if (selfId.isEmpty || !isCurrent()) return null;
+    final result =
+        await _roomStatusMessaging.getMembershipsApi().listMemberships(
+      roomId: roomId,
+      cancelToken: cancelToken,
+      extra: const {_noRedirectRequest: true},
+    );
+    if (result.isRedirect) return null;
+    var roster = result.data;
+    var headers = result.headers;
+    final endpoint = result.requestOptions.uri;
+    final visited = {endpoint};
+    final ids = <String>{};
+    while (isCurrent() && !cancelToken.isCancelled) {
+      final members = roster?.items;
+      if (members == null) return null;
+      for (final member in members) {
+        final id = member.personId;
+        if (member.roomId != roomId || id == null || id.trim().isEmpty) {
+          return null;
+        }
+        ids.add(id);
+      }
+      if (ids.length > 2) return null;
+      final link = _nextLink(headers);
+      if (link == null) {
+        if (ids.length != 2 || !ids.contains(selfId)) return null;
+        final peerId = ids.singleWhere((id) => id != selfId);
+        final response =
+            await _roomStatusMessaging.getPeopleApi().getPersonDetails(
+          personId: peerId,
+          callingData: null,
+          cancelToken: cancelToken,
+          extra: const {_noRedirectRequest: true},
+        );
+        return isCurrent() &&
+                !cancelToken.isCancelled &&
+                !response.isRedirect &&
+                response.data?.id == peerId
+            ? response.data?.status
+            : null;
+      }
+      // The generated membership method has no cursor parameter.
+      final next = endpoint.resolve(link);
+      if (next.origin != endpoint.origin ||
+          next.path != endpoint.path ||
+          next.userInfo.isNotEmpty ||
+          next.hasFragment ||
+          next.queryParametersAll['roomId']?.length != 1 ||
+          next.queryParameters['roomId'] != roomId ||
+          next.queryParametersAll.values.any((values) => values.length != 1) ||
+          visited.length >= 100 ||
+          !visited.add(next)) {
+        return null;
+      }
+      final page = await _rest.getUri<Object>(
+        next,
+        options: Options(followRedirects: false),
+        cancelToken: cancelToken,
+      );
+      if (page.isRedirect) return null;
+      roster = _roomStatusMessaging.serializers
+          .deserializeWith(MembershipCollectionResponse.serializer, page.data);
+      headers = page.headers;
+    }
+    return null;
   }
 
   @override

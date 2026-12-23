@@ -3,6 +3,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/services/message_history_pages.dart';
+import 'package:webexlite/core/services/webex_rest_diagnostics.dart';
 import 'package:webexlite/init.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'messages_event.dart';
@@ -157,8 +158,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
               previous == null
                   ? AppDebugOutcome.fetch
                   : AppDebugOutcome.refresh);
-          final response =
-              await webexApis.getMessages(max: maxItems, roomId: event.roomId);
+          final response = await _fetchMessages(event.roomId);
           // Mercury bursts can overlap REST requests. Only the newest request
           // may publish state or cache data, even if an older response arrives last.
           if (!_active || generation != _loadGeneration || emit.isDone) return;
@@ -166,7 +166,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
             var messages = (response['items'] as List)
                 .map((item) {
                   try {
-                    return Message.fromJson(item as Map<String, dynamic>);
+                    return _decodeMessage(item as Map<String, dynamic>);
                   } catch (_) {
                     logger?.error('Error parsing API message',
                         source: 'MessagesBloc');
@@ -310,11 +310,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
           return;
         }
 
-        final response = await webexApis.getMessages(
-          max: maxItems,
-          roomId: roomId,
-          before: before,
-        );
+        final response = await _fetchMessages(roomId, before: before);
         if (!current()) return;
         final items = response['items'];
         if (items is! List) throw StateError('Missing message page items');
@@ -513,6 +509,11 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
     });
   }
 
+  Future<Map<String, dynamic>> _fetchMessages(String roomId,
+          {String? before}) =>
+      withForegroundMessageResponseDiagnostics(() =>
+          webexApis.getMessages(max: maxItems, roomId: roomId, before: before));
+
   static DateTime? _oldestDate(Iterable items) {
     DateTime? oldest;
     for (final row in items.whereType<Map>()) {
@@ -524,10 +525,37 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
     return oldest;
   }
 
+  static Message _decodeMessage(Map<String, dynamic> row) {
+    try {
+      return Message.fromJson(row);
+    } on TypeError {
+      final attachments = row['attachments'];
+      if (attachments is! List) rethrow;
+
+      // The pinned SDK requires text on every card element and a URL on
+      // every action. Keep the message when a card cannot be represented.
+      final supported = attachments.where((attachment) {
+        if (attachment is! Map<String, dynamic> ||
+            attachment['contentType'] !=
+                'application/vnd.microsoft.card.adaptive') {
+          return true;
+        }
+        try {
+          Attachment.fromJson(attachment);
+          return true;
+        } on TypeError {
+          return false;
+        }
+      }).toList();
+      if (supported.length == attachments.length) rethrow;
+      return Message.fromJson({...row, 'attachments': supported});
+    }
+  }
+
   Iterable<Message> _decodeCached(Iterable rows, String roomId) sync* {
     for (final row in rows) {
       try {
-        final message = Message.fromJson(Map<String, dynamic>.from(row as Map));
+        final message = _decodeMessage(Map<String, dynamic>.from(row as Map));
         if (message.roomId == roomId && !_wasDeleted(message)) yield message;
       } catch (_) {/* Malformed rows do not prevent the rest of the page. */}
     }
@@ -690,8 +718,8 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
       // A sparse query must not initiate an unbounded crawl. Each scroll may
       // scan three raw pages even if none contains a matching message.
       for (var page = 0; page < 3 && search.remoteHasMore; page++) {
-        final response = await webexApis.getMessages(
-            max: maxItems, roomId: search.roomId, before: search.before);
+        final response =
+            await _fetchMessages(search.roomId, before: search.before);
         if (!current()) return;
         final items = response['items'];
         if (items is! List) {
@@ -701,7 +729,7 @@ class MessagesBloc extends Bloc<MessagesEvent, MessagesState> {
         final pageMessages = <Message>[];
         for (final item in items) {
           final message =
-              Message.fromJson(Map<String, dynamic>.from(item as Map));
+              _decodeMessage(Map<String, dynamic>.from(item as Map));
           if (message.roomId != search.roomId || message.created == null) {
             throw const FormatException('Invalid message page');
           }

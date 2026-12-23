@@ -4,6 +4,7 @@ import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:packer/navigation/navigate.dart';
 import 'package:packer/widgets/wdigets.dart';
 import 'package:webexapis/routes/messages/model.dart';
@@ -204,6 +205,7 @@ class _MessagesPageState extends State<MessagesPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _readScheduled = false;
       if (!mounted ||
+          isRoomBlocked(widget.roomId) ||
           !_identityKnown ||
           !widget.isActive ||
           _unreadPickerOpen ||
@@ -1162,6 +1164,21 @@ class _MessagesPageState extends State<MessagesPage>
 
   @override
   Widget build(BuildContext context) {
+    final blocks = blockDatabase;
+    if (blocks == null || !blocks.isOpen) return _buildConversation(context);
+    return ValueListenableBuilder(
+      valueListenable: blocks.listenable(keys: [widget.roomId]),
+      builder: (context, _, __) {
+        if (isRoomBlocked(widget.roomId)) {
+          _renderedState = null;
+          return Scaffold(appBar: widget.embedded ? null : AppBar());
+        }
+        return _buildConversation(context);
+      },
+    );
+  }
+
+  Widget _buildConversation(BuildContext context) {
     if (_renderingGeneration != currentAccountGeneration) {
       _dismissConversationMenu();
       _clearTargetContext();

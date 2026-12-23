@@ -96,6 +96,8 @@ Future<void> prepareAndroidAlertStartup(AccountRecord? account) async {
 Future<void> publishAndroidAlertAccount(
   AccountRecord? account,
   Map<String, Object> preferences, {
+  List<String> favoriteIds = const [],
+  int favoriteSeconds = 300,
   bool preferencesUnavailable = false,
   String? unavailableReason,
 }) async {
@@ -162,6 +164,7 @@ Future<void> publishAndroidAlertAccount(
           'access': token.accessToken,
           'expiry': token.expiresIn.millisecondsSinceEpoch,
           'preferences': preferences,
+          'favoriteIds': favoriteIds,
         }),
       );
     } catch (_) {
@@ -174,6 +177,7 @@ Future<void> publishAndroidAlertAccount(
           await _channel.invokeMapMethod<Object?, Object?>('schedule', {
         'scope': scope,
         'expiry': token.expiresIn.millisecondsSinceEpoch,
+        'favoriteSeconds': favoriteIds.isEmpty ? 0 : favoriteSeconds,
       });
       if (revision != _revision) return;
       if (result == null) {
@@ -186,6 +190,19 @@ Future<void> publishAndroidAlertAccount(
     }
   }).catchError((Object _) => report('schedule_bridge_failed'));
   await _publications;
+}
+
+Future<int> androidFavoritesBackoff(String account, {int? until}) async {
+  if (!_android) return 0;
+  try {
+    return await _channel.invokeMethod<int>('favoritesBackoff', {
+          'account': account,
+          if (until != null) 'until': until,
+        }) ??
+        0;
+  } catch (_) {
+    return 0;
+  }
 }
 
 /// Null on other platforms. Zero means an alert was already reserved.
@@ -202,9 +219,12 @@ const _timeLimit = Duration(seconds: 90);
 const _scanBudget = Duration(seconds: 85);
 
 class _AndroidMessageAlertPort implements MessageAlertPort {
+  List<String>? favoriteRooms;
+
   @override
   Future<MessageAlertStart?> start() async {
     final value = await _channel.invokeMapMethod<String, dynamic>('start');
+    if (value?['favorites'] == true) favoriteRooms = const [];
     return value == null ? null : _start(value);
   }
 
@@ -214,6 +234,10 @@ class _AndroidMessageAlertPort implements MessageAlertPort {
     if (raw == null) return null;
     final value = jsonDecode(raw) as Map;
     if (value['scope'] != start.scope) return null;
+    if (favoriteRooms != null) {
+      favoriteRooms =
+          List<String>.from(value['favoriteIds'] as List? ?? const []);
+    }
     return _lease(value);
   }
 
@@ -298,6 +322,8 @@ Future<void> runMessageAlertWorker({HttpClientAdapter? adapter}) async {
       timeLimit: _timeLimit,
       scanBudget: _scanBudget,
       adapter: adapter,
+      favoriteRooms: () => port.favoriteRooms,
+      activity: (result) => _channel.invokeMethod<void>('activity', result),
       diagnostic: (record) => unawaited(
         _channel
             .invokeMethod<void>('diagnostic', record)

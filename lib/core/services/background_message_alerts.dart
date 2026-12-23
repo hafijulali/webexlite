@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpDate;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -8,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../accounts/account_model.dart' show validateAccountUid;
 import 'notification_tap_payload.dart';
+import 'important_updates_interval.dart';
 import 'polling_strategy.dart';
 import 'webex_rest_transport.dart';
 
@@ -55,11 +55,15 @@ Future<void> runBackgroundMessageAlerts(
   required Duration scanBudget,
   HttpClientAdapter? adapter,
   void Function(String)? diagnostic,
+  Future<void> Function(String)? activity,
   DateTime Function()? clock,
+  List<String>? Function()? favoriteRooms,
 }) async {
   final now = clock ?? DateTime.now;
   final cadence = PollingStrategy(PollingStrategy.defaultRanges, clock: now);
   var result = MessageAlertResult.stopped;
+  var activityResult = 'skip:authority_unavailable';
+  var scanTimedOut = false;
   MessageAlertLease? lease;
   bool live() =>
       !authority.isCancelled &&
@@ -74,14 +78,18 @@ Future<void> runBackgroundMessageAlerts(
       return;
     }
     if (start.deferUntil > upper.millisecondsSinceEpoch) {
+      activityResult = 'skip:server_defer';
       diagnostic?.call('skip=server_defer');
       return;
     }
-    if (!cadence.isDue(
-        lastCompleted: start.lastCompleted > 0
-            ? DateTime.fromMillisecondsSinceEpoch(start.lastCompleted, isUtc: true)
-            : null,
-        hasContinuation: start.cursor != null)) {
+    if (favoriteRooms?.call() == null &&
+        !cadence.isDue(
+            lastCompleted: start.lastCompleted > 0
+                ? DateTime.fromMillisecondsSinceEpoch(start.lastCompleted,
+                    isUtc: true)
+                : null,
+            hasContinuation: start.cursor != null)) {
+      activityResult = 'skip:poll_interval';
       diagnostic?.call('skip=poll_interval');
       return;
     }
@@ -93,11 +101,13 @@ Future<void> runBackgroundMessageAlerts(
         published.epoch < 0 ||
         published.access.trim().isEmpty ||
         !live()) {
+      activityResult = 'skip:lease_unavailable';
       diagnostic?.call('skip=lease_unavailable');
       return;
     }
     validateAccountUid(published.uid);
     if (webexAlertResourceId(published.person, 'PEOPLE') == null) {
+      activityResult = 'skip:invalid_identity';
       diagnostic?.call('skip=invalid_identity');
       return;
     }
@@ -120,9 +130,18 @@ Future<void> runBackgroundMessageAlerts(
         timeLimit: timeLimit,
         scanBudget: scanBudget,
         clock: now,
+        onTimeout: () => scanTimedOut = true,
+        favoriteRooms: favoriteRooms?.call(),
       );
       diagnostic?.call(complete ? 'scan=completed' : 'scan=incomplete');
-      if (live()) result = MessageAlertResult.completed;
+      if (live()) {
+        result = MessageAlertResult.completed;
+        activityResult = scanTimedOut
+            ? 'timeout:scan_timeout'
+            : complete
+                ? 'complete:scan_complete'
+                : 'complete:continuation';
+      }
     } finally {
       dio.close(force: true);
     }
@@ -130,22 +149,29 @@ Future<void> runBackgroundMessageAlerts(
     if (!live()) return;
     final status = error.response?.statusCode;
     if (status == 401 || status == 403) {
+      activityResult = 'skip:authorization_rejected';
       diagnostic?.call('scan=authorization_rejected');
       return;
     }
     result = MessageAlertResult.retry;
+    activityResult = switch (error.type) {
+      _ when scanTimedOut => 'timeout:scan_timeout',
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout =>
+        'timeout:request_timeout',
+      _ when status == 429 || status == 503 => 'retry:rate_limited',
+      _ => 'retry:transport',
+    };
     if (status == 429 || status == 503) {
       try {
         if (!await port.valid() || !live()) {
           result = MessageAlertResult.stopped;
+          activityResult = 'skip:authority_unavailable';
           return;
         }
         final hint = error.response?.headers.value('retry-after');
-        final seconds = int.tryParse(hint ?? '');
-        final received = now().toUtc();
-        final until = seconds != null
-            ? received.add(Duration(seconds: seconds.clamp(0, 604800)))
-            : _retryDate(hint) ?? received.add(const Duration(minutes: 15));
+        final until = webexRetryDeadline(hint, now().toUtc());
         await port.defer(until.millisecondsSinceEpoch);
         if (!live()) result = MessageAlertResult.stopped;
       } catch (_) {
@@ -153,19 +179,15 @@ Future<void> runBackgroundMessageAlerts(
       }
     }
   } catch (_) {
-    // Diagnostics must not contain bearer tokens or payloads.
     result = MessageAlertResult.retry;
+    activityResult = 'failure:scan_failed';
   } finally {
+    try {
+      await activity?.call(activityResult);
+    } catch (_) {
+      // The optional activity journal cannot prevent the scheduler reply.
+    }
     await port.finish(result);
-  }
-}
-
-DateTime? _retryDate(String? value) {
-  if (value == null) return null;
-  try {
-    return HttpDate.parse(value);
-  } on FormatException {
-    return null;
   }
 }
 
@@ -179,12 +201,25 @@ Future<bool> scanMessageAlerts(
   required Duration timeLimit,
   required Duration scanBudget,
   required DateTime Function() clock,
+  void Function()? onTimeout,
+  List<String>? favoriteRooms,
 }) async {
   final since = start.since;
   final saved = start.cursor;
   final cursor = saved == null
       ? <String, dynamic>{'upper': now.millisecondsSinceEpoch}
       : Map<String, dynamic>.from(jsonDecode(saved) as Map);
+  if (favoriteRooms != null) {
+    final ids = favoriteRooms.toSet();
+    final remaining = cursor['rooms'];
+    cursor['rooms'] = remaining is List
+        ? remaining.whereType<String>().where(ids.contains).toList()
+        : ids.toList();
+    if ((cursor['rooms'] as List).firstOrNull !=
+        (remaining is List ? remaining.firstOrNull : null)) {
+      cursor.remove('messagePage');
+    }
+  }
   final upper = cursor['upper'] as int;
   if (upper < since) return false;
   final before = DateTime.fromMillisecondsSinceEpoch(upper, isUtc: true);
@@ -201,7 +236,10 @@ Future<bool> scanMessageAlerts(
   unawaited(authority.whenCancel.then((_) {
     if (!cancellation.isCancelled) cancellation.cancel();
   }));
-  final timeout = Timer(timeLimit, cancellation.cancel);
+  final timeout = Timer(timeLimit, () {
+    onTimeout?.call();
+    cancellation.cancel();
+  });
 
   bool live() =>
       !authority.isCancelled && clock().millisecondsSinceEpoch < lease.expiry;
@@ -252,16 +290,29 @@ Future<bool> scanMessageAlerts(
         continue;
       }
       final room = rooms.first as String;
-      if (lease.rooms[room] ?? lease.enabled) {
+      final mayNotify = lease.rooms[room] ?? lease.enabled;
+      if (favoriteRooms != null || mayNotify) {
         if (!await valid()) return false;
-        final page = await api.searchPage(
-          'messages',
-          '',
-          roomId: room,
-          next: _uri(cursor['messagePage']),
-          before: before,
-          cancelToken: cancellation,
-        );
+        final WebexSearchPage page;
+        try {
+          page = await api.searchPage(
+            'messages',
+            '',
+            roomId: room,
+            next: _uri(cursor['messagePage']),
+            before: before,
+            cancelToken: cancellation,
+          );
+        } on DioException catch (error) {
+          final status = error.response?.statusCode;
+          if (favoriteRooms == null || (status != 403 && status != 404)) {
+            rethrow;
+          }
+          if (!await valid()) return false;
+          rooms.removeAt(0);
+          cursor.remove('messagePage');
+          continue;
+        }
         if (!await valid()) return false;
         if (page.next != null && !pages.add(page.next!)) {
           throw const FormatException('Repeated message page');
@@ -277,7 +328,7 @@ Future<bool> scanMessageAlerts(
             reachedStart = true;
             break;
           }
-          if (created >= upper) continue;
+          if (created >= upper || !mayNotify) continue;
           final sender = webexAlertResourceId(row['personId'], 'PEOPLE');
           if (sender == null) throw const FormatException('Invalid sender');
           if (sender == own) continue;

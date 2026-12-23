@@ -180,7 +180,7 @@ void main() {
           matching: find.byIcon(Icons.arrow_drop_down),
         ));
         await tester.pumpAndSettle();
-        expect(find.text('5 minutes'), findsOneWidget);
+        expect(find.text('5 minutes').hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         return;
       }

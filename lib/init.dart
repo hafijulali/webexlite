@@ -31,6 +31,7 @@ import 'core/services/legacy_account_migration.dart';
 import 'core/services/legacy_database_policy.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
+import 'core/services/important_updates_interval.dart';
 import 'core/services/message_notifications.dart';
 import 'core/services/message_drafts.dart';
 import 'core/services/notification_platform.dart';
@@ -73,6 +74,13 @@ Box? searchDatabase;
 Box? currentUserDatabase;
 Box<dynamic>? settingsDatabase;
 Box<dynamic>? blockDatabase;
+StreamSubscription<BoxEvent>? _blockAlertSubscription;
+
+bool isRoomBlocked(String roomId) {
+  final blocks = blockDatabase;
+  return blocks != null && blocks.isOpen && blocks.containsKey(roomId);
+}
+
 AccountCoordinator? accountCoordinator;
 Box<dynamic>? accountsDatabase;
 Box<dynamic>? restoreControlDatabase;
@@ -170,7 +178,16 @@ Future<Box<dynamic>> _legacyBox(String name) async {
   final load = _legacyBoxLoader;
   if (load == null) throw StateError('Legacy storage is unavailable.');
   databaseRecovery?.checkAccess();
+  final generation = currentAccountGeneration;
   final box = await load(name);
+  databaseRecovery?.checkAccess();
+  requireLegacyDatabases();
+  if (generation != currentAccountGeneration ||
+      !identical(load, _legacyBoxLoader)) {
+    throw StateError('Legacy storage changed during open.');
+  }
+  final published = legacyDatabaseBoxes[name];
+  if (published != null && published.isOpen) return published;
   return legacyDatabaseBoxes[name] = _protectDatabase(box);
 }
 
@@ -389,6 +406,20 @@ String? _androidAlertUnavailableReason(
       : 'no_active_account';
 }
 
+int? _favoriteAlertsGeneration;
+StreamSubscription<BoxEvent>? _favoriteAlertSubscription;
+StreamSubscription<BoxEvent>? _favoriteIntervalSubscription;
+
+void enableFavoritesAlertPollingAfterPaint() {
+  if (kIsWeb ||
+      defaultTargetPlatform != TargetPlatform.android ||
+      _favoriteAlertsGeneration == currentAccountGeneration) {
+    return;
+  }
+  _favoriteAlertsGeneration = currentAccountGeneration;
+  syncMessageAlerts();
+}
+
 void syncMessageAlerts({bool restoring = false}) {
   if (kIsWeb) return;
   final target = defaultTargetPlatform;
@@ -398,15 +429,24 @@ void syncMessageAlerts({bool restoring = false}) {
     return;
   }
   final context = restoring ? null : _currentMessageAlertContext();
-  final account = context?.account;
+  final blocks = context?.storage.boxes['block'];
+  final account = blocks != null && blocks.isOpen ? context?.account : null;
   if (target == TargetPlatform.android) {
     if (_startingAndroidAlertAccount) return;
-    final policy = account == null || context == null
+    final preferences =
+        context == null ? null : _resolvedAndroidAlertPolicy(context);
+    final policy = preferences == null || blocks == null || !blocks.isOpen
         ? null
-        : _resolvedAndroidAlertPolicy(context);
+        : messageAlertPolicy(preferences, blocks.keys.whereType<String>());
     unawaited(publishAndroidAlertAccount(
       policy == null ? null : account,
       policy ?? const {},
+      favoriteIds: _favoriteAlertsGeneration == currentAccountGeneration
+          ? importantUpdateRoomIds(context?.storage.boxes['favorites'], blocks)
+          : const [],
+      favoriteSeconds: importantUpdatesSeconds(policy == null
+          ? null
+          : context!.storage.preferences.get(importantUpdatesIntervalKey)),
       preferencesUnavailable: account != null && policy == null,
       unavailableReason: _androidAlertUnavailableReason(context, restoring),
     ));
@@ -414,7 +454,10 @@ void syncMessageAlerts({bool restoring = false}) {
   }
   final preferences = account == null
       ? <String, Object>{}
-      : chatNotificationPreferences.accountSnapshot(account.userId);
+      : messageAlertPolicy(
+          chatNotificationPreferences.accountSnapshot(account.userId),
+          blocks!.keys.whereType<String>(),
+        );
   if (isDesktopMessageAlertTarget) {
     publishDesktopMessageAlerts(account, preferences);
     return;
@@ -439,6 +482,16 @@ void syncMessageAlerts({bool restoring = false}) {
       publishAppleMessageAlerts(null, const {});
     }
   }));
+}
+
+@visibleForTesting
+Map<String, Object> messageAlertPolicy(
+    Map<String, Object> preferences, Iterable<String> blockedRoomIds) {
+  final rooms = <String, bool>{
+    ...?preferences['rooms'] as Map<String, bool>?,
+    for (final id in blockedRoomIds) id: false,
+  };
+  return {...preferences, 'rooms': rooms};
 }
 
 Map<String, Object>? _resolvedAndroidAlertPolicy(AccountContext context) {
@@ -471,6 +524,7 @@ final messageNotifications = MessageNotifications(
   platform: createNotificationPlatform(),
   onPermissionGranted: syncMessageAlerts,
   preferences: chatNotificationPreferences,
+  isRoomBlocked: isRoomBlocked,
   onDiagnostic: (message) => unawaited(
       logger?.warn(message, source: 'notifications').catchError((Object _) {})),
 );
@@ -601,10 +655,7 @@ String? currentRoomType;
 TextEditingController searchTextController = TextEditingController();
 TextEditingController apiKeyTextController = TextEditingController();
 bool enableDebug = false;
-int currentPageIndex = settingsDatabase?.get(
-  Constants().landingPageSettingsKey,
-  defaultValue: 0,
-);
+int currentPageIndex = 0;
 String currentPath = Constants().currentPageRoute;
 bool useMaterial3 = settingsDatabase?.get(
   Constants().material3SettingsKey,
@@ -667,21 +718,27 @@ Future<void> openStartupDatabases({
 }) async {
   legacyDatabaseBoxes.clear();
   final loading = <String, Future<Box<dynamic>>>{};
+  Future<Box<dynamic>> loadLegacy(String name) async {
+    try {
+      return await startupPhase(StartupPhase.legacyDatabase, () async {
+        await _logStartupStore(directory, name);
+        await guardHiveOpen(directory, name);
+        databaseRecovery?.checkAccess();
+        final box = await (legacyBoxOpener ??
+            (name) => Hive.openBox<dynamic>(name,
+                crashRecovery: false,
+                compactionStrategy: (_, __) => false))(name);
+        debugPrint('WebexLite startup opened store=$name');
+        return box;
+      });
+    } finally {
+      loading.remove(name);
+    }
+  }
+
   _legacyBoxLoader = !useLegacyDatabases
       ? null
-      : (name) => loading.putIfAbsent(
-            name,
-            () => startupPhase(StartupPhase.legacyDatabase, () async {
-              await _logStartupStore(directory, name);
-              await guardHiveOpen(directory, name);
-              final box = await (legacyBoxOpener ??
-                  (name) => Hive.openBox<dynamic>(name,
-                      crashRecovery: false,
-                      compactionStrategy: (_, __) => false))(name);
-              debugPrint('WebexLite startup opened store=$name');
-              return box;
-            }),
-          );
+      : (name) => loading.putIfAbsent(name, () => loadLegacy(name));
   _historyStorage = HistoryStorage(directory, segmentRecords: true);
   restoreControlDatabase = _protectDatabase(
       await startupPhase(StartupPhase.restoreControl, () async {
@@ -777,6 +834,8 @@ Future<void> initApp() async {
       throw const FormatException('Invalid saved theme');
     }
     appThemeNotifier.value = (stored as String?) ?? Constants().systemTheme;
+    final startPage = settingsDatabase?.get(Constants().landingPageSettingsKey);
+    currentPageIndex = startPage is int ? startPage.clamp(0, 3) : 0;
   });
 
   await startupPhase(StartupPhase.services, _initCloud);
@@ -1092,13 +1151,31 @@ void _publishAccountContext(AccountContext? context) {
   accessToken = token?.accessToken;
   currentUserEmail = context?.account.userEmail;
   accountPreferencesDatabase = context?.storage.preferences;
+  unawaited(_blockAlertSubscription?.cancel());
+  unawaited(_favoriteAlertSubscription?.cancel());
+  unawaited(_favoriteIntervalSubscription?.cancel());
+  final favorites = context?.storage.boxes['favorites'];
+  void republishFavorites(BoxEvent _) {
+    if (_favoriteAlertsGeneration == currentAccountGeneration) {
+      syncMessageAlerts();
+    }
+  }
+
+  _favoriteAlertSubscription = favorites?.watch().listen(republishFavorites);
+  _favoriteIntervalSubscription = accountPreferencesDatabase
+      ?.watch(key: importantUpdatesIntervalKey)
+      .listen(republishFavorites);
+  final blocks = context?.storage.boxes['block'];
+  blockDatabase = blocks;
+  _blockAlertSubscription = blocks?.watch().listen((_) {
+    if (identical(blocks, blockDatabase)) syncMessageAlerts();
+  });
   if (context != null) {
     final boxes = context.storage.boxes;
     _bindHistory(accountCoordinator?.storage.historyStorage, context.uid);
     // The active user store keeps its persisted Hive and backup key.
     final userStore = boxes['currentuser'];
     currentUserDatabase = userStore;
-    blockDatabase = boxes['block'];
     peopleDatabase = boxes['people'];
     searchDatabase = boxes['search'];
     roomsDatabase = boxes['rooms'];

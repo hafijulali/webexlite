@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dio/dio.dart';
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
@@ -15,8 +16,12 @@ import '../../init.dart'
         accountCoordinator,
         activeWebexApi,
         databaseRestoreInProgress,
-        databaseRestoreNeedsRecovery;
+        databaseRestoreNeedsRecovery,
+        isRoomBlocked;
 import 'mercury_events.dart';
+import 'android_message_alerts.dart';
+import 'important_updates_interval.dart';
+import 'webex_rest_transport.dart';
 import 'unread_room_snapshots.dart';
 
 /// Local exact message-version reads. Never writes Webex read receipts.
@@ -64,6 +69,15 @@ class LocalUnread extends ChangeNotifier {
   final _pending = <String, ({String id, String? lastActivity})>{};
   final _sessionVerified = <String>{};
   final _forced = <String>{};
+  final _favoriteReads = <String,
+      ({
+    CancelToken cancel,
+    bool Function(String) allowed,
+    DateTime Function() clock,
+    void Function(String) onRequest
+  })>{};
+  DateTime? _messageRetryUntil;
+
   Future<void>? _identity;
   Future<void>? _draining;
   Future<void> _writes = Future.value();
@@ -138,7 +152,7 @@ class LocalUnread extends ChangeNotifier {
   }
 
   bool hasUnread(String roomId) {
-    if (!_active || _personId == null) return false;
+    if (!_active || _personId == null || isRoomBlocked(roomId)) return false;
     final cached = _rooms[roomId];
     if (cached != null) return cached.hasUnread;
     final header = _savedHeader(roomId);
@@ -150,7 +164,7 @@ class LocalUnread extends ChangeNotifier {
   }
 
   List<Message> unreadMessages(String roomId) {
-    if (!_active || _personId == null) return const [];
+    if (!_active || _personId == null || isRoomBlocked(roomId)) return const [];
     final targets = _room(roomId)?.unread;
     if (targets == null || targets.isEmpty) return const [];
     final messages = <Message>[];
@@ -171,6 +185,7 @@ class LocalUnread extends ChangeNotifier {
   /// Ordered version references. A preview model is decoded when a list row
   /// requests that entry, after the selected room's payload is loaded.
   Iterable<Message?> unreadPreviews(String roomId) {
+    if (isRoomBlocked(roomId)) return const [];
     final targets = _room(roomId)?.unread;
     if (targets == null) return const [];
     final order = targets.entries
@@ -403,6 +418,27 @@ class LocalUnread extends ChangeNotifier {
     await (_draining ??= _drain());
   }
 
+  Future<void> pollFavorites(
+    Iterable<({String id, String? lastActivity})> rooms,
+    CancelToken cancel,
+    bool Function(String) allowed, {
+    required DateTime Function() clock,
+    required void Function(String) onRequest,
+  }) async {
+    if (!_active || _personId == null || _api is! WebexSearchReader) return;
+    for (final room in rooms) {
+      if (!allowed(room.id) || _pending.containsKey(room.id)) continue;
+      _favoriteReads[room.id] = (
+        cancel: cancel,
+        allowed: allowed,
+        clock: clock,
+        onRequest: onRequest
+      );
+      _pending[room.id] = room;
+    }
+    await (_draining ??= _drain());
+  }
+
   static bool _older(String? a, String? b) {
     final first = DateTime.tryParse(a ?? '');
     final second = DateTime.tryParse(b ?? '');
@@ -418,7 +454,12 @@ class LocalUnread extends ChangeNotifier {
       while (_active && _pending.isNotEmpty) {
         final room = _pending.values.first;
         _pending.remove(room.id);
-        final force = _forced.remove(room.id);
+        final favorite = _favoriteReads.remove(room.id);
+        final force = _forced.remove(room.id) || favorite != null;
+        if (isRoomBlocked(room.id) ||
+            (favorite != null && !favorite.allowed(room.id))) {
+          continue;
+        }
         // Consuming an invalidation makes the old same-hint verification
         // insufficient. Only a complete successful scan may cache it again;
         // failures remain eligible for a later ordinary reconciliation pass.
@@ -440,8 +481,13 @@ class LocalUnread extends ChangeNotifier {
                 _older(room.lastActivity, previous.activity))) {
           continue;
         }
-        final verified = await _verify(room, force: force);
-        if (force && !verified && _active) {
+        final verified = await _verify(room,
+            force: force,
+            cancel: favorite?.cancel,
+            allowed: favorite?.allowed,
+            onFavoriteRequest: favorite?.onRequest,
+            clock: favorite?.clock ?? DateTime.now);
+        if (force && favorite == null && !verified && _active) {
           // Keep the head-probe intent, not just cache eligibility: an older
           // recovery cursor cannot cover a failed same-hint head probe. Do not
           // requeue the room here; a later observation provides the retry.
@@ -454,7 +500,27 @@ class LocalUnread extends ChangeNotifier {
   }
 
   Future<bool> _verify(({String id, String? lastActivity}) room,
-      {required bool force}) async {
+      {required bool force,
+      CancelToken? cancel,
+      bool Function(String)? allowed,
+      void Function(String)? onFavoriteRequest,
+      required DateTime Function() clock}) async {
+    bool eligible() =>
+        _active && !isRoomBlocked(room.id) && (allowed?.call(room.id) ?? true);
+    if (!eligible()) return false;
+    final owner = accountCoordinator?.currentContext;
+    final accountKey = owner != null && identical(owner.api, _api)
+        ? '${owner.uid}/${owner.account.notificationEpoch}'
+        : null;
+    final now = clock();
+    final nativeDelay =
+        accountKey == null ? 0 : await androidFavoritesBackoff(accountKey);
+    final deferred = _messageRetryUntil;
+    if (!eligible() ||
+        nativeDelay > now.millisecondsSinceEpoch ||
+        (deferred != null && deferred.isAfter(now))) {
+      return false;
+    }
     final previous = _rooms[room.id];
     final recovery = previous?.recovery;
     final startsAtHead = recovery?.before == null;
@@ -474,13 +540,32 @@ class LocalUnread extends ChangeNotifier {
       // Persist the cursor when the budget is reached. A later ordinary refresh
       // continues the old scan instead of repeating its first thousand messages.
       // A newer hint probes the current head without skipping an unscanned gap.
-      for (var page = 0; page < 10 && _active; page++) {
+      final maxPages = cancel == null ? 10 : 2;
+      for (var page = 0; page < maxPages && eligible(); page++) {
         final probing = probeHead && page == 0;
-        final response = await _api.getMessages(
-            roomId: room.id, max: 100, before: probing ? null : before);
-        if (!_active) return false;
-        final items = response['items'];
-        if (items is! List) return false;
+        final boundary = probing ? null : before;
+        final List<dynamic>? items;
+        final bool hasMore;
+        if (cancel != null) {
+          onFavoriteRequest?.call(room.id);
+          final response = await (_api as WebexSearchReader).searchPage(
+            'messages',
+            '',
+            roomId: room.id,
+            before: boundary == null ? null : DateTime.parse(boundary),
+            cancelToken: cancel,
+          );
+          items = response.rows;
+          hasMore = response.next != null || items.length == 50;
+        } else {
+          final response = await _api.getMessages(
+              roomId: room.id, max: 100, before: boundary);
+          final rows = response['items'];
+          items = rows is List ? rows : null;
+          hasMore = (items?.length ?? 0) >= 100;
+        }
+        if (!eligible()) return false;
+        if (items == null) return false;
         final messages = items.map((raw) {
           final message =
               Message.fromJson(Map<String, dynamic>.from(raw as Map));
@@ -510,9 +595,7 @@ class LocalUnread extends ChangeNotifier {
           if (incoming > previous!.incoming) break;
           continue;
         }
-        if (previous == null ||
-            items.length < 100 ||
-            oldest <= previous.checked) {
+        if (previous == null || !hasMore || oldest <= previous.checked) {
           complete = true;
           break;
         }
@@ -524,7 +607,7 @@ class LocalUnread extends ChangeNotifier {
         // as a durable continuation, never as a completed newer watermark.
         if (incoming > previous.incoming) break;
       }
-      if (!_active) return false;
+      if (!eligible()) return false;
       final current = _rooms[room.id];
       // A head probe does not cover the gap above the old scan ceiling. Keep a
       // durable head rescan even when a saved favorite's activity never changes.
@@ -566,6 +649,22 @@ class LocalUnread extends ChangeNotifier {
       notifyListeners();
       await _persist(room.id);
       return _active;
+    } on DioException catch (error) {
+      final status = error.response?.statusCode;
+      if (eligible() && (status == 429 || status == 503)) {
+        final until = webexRetryDeadline(
+            error.response?.headers.value('retry-after'), clock());
+        _messageRetryUntil = until;
+        cancel?.cancel();
+        if (accountKey != null) {
+          await androidFavoritesBackoff(accountKey,
+              until: until.millisecondsSinceEpoch);
+        }
+      } else if (cancel != null && error.response == null) {
+        // Stop this Favorites batch on transport failure.
+        cancel.cancel();
+      }
+      return false;
     } catch (_) {
       // Keep the old hint and forced head intent for a later observation.
       return false;

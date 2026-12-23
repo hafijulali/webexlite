@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/services/database_backup_app.dart';
 import '../../core/services/database_backup_export.dart';
+import '../../core/services/export_zip_name.dart';
 import '../../init.dart' as app;
 
 enum DatabaseBackupAction { export, import, exportJson, chooseExport }
@@ -111,14 +112,12 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
         final bytes = action == DatabaseBackupAction.exportJson
             ? const DatabaseBackupExporter().encodeJsonFilesFromBackup(backup)
             : backup;
-        final stamp =
-            DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
         final path = await _picker.saveFile(
             dialogTitle: action == DatabaseBackupAction.exportJson
                 ? 'Save WebexLite JSON export'
                 : 'Save WebexLite backup',
-            fileName:
-                'webexlite-${action == DatabaseBackupAction.exportJson ? 'json' : 'backup'}-$stamp.zip',
+            fileName: exportZipName(
+                action == DatabaseBackupAction.exportJson ? 'json' : 'backup'),
             type: FileType.custom,
             allowedExtensions: ['zip'],
             bytes: bytes);

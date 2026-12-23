@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:webexlite/core/services/automatic_database_recovery.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:intl/intl.dart';
@@ -37,6 +38,7 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
       !isClosed &&
       !databaseRestoreInProgress.value &&
       !databaseRestoreNeedsRecovery &&
+      databaseRecovery?.requested != true &&
       _accountGeneration == currentAccountGeneration &&
       identical(_eagerCalls, callsDatabase) &&
       identical(_publishedApi, activeWebexApi.value) &&
@@ -154,12 +156,16 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
                 now: DateTime.now(), settings: _settings);
             if (previous != null && !stale && !event.forceRefresh) {
               if (!identical(previous, state)) emit(previous);
+              await event.beforeRequest?.call();
               return;
             }
             generation = ++_generation;
             emit(previous?.copyWith(
                     isRefreshing: true, isLoadingMore: false, isStale: stale) ??
-                CallsLoading());
+                (event.beforeRequest != null
+                    ? const CallsLoaded(
+                        calls: [], hasMore: false, isRefreshing: true)
+                    : CallsLoading()));
             if (event.beforeRequest case final frame?) await frame();
             if (!_active || emit.isDone || generation != _generation) return;
             bool stopForHiddenTab() {

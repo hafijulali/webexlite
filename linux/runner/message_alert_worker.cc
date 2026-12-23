@@ -7,11 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <iterator>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "message_alert_activity.h"
 #include "message_alert_lease.h"
 #include "message_alert_portal.h"
 #include "message_alert_state.h"
@@ -103,6 +105,7 @@ struct Worker {
   bool finishing = false;
   bool invalid = false;
   gint64 expiry = 0;
+  std::string activity_result;
 
   GVariant* Authority(const AlertAuthority& current) const {
     if (invalid || g_get_monotonic_time() >= deadline || !GraphicalSession() ||
@@ -137,6 +140,17 @@ struct Worker {
     return lease;
   }
 };
+
+bool ScanActivity(const std::string& code) {
+  static const char* const codes[] = {
+      "complete:scan_complete", "complete:continuation",
+      "skip:authority_unavailable", "skip:server_defer", "skip:poll_interval",
+      "skip:lease_unavailable", "skip:invalid_identity", "skip:authorization_rejected",
+      "retry:rate_limited", "retry:transport", "timeout:scan_timeout",
+      "timeout:request_timeout", "failure:scan_failed",
+  };
+  return std::find(std::begin(codes), std::end(codes), code) != std::end(codes);
+}
 
 FlValue* WireLease(GVariant* lease) {
   auto* value = fl_value_new_map();
@@ -258,7 +272,21 @@ FlValue* Reply(Worker& worker, const char* method, FlValue* args) {
 void Method(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto& worker = *static_cast<Worker*>(data);
   const char* method = fl_method_call_get_name(call);
+  if (g_str_equal(method, "activity")) {
+    auto* args = fl_method_call_get_args(call);
+    if (args && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
+      const std::string code = fl_value_get_string(args);
+      if (ScanActivity(code)) worker.activity_result = code;
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    return;
+  }
   if (g_str_equal(method, "finish")) {
+    if (worker.activity_result.empty()) {
+      const std::string result = String(fl_method_call_get_args(call), "result");
+      worker.activity_result = result == "completed" ? "complete:worker_result" :
+          result == "retry" ? "retry:worker_result" : "skip:authority_unavailable";
+    }
     fl_method_call_respond_success(call, nullptr, nullptr);
     worker.finishing = true;
     return;
@@ -297,14 +325,22 @@ bool LinuxAlertGraphicalSession() { return GraphicalSession(); }
 // Built only in the explicit qualification target. Enrollment remains separate
 // from foreground installation and requires a local user opt-in.
 int RunLinuxMessageAlertWorker() {
-  const gint64 deadline = g_get_monotonic_time() + kRunMicros;
+  const gint64 started = g_get_monotonic_time();
+  const gint64 deadline = started + kRunMicros;
   std::signal(SIGALRM, [](int) { _exit(124); });
   alarm(94);
   struct AlarmGuard { ~AlarmGuard() { alarm(0); } } guard;
-  const std::string root = ManagedRoot(true);
-  if (root.empty() || !GraphicalSession()) return 0;
+  const std::string root = ManagedRoot(false);
+  if (root.empty()) return 0;
   const std::string directory = root + "/alerts";
-  if (AlertDeliverySuspended(directory)) return 0;
+  RecordLinuxAlertActivity(directory, "start:invoked", started);
+  const auto end = [&](const char* code, int status = 0) {
+    RecordLinuxAlertActivity(directory, code, started);
+    return status;
+  };
+  if (File(directory + "/enrollment") != "linux-message-alerts-v1\n" ||
+      AlertDeliverySuspended(directory)) return end("skip:alerts_disabled");
+  if (!GraphicalSession()) return end("skip:no_graphical_session");
   const int ownership = open((directory + "/worker").c_str(),
                               O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
   struct LockGuard {
@@ -314,21 +350,23 @@ int RunLinuxMessageAlertWorker() {
   struct stat info{};
   if (ownership < 0 || fstat(ownership, &info) != 0 || !S_ISREG(info.st_mode) ||
       info.st_uid != geteuid() || (info.st_mode & 0077) ||
-      flock(ownership, LOCK_EX | LOCK_NB) != 0) return 0;
+      flock(ownership, LOCK_EX | LOCK_NB) != 0) return end("skip:scan_busy");
 
   g_setenv("FLUTTER_LINUX_RENDERER", "software", TRUE);
-  if (!gtk_init_check(nullptr, nullptr)) return 0;
+  if (!gtk_init_check(nullptr, nullptr)) return end("failure:engine_failed");
   g_autoptr(GCancellable) cancel = g_cancellable_new();
   g_autoptr(GDBusProxy) portal = ConnectAlertPortal();
-  if (!portal) return 0;
+  if (!portal) return end("skip:portal_unavailable");
   g_autofree gchar* owner = g_dbus_proxy_get_name_owner(portal);
-  if (!owner) return 0;
+  if (!owner) return end("skip:portal_unavailable");
   g_autoptr(GMainLoop) loop = g_main_loop_new(nullptr, FALSE);
-  Worker worker{directory, deadline, "", loop, portal, nullptr, cancel};
+  Worker worker{directory, deadline, "", loop, portal, nullptr, cancel, false, false, 0, ""};
   {
     AlertState state(directory);
-    g_autoptr(GVariant) lease = worker.Authority(state.Read());
-    if (!lease) return 0;
+    const auto current = state.Read();
+    g_autoptr(GVariant) lease = worker.Authority(current);
+    if (!lease) return end(current.scope.empty() ? "skip:account_unavailable" :
+                                                  "skip:lease_unavailable");
   }
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   char argument[] = "--message-alert-worker";
@@ -352,7 +390,9 @@ int RunLinuxMessageAlertWorker() {
   fl_method_channel_set_method_call_handler(channel, nullptr, nullptr, nullptr);
   g_clear_object(&channel);
   gtk_widget_destroy(window);
-  return worker.finishing ? 0 : 124;
+  return worker.finishing
+      ? end(worker.activity_result.c_str())
+      : end("timeout:worker_timeout", 124);
 }
 
 int RevokeLinuxMessageAlerts() {

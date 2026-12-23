@@ -6,6 +6,7 @@ import 'package:packer/widgets/snack_bar.dart';
 import '../../../init.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/cache_strategy.dart';
+import '../../core/services/important_updates_interval.dart';
 import '../../core/services/notification_platform.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_notification_preferences.dart';
@@ -280,6 +281,52 @@ class _SettingsPageState extends State<SettingsPage> {
         },
       );
 
+  Widget _importantUpdatesInterval() {
+    final store = accountPreferencesDatabase;
+    final generation = currentAccountGeneration;
+    final available = store?.isOpen == true;
+    return StreamBuilder(
+      stream: available ? store!.watch(key: importantUpdatesIntervalKey) : null,
+      builder: (context, _) => SettingsChoiceTile(
+        icon: Icons.timer_outlined,
+        title: 'Important Updates Interval',
+        description: 'Get regular updates from your favorite chats.',
+        control: SettingsDropdown<int>(
+          value: importantUpdatesSeconds(store?.isOpen == true
+              ? store!.get(importantUpdatesIntervalKey)
+              : null),
+          items: [
+            for (final option in importantUpdatesIntervals.entries)
+              DropdownMenuItem(value: option.key, child: Text(option.value)),
+          ],
+          onChanged: !available
+              ? null
+              : (seconds) async {
+                  if (seconds == null ||
+                      generation != currentAccountGeneration ||
+                      !identical(store, accountPreferencesDatabase) ||
+                      store?.isOpen != true ||
+                      databaseRestoreInProgress.value ||
+                      databaseRestoreNeedsRecovery) {
+                    return;
+                  }
+                  try {
+                    await store!.put(importantUpdatesIntervalKey, seconds);
+                  } catch (_) {
+                    if (!context.mounted ||
+                        generation != currentAccountGeneration) {
+                      return;
+                    }
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text(
+                            'Could not save Important Updates Interval.')));
+                  }
+                },
+        ),
+      ),
+    );
+  }
+
   Widget _section(BuildContext context, String title) => Padding(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
         child: Semantics(
@@ -312,6 +359,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _section(context, 'Local data'),
       maxItemsLimit(context),
       _cacheExpiryTimeDropdown(context),
+      _importantUpdatesInterval(),
       exportDatabase(context),
       importDatabase(context),
       ListTile(

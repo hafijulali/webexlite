@@ -8,7 +8,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logger/logger.dart' as lg;
-import 'package:packer/logging/file_logger.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/core/services/android_message_alerts_native.dart';
@@ -24,6 +23,7 @@ class _ReleaseDefault extends lg.LogFilter {
 
 class _LogPicker extends FilePicker {
   Uint8List? bytes;
+  String? savedName;
   @override
   Future<String?> saveFile(
       {String? dialogTitle,
@@ -34,6 +34,7 @@ class _LogPicker extends FilePicker {
       Uint8List? bytes,
       bool lockParentWindow = false}) async {
     this.bytes = bytes;
+    savedName = fileName;
     return '/selected/logs.zip';
   }
 }
@@ -170,14 +171,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
-    bool hasEvent(Widget widget, String event) =>
-        widget is SelectableText && (widget.data?.contains(event) ?? false);
-    expect(find.byWidgetPredicate((w) => hasEvent(w, 'personSearchDirectRoom')),
-        findsOneWidget);
-    expect(find.byWidgetPredicate((w) => hasEvent(w, 'personSearchLookup')),
-        findsNothing);
-    expect(find.byWidgetPredicate((w) => hasEvent(w, 'personSearchRoute')),
-        findsNothing);
+    expect(find.textContaining('personSearchDirectRoom'), findsOneWidget);
+    expect(find.textContaining('personSearchLookup'), findsNothing);
+    expect(find.textContaining('personSearchRoute'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -334,12 +330,15 @@ void main() {
       'log export reads the logs subdirectory rather than exporting an empty ZIP',
       () async {
     lg.Logger.defaultFilter = () => lg.ProductionFilter();
-    final logger = FileLogger();
+    final logger = await createAppLogger(debugEnabled: () => false);
     addTearDown(logger.dispose);
     await logger.log('exported diagnostic');
     final picker = _LogPicker();
     FilePicker.platform = picker;
     await logger.exportLogs();
+    final platform = defaultTargetPlatform.name.toLowerCase();
+    expect(picker.savedName, startsWith('webexlite-logs-$platform-'));
+    expect(picker.savedName, endsWith('.zip'));
     expect(picker.bytes, isNotNull);
     final archive = ZipDecoder().decodeBytes(picker.bytes!);
     expect(archive.map((entry) => entry.name), contains('app.log'));

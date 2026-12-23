@@ -7,6 +7,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
@@ -26,6 +28,7 @@ import java.util.concurrent.TimeUnit
 internal class AlertForegroundService : Service() {
     private val tasks = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var promoted = false
+    private var activity: NotificationWorkerActivity? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,6 +40,7 @@ internal class AlertForegroundService : Service() {
             return START_NOT_STICKY
         }
         active = this
+        activity = NotificationWorkerActivity(this, "android_foreground", "service")
         if (MessageAlertWork.serviceGate(this) != null) {
             finish("authority_unavailable")
             return START_NOT_STICKY
@@ -92,10 +96,28 @@ internal class AlertForegroundService : Service() {
                     if (result.isFailure) Log.i(TAG, "service_scan=failed")
                     nextRun = now + TimeUnit.MINUTES.toMillis(15)
                 }
-                delay((nextRun - SystemClock.elapsedRealtime()).coerceIn(1_000L, 30_000L))
+                val favoriteDelay = MessageAlertWork.favoritesDelay(this@AlertForegroundService)
+                if (scope != null && !MessageAlertWork.foreground && !MessageAlertWork.scannerBusy &&
+                    favoriteDelay <= 0 && hasNetwork() &&
+                    MessageAlertWork.serviceGate(this@AlertForegroundService) == null) {
+                    val result = runCatching {
+                        MessageAlertWork.scan(this@AlertForegroundService, service = true, favorites = true) { isActive }
+                    }
+                    if (!isActive) break
+                    if (result.isFailure) Log.i(TAG, "service_scan=failed")
+                }
+                // Check the persisted deadline so changing the preference can shorten
+                // an already running service's wait without starting a new service.
+                delay(1_000L)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun hasNetwork(): Boolean {
+        val network = getSystemService(ConnectivityManager::class.java)
+        return network.getNetworkCapabilities(network.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     }
 
     private fun promoteCard(): String {
@@ -113,6 +135,14 @@ internal class AlertForegroundService : Service() {
     }
 
     private fun finish(reason: String) {
+        when (reason) {
+            "platform_timeout" -> activity?.end("timeout", "platform_timeout")
+            "promotion_failed" -> activity?.end("failure", "promotion_failed")
+            "authority_unavailable", "messages_unavailable", "app_blocked",
+            "background_blocked", "lease_unavailable", "invalid_identity", "alerts_disabled",
+            "authorization_rejected" -> activity?.end("skip", reason)
+            else -> activity?.end("complete", "service_stopped")
+        }
         release()
         Log.i(TAG, "service_stop=$reason")
         stopSelf()
@@ -129,6 +159,7 @@ internal class AlertForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        activity?.end("complete", "service_destroyed")
         release()
         super.onDestroy()
     }

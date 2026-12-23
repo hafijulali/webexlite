@@ -203,6 +203,27 @@ class NotificationEnableTest {
         }
     }
 
+    @Test fun favoritesDeadlineUsesCadenceAndServerDelayWithoutStartingService() {
+        shadowOf(activity).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        addMessages()
+        bridge.prepareChannels()
+        WorkManagerTestInitHelper.initializeTestWorkManager(activity)
+        val state = activity.getSharedPreferences(MessageAlertWork.JOB, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val scope = MessageAlertWork.activate(activity, "synthetic")!!
+        MessageAlertWork.schedule(activity, scope, now + 120_000, favoritesSeconds = 30) {}
+        state.edit().putLong("favoritesAttempt", now).commit()
+        assertEquals(30_000L, MessageAlertWork.favoritesDelay(activity, now))
+        assertEquals(1L, MessageAlertWork.favoritesDelay(activity, now + 29_999))
+        assertEquals(0L, MessageAlertWork.favoritesDelay(activity, now + 30_000))
+        state.edit().putLong("defer", now + 75_000).commit()
+        assertEquals(45_000L, MessageAlertWork.favoritesDelay(activity, now + 30_000))
+        assertEquals(Long.MAX_VALUE, MessageAlertWork.favoritesDelay(activity, now + 120_000))
+        assertNull(shadowOf(activity.application).nextStartedService)
+        AlertForegroundService.stop(activity, "test_stop", user = true)
+        assertEquals(Long.MAX_VALUE, MessageAlertWork.favoritesDelay(activity, now + 75_000))
+    }
+
     @Test fun grantedEnableDefersServiceUntilVisibleButRegistersWorkerImmediately() {
         shadowOf(activity).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         addMessages()

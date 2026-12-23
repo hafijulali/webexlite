@@ -175,6 +175,58 @@ void main() {
     notifications.endSession();
     notifications.dispose();
   });
+  test('blocked rooms skip delivery and reject a previously posted click',
+      () async {
+    var blocked = true;
+    final service = MessageNotifications(
+      platform: platform,
+      isRoomBlocked: (id) => blocked && id == roomId,
+    )..bind(api);
+    addTearDown(service.dispose);
+
+    await service.handleEvent(event());
+    expect(api.messageRequests, 0);
+    expect(platform.shown, isEmpty);
+
+    blocked = false;
+    await service.handleEvent(event());
+    expect(platform.shown, hasLength(1));
+    platform.shown.single.onClick?.call();
+    final intent = service.pending!;
+
+    blocked = true;
+    expect(service.pending, isNull);
+    expect(await service.resolveRoom(intent, api), isNull);
+    service.consume(intent);
+    platform.shown.single.onClick?.call();
+    blocked = false;
+    expect(service.pending, isNull);
+  });
+
+  test('a block during message lookup prevents foreground delivery', () async {
+    var blocked = false;
+    final service = MessageNotifications(
+      platform: platform,
+      isRoomBlocked: (id) => blocked && id == roomId,
+    )..bind(api);
+    addTearDown(service.dispose);
+    final request = Completer<Map<String, dynamic>>();
+    api.pendingMessage = request;
+    final delivery = service.handleEvent(event());
+    await Future<void>.delayed(Duration.zero);
+    expect(api.messageRequests, 1);
+
+    blocked = true;
+    request.complete({
+      'id': messageId,
+      'roomId': roomId,
+      'personId': otherId,
+      'text': 'Synthetic message',
+    });
+    await delivery;
+    expect(platform.shown, isEmpty);
+  });
+
   test('startup never requests permission', () async {
     await notifications.initialize();
     expect(platform.permissionRequests, 0);

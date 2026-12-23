@@ -9,12 +9,27 @@ import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
 import '../../core/services/webex_rest_transport.dart';
 import '../../core/services/app_logging.dart';
 import '../../core/services/teams_cache.dart';
+import '../../core/services/automatic_database_recovery.dart';
+import '../../core/services/history_snapshot_pages.dart';
+import '../../init.dart'
+    show
+        currentAccountGeneration,
+        databaseRestoreInProgress,
+        databaseRestoreNeedsRecovery;
 
 class TeamsPage extends StatefulWidget {
-  const TeamsPage({super.key, required this.reader, this.cache});
+  const TeamsPage({
+    super.key,
+    required this.reader,
+    this.cache,
+    this.beforeRequest = afterHistoryFrame,
+    this.visible = true,
+  });
 
   final WebexTeamsReader? reader;
   final TeamsCache? cache;
+  final Future<void> Function() beforeRequest;
+  final bool visible;
 
   @override
   State<TeamsPage> createState() => _TeamsPageState();
@@ -26,11 +41,28 @@ class _TeamsPageState extends State<TeamsPage> {
   Future<void>? _pending;
   CancelToken? _cancel;
   bool _failed = false;
+  bool _startupFinished = false;
+  final _generation = currentAccountGeneration;
+
+  void _startIfVisible() {
+    if (!widget.visible || _startupFinished) return;
+    if (widget.reader == null) {
+      unawaited(widget.beforeRequest());
+    } else {
+      unawaited(_refresh(initial: true));
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    if (widget.reader != null) unawaited(_refresh(initial: true));
+    _startIfVisible();
+  }
+
+  @override
+  void didUpdateWidget(TeamsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible && !oldWidget.visible) _startIfVisible();
   }
 
   @override
@@ -50,6 +82,10 @@ class _TeamsPageState extends State<TeamsPage> {
     bool current() =>
         mounted &&
         !cancel.isCancelled &&
+        _generation == currentAccountGeneration &&
+        !databaseRestoreInProgress.value &&
+        !databaseRestoreNeedsRecovery &&
+        databaseRecovery?.requested != true &&
         identical(widget.reader, reader) &&
         identical(widget.cache?.history, cache?.history);
     setState(() {
@@ -59,14 +95,29 @@ class _TeamsPageState extends State<TeamsPage> {
     try {
       if (!current()) return;
       var refresh = !initial;
-      if (initial && cache != null) {
-        final saved = await cache.read().catchError((Object _) => null);
-        if (!current()) return;
-        if (saved != null) {
+      if (initial) {
+        final head =
+            await cache?.readFirstPage().catchError((Object _) => null);
+        if (!current() || !widget.visible) return;
+        setState(() => _teams = head?.teams ?? const []);
+        await widget.beforeRequest();
+        if (!current() || !widget.visible) return;
+        _startupFinished = true;
+        if (head != null) {
           refresh = true;
           logAppDebug(AppDebugEvent.teamsCache, AppDebugOutcome.hit);
-          setState(() => _teams = saved.teams);
-          if (cache.isFresh(saved.fetchedAt, now: DateTime.now())) return;
+          // The remaining rows support the existing full-list search after
+          // the first cached page has painted.
+          final saved = await cache?.read().catchError((Object _) => null);
+          if (!current()) return;
+          if (saved != null) {
+            setState(() => _teams = saved.teams);
+            if (cache!.isFresh(saved.fetchedAt, now: DateTime.now())) return;
+          }
+        }
+        if (!widget.visible) {
+          _startupFinished = false;
+          return;
         }
       }
       logAppDebug(AppDebugEvent.teamsCache,
@@ -194,7 +245,7 @@ class _TeamsPageState extends State<TeamsPage> {
               teams == null
                   ? null
                   : teams.isEmpty
-                      ? 'You are not a member of any teams.'
+                      ? (busy ? null : 'You are not a member of any teams.')
                       : 'No teams match your search.',
             )
           : ListView.builder(

@@ -14,25 +14,22 @@ import 'screens/search_page/bloc/search_bloc.dart';
 import 'screens/calls_page/bloc/calls_bloc.dart';
 import 'core/services/local_unread.dart';
 import 'core/services/background_sync.dart';
+import 'core/services/automatic_database_recovery.dart';
+import 'core/services/history_snapshot_pages.dart';
 import 'init.dart'
     show
         accountCoordinator,
         accountPreferencesDatabase,
         accountUnreadSnapshots,
         currentAccountGeneration,
+        enableFavoritesAlertPollingAfterPaint,
+        databaseRestoreInProgress,
+        databaseRestoreNeedsRecovery,
         roomsInboxCache,
         settingsDatabase;
 
 class AppShell extends StatelessWidget {
   const AppShell({super.key});
-
-  static Future<void> _afterInboxFrame() {
-    final binding = WidgetsBinding.instance;
-    final painted = Completer<void>();
-    binding.addPostFrameCallback((_) => painted.complete());
-    binding.ensureVisualUpdate();
-    return painted.future;
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -42,8 +39,52 @@ class AppShell extends StatelessWidget {
       return const LoginPage();
     }
 
-    return ChangeNotifierProvider<LocalUnread>(
+    return _AccountWorkspace(
       key: ValueKey((webexApis, currentAccountGeneration)),
+      api: webexApis,
+    );
+  }
+}
+
+class _AccountWorkspace extends StatefulWidget {
+  const _AccountWorkspace({super.key, required this.api});
+
+  final WebexApis api;
+
+  @override
+  State<_AccountWorkspace> createState() => _AccountWorkspaceState();
+}
+
+class _AccountWorkspaceState extends State<_AccountWorkspace> {
+  final _firstPage = Completer<void>();
+  final _generation = currentAccountGeneration;
+
+  void _pagePainted() {
+    if (!mounted ||
+        _generation != currentAccountGeneration ||
+        databaseRestoreInProgress.value ||
+        databaseRestoreNeedsRecovery ||
+        databaseRecovery?.requested == true ||
+        _firstPage.isCompleted) {
+      return;
+    }
+    accountCoordinator?.startActiveConnection(widget.api);
+    _firstPage.complete();
+    enableFavoritesAlertPollingAfterPaint();
+  }
+
+  @override
+  void dispose() {
+    // Release any room load awaiting the gate. Its bloc checks ownership
+    // again when it resumes.
+    if (!_firstPage.isCompleted) _firstPage.complete();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final webexApis = widget.api;
+    return ChangeNotifierProvider<LocalUnread>(
       create: (_) => LocalUnread(
           api: webexApis,
           settings: accountPreferencesDatabase ?? settingsDatabase,
@@ -57,7 +98,8 @@ class AppShell extends StatelessWidget {
               final inbox = roomsInboxCache;
               final rooms = RoomsBloc(
                 webexApis: webexApis,
-                beforeInitialRefresh: _afterInboxFrame,
+                beforeInitialRefresh: afterHistoryFrame,
+                beforeStartupRequest: () => _firstPage.future,
               );
               unawaited(rooms.initialNetworkReady.then((_) {
                 if (!context.mounted ||
@@ -66,7 +108,6 @@ class AppShell extends StatelessWidget {
                   return;
                 }
                 if (inbox != null) unawaited(inbox.afterInboxPaint());
-                accountCoordinator?.startActiveConnection(webexApis);
               }));
               rooms.add(const LoadRooms());
               return rooms;
@@ -83,7 +124,10 @@ class AppShell extends StatelessWidget {
             create: (BuildContext context) => CallsBloc(webexApis: webexApis),
           ),
         ],
-        child: const BackgroundSyncScope(child: HomePage()),
+        child: BackgroundSyncScope(
+          startAfter: _firstPage.future,
+          child: HomePage(onStartupPagePainted: _pagePainted),
+        ),
       ),
     );
   }

@@ -81,6 +81,7 @@ class MessageNotifications extends ChangeNotifier {
       {required this.platform,
       this.onDiagnostic,
       this.preferences,
+      this.isRoomBlocked,
       this.onPermissionGranted,
       DateTime Function()? clock})
       : _clock = clock ?? DateTime.now {
@@ -92,6 +93,7 @@ class MessageNotifications extends ChangeNotifier {
   final NotificationPlatform platform;
   final VoidCallback? onPermissionGranted;
   final ChatNotificationPreferences? preferences;
+  final bool Function(String roomId)? isRoomBlocked;
   final void Function(String message)? onDiagnostic;
   final DateTime Function() _clock;
   static const _timeout = Duration(seconds: 8);
@@ -108,8 +110,17 @@ class MessageNotifications extends ChangeNotifier {
   bool _expired(int? expiresAt) =>
       expiresAt != null && _clock().millisecondsSinceEpoch >= expiresAt;
 
-  NotificationIntent? get pending =>
-      _expired(_pending?._expiresAt) ? null : _pending;
+  NotificationIntent? get pending {
+    final intent = _pending;
+    if (intent == null ||
+        _expired(intent._expiresAt) ||
+        _blocked(intent.roomId)) {
+      return null;
+    }
+    return intent;
+  }
+
+  bool _blocked(String roomId) => isRoomBlocked?.call(roomId) ?? false;
   bool isBoundTo(WebexApis api) => identical(_session?.api, api);
 
   Future<Map<String, dynamic>> _identityFor(_NotificationSession session) =>
@@ -258,7 +269,8 @@ class MessageNotifications extends ChangeNotifier {
       if (target.accountUid != session.accountUid) {
         return target.expiresAt != null;
       }
-      if (target.notificationEpoch == session.notificationEpoch) {
+      if (target.notificationEpoch == session.notificationEpoch &&
+          !_blocked(target.roomId)) {
         latest = target;
       }
       // The matching account is ready: an obsolete login must never navigate.
@@ -302,16 +314,25 @@ class MessageNotifications extends ChangeNotifier {
     bool active() => identical(_session, session);
     if (!active() || session.polling) return;
     session.polling = true;
+    final clock = Stopwatch()..start();
+    recordForegroundAlertWorker('start', 'invoked');
+    var outcome = 'skip';
+    var reason = 'authority_unavailable';
     try {
-      if (await platform.getPermission().timeout(_timeout) !=
-              NotificationPermission.granted ||
-          !active()) {
+      final permission = await platform.getPermission().timeout(_timeout);
+      if (!active()) return;
+      if (permission != NotificationPermission.granted) {
+        reason = 'permission_denied';
         return;
       }
       final response = await session.api.getRooms(max: 100).timeout(_timeout);
       if (!active()) return;
       final rooms = response['items'];
-      if (rooms is! List) return;
+      if (rooms is! List) {
+        outcome = 'failure';
+        reason = 'invalid_response';
+        return;
+      }
       final ordered = rooms.take(100).toList();
       final last = ordered.indexWhere(
           (room) => room is Map && room['id'] == session.lastPolledRoom);
@@ -320,6 +341,8 @@ class MessageNotifications extends ChangeNotifier {
       final own = _resource(me['id'], 'PEOPLE');
       if (!active() || own?.cluster == null) return;
       var requests = 0;
+      var roomOutcome = 'complete';
+      var roomReason = 'scan_complete';
       for (var offset = 0; offset < ordered.length; offset++) {
         if (!active() || requests >= 8) break;
         final rawRoom = ordered[(start + offset) % ordered.length];
@@ -387,25 +410,41 @@ class MessageNotifications extends ChangeNotifier {
           if (session.polledRooms.length > 100) {
             session.polledRooms.remove(session.polledRooms.keys.first);
           }
-        } catch (_) {
+        } catch (error) {
+          if (error is TimeoutException) {
+            roomOutcome = 'timeout';
+            roomReason = 'request_timeout';
+          } else if (roomOutcome != 'timeout') {
+            roomOutcome = 'retry';
+            roomReason = 'room_retry';
+          }
           if (active()) _diagnose('Incoming message REST room check failed');
         }
       }
-    } catch (_) {
       if (active()) {
+        outcome = roomOutcome;
+        reason = roomReason;
+      }
+    } catch (error) {
+      if (active()) {
+        outcome = error is TimeoutException ? 'timeout' : 'failure';
+        reason = error is TimeoutException ? 'request_timeout' : 'scan_failed';
         session.identity = null;
         _diagnose('Incoming message REST reconciliation failed');
       }
     } finally {
       session.polling = false;
+      recordForegroundAlertWorker(outcome, reason, clock);
     }
   }
 
   bool isCurrent(NotificationIntent intent, WebexApis api) =>
       identical(_session, intent._session) &&
       identical(_session?.api, api) &&
+      !_blocked(intent.roomId) &&
       (intent._expiresAt == null ||
-          (identical(_routedColdIntent, intent) && !_expired(intent._expiresAt)));
+          (identical(_routedColdIntent, intent) &&
+              !_expired(intent._expiresAt)));
 
   void consume(NotificationIntent intent) {
     if (identical(_pending, intent)) _pending = null;
@@ -420,7 +459,7 @@ class MessageNotifications extends ChangeNotifier {
       _visibleRooms.values.any((visible) => visible() == roomId);
 
   void _clicked(String roomId, _NotificationSession session, {int? expiresAt}) {
-    if (!identical(_session, session)) return;
+    if (!identical(_session, session) || _blocked(roomId)) return;
     final intent = NotificationIntent._(roomId, session, expiresAt);
     _pending = intent;
     _routedColdIntent = expiresAt == null ? null : intent;
@@ -461,7 +500,9 @@ class MessageNotifications extends ChangeNotifier {
     final eventMessage = _resource(activity['id'], 'MESSAGE');
     final eventRoom = _resource(target['globalId'], 'ROOM') ??
         _resource(target['id'], 'ROOM');
-    if (eventMessage == null || eventRoom == null) return;
+    if (eventMessage == null || eventRoom == null || _blocked(eventRoom.id)) {
+      return;
+    }
     final targetId = _resource(target['id'], 'ROOM');
     if (targetId != null && targetId.uuid != eventRoom.uuid) return;
     final key = '${eventRoom.uuid}/${eventMessage.uuid}';
@@ -518,6 +559,7 @@ class MessageNotifications extends ChangeNotifier {
       final room = await session.api.getRoom(eventRoom.id).timeout(_timeout);
       if (!active() || !_validRoom(room, eventRoom.id)) return;
       final canonicalRoom = _resource(room['id'], 'ROOM')!;
+      if (_blocked(canonicalRoom.id)) return;
       final canonicalMessage = eventMessage.cluster == null
           ? _encode(canonicalRoom.cluster!, 'MESSAGE', eventMessage.uuid)
           : eventMessage.id;
@@ -628,6 +670,9 @@ class MessageNotifications extends ChangeNotifier {
 
     final result = _platformWork.then((_) async {
       if (!identical(_session, session) || (session == null && !test)) {
+        return NotificationDelivery.failed;
+      }
+      if (visibleRoom != null && _blocked(visibleRoom)) {
         return NotificationDelivery.failed;
       }
       if (visibleRoom != null &&

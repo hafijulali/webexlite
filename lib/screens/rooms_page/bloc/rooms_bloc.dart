@@ -1,6 +1,7 @@
 import 'package:webexlite/core/services/app_logging.dart';
 import 'dart:async';
 
+import 'package:webexlite/core/services/automatic_database_recovery.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/webexapis.dart';
@@ -19,25 +20,30 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   final Box<dynamic>? _blocks = blockDatabase;
   final RoomInboxCache? _inbox;
   final Future<void> Function()? beforeInitialRefresh;
+  final Future<void> Function()? beforeStartupRequest;
+  final _initialPaint = Completer<void>();
   final _initialNetwork = Completer<void>();
   final _initialRows = <Future<Room?>>{};
   Future<List<dynamic>?>? _legacyRows;
   int? _fetchedAt;
 
+  Future<void> get initialCachePainted => _initialPaint.future;
   Future<void> get initialNetworkReady => _initialNetwork.future;
-  bool get _canRead =>
-      _active &&
-      !databaseRestoreInProgress.value &&
-      !databaseRestoreNeedsRecovery;
+  bool get _canRead => _active;
 
   Future<Room?> requestVisibleRow(InboxRoomRow row) {
     final pending = row.loadSummary();
-    if (!_initialNetwork.isCompleted) _initialRows.add(pending);
+    if (!_initialPaint.isCompleted) _initialRows.add(pending);
     return pending;
   }
 
-  void _allowNetwork() {
+  void _finishFirstPaint() {
     _initialRows.clear();
+    if (!_initialPaint.isCompleted) _initialPaint.complete();
+  }
+
+  void _allowNetwork() {
+    _finishFirstPaint();
     if (!_initialNetwork.isCompleted) _initialNetwork.complete();
   }
 
@@ -105,7 +111,12 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
   Completer<void>? _refreshCompletion;
   bool _closing = false;
   bool get _active =>
-      !_closing && !isClosed && _generation == currentAccountGeneration;
+      !_closing &&
+      !isClosed &&
+      !databaseRestoreInProgress.value &&
+      !databaseRestoreNeedsRecovery &&
+      databaseRecovery?.requested != true &&
+      _generation == currentAccountGeneration;
 
   Future<void> refresh() {
     if (!_active) return Future<void>.value();
@@ -144,6 +155,7 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
     required this.webexApis,
     this.cacheStrategy = CacheStrategy.short,
     this.beforeInitialRefresh,
+    this.beforeStartupRequest,
     RoomInboxCache? inboxCache,
   })  : _inbox = inboxCache ?? _scopedInbox(),
         super(RoomsInitial()) {
@@ -175,7 +187,10 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
             _validatedRoomIds = null;
             emit(background
                 ? previous.copyWith(isRefreshing: true)
-                : RoomsLoading());
+                : beforeStartupRequest != null && !_initialNetwork.isCompleted
+                    ? RoomsLoaded.fromRows(
+                        rows: const [], hasMore: false, isRefreshing: true)
+                    : RoomsLoading());
           }
 
           try {
@@ -188,6 +203,9 @@ class RoomsBloc extends Bloc<RoomsEvent, RoomsState> {
                 if (!_canRead || emit.isDone) return;
                 await beforeInitialRefresh!();
               }
+              _finishFirstPaint();
+              await beforeStartupRequest?.call();
+              if (!_canRead || emit.isDone) return;
               _allowNetwork();
             }
             if (!_canRead || emit.isDone) return;

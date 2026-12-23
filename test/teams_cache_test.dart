@@ -25,9 +25,13 @@ class _Reader implements WebexTeamsReader {
 
 class _MemoryBox extends Fake implements Box<dynamic> {
   final _values = <dynamic, dynamic>{};
+  final reads = <dynamic>[];
   @override
-  dynamic get(dynamic key, {dynamic defaultValue}) =>
-      _values[key] ?? defaultValue;
+  dynamic get(dynamic key, {dynamic defaultValue}) {
+    reads.add(key);
+    return _values[key] ?? defaultValue;
+  }
+
   @override
   Future<void> putAll(Map<dynamic, dynamic> entries) async =>
       _values.addAll(entries);
@@ -87,6 +91,44 @@ void main() {
     expect((await cache.read())?.teams.single, team);
   });
 
+  testWidgets('warm Teams reads only the head before startup paint',
+      (tester) async {
+    final box = _MemoryBox();
+    final cache =
+        TeamsCache(HistoryCache(() async => box, isCurrent: () => true));
+    await cache.write(
+        List.generate(
+            60,
+            (i) => Team((team) => team
+              ..id = 'team-$i'
+              ..name = 'Fixture team $i')),
+        isCurrent: () => true);
+    final reader = _Reader();
+    final watch = Stopwatch()..start();
+    var painted = false;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: TeamsPage(
+                reader: reader,
+                cache: cache,
+                beforeRequest: () async {
+                  await tester.binding.endOfFrame;
+                  expect(find.text('Fixture team 0'), findsOneWidget);
+                  expect(box.reads, ['teams.head.v1']);
+                  debugPrint(
+                      'PROFILE teams cached=true paint=${watch.elapsedMicroseconds}us '
+                      'reads=1 rows=${TeamsCache.firstPageSize}');
+                  painted = true;
+                }))));
+    await tester.pumpAndSettle();
+    expect(painted, isTrue);
+    expect(box.reads, ['teams.head.v1', 'teams.snapshot.v1']);
+    expect(reader.responses, isEmpty);
+    await tester.enterText(find.byType(TextField), 'team 59');
+    await tester.pump();
+    expect(find.text('Fixture team 59'), findsOneWidget);
+  });
+
   testWidgets(
       'old Teams load offline and only explicit refresh replaces the snapshot',
       (tester) async {
@@ -105,7 +147,7 @@ void main() {
     final reader = _Reader();
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(body: TeamsPage(reader: reader, cache: cache))));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(reader.responses, isEmpty);
     expect(find.text('Engineering'), findsOneWidget);
     await tester.tap(find.byTooltip('Refresh teams'));

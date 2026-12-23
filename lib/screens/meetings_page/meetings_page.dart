@@ -16,10 +16,12 @@ import 'meeting_info_page/meeting_info_page.dart';
 class MeetingsPage extends StatefulWidget {
   final VoidCallback onGoToFirstPage;
   final bool visible;
+  final Future<void> Function() beforeRequest;
   const MeetingsPage({
     super.key,
     required this.onGoToFirstPage,
     this.visible = true,
+    this.beforeRequest = afterHistoryFrame,
   });
 
   @override
@@ -53,8 +55,8 @@ class _MeetingsPageState extends State<MeetingsPage> {
   void _updateVisibility() {
     _bloc.setVisible(widget.visible);
     if (widget.visible) {
-      _bloc.add(const LoadMeetings(
-          onlyWhileVisible: true, beforeRequest: afterHistoryFrame));
+      _bloc.add(LoadMeetings(
+          onlyWhileVisible: true, beforeRequest: widget.beforeRequest));
     }
   }
 

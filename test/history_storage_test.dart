@@ -23,6 +23,57 @@ void main() {
     await temporary.delete(recursive: true);
   });
 
+  test('failed inbox open can be retried and concurrent callers join',
+      () async {
+    final file = File('${temporary.path}/rooms_inbox.hive');
+    await file.writeAsBytes([1, 2, 3, 4, 5]);
+    final storage = HistoryStorage(temporary.path);
+    await expectLater(
+        storage.open('rooms_inbox'), throwsA(isA<HistoryProjectionRejected>()));
+    await file.delete();
+    final opened = await Future.wait([
+      storage.open('rooms_inbox'),
+      storage.open('rooms_inbox'),
+    ]);
+    expect(opened.first, same(opened.last));
+    await opened.first.close();
+    final reopened = await storage.open('rooms_inbox');
+    expect(reopened.isOpen, isTrue);
+    expect(reopened, isNot(same(opened.first)));
+  });
+
+  test('cache reads join, clear failures and discard old account results',
+      () async {
+    final box = await Hive.openBox<dynamic>('read_fixture');
+    await box.put('head', [1, 2, 3]);
+    var current = true;
+    var attempts = 0;
+    var opening = Completer<Box<dynamic>>();
+    final cache = HistoryCache(() {
+      attempts++;
+      return opening.future;
+    }, isCurrent: () => current);
+    final first = cache.read('head');
+    final second = cache.read('head');
+    final failures = Future.wait([
+      expectLater(first, throwsStateError),
+      expectLater(second, throwsStateError),
+    ]);
+    opening.completeError(StateError('temporary failure'));
+    await failures;
+    expect(attempts, 1);
+
+    opening = Completer<Box<dynamic>>();
+    final retry = cache.read('head');
+    final joinedRetry = cache.read('head');
+    current = false;
+    opening.complete(box);
+    expect(await Future.wait([retry, joinedRetry]), [null, null]);
+    expect(attempts, 2);
+    final newCache = HistoryCache(() async => box, isCurrent: () => true);
+    expect(await newCache.read('head'), [1, 2, 3]);
+  });
+
   test('startup chat clear masks one account’s downloads and preserves data',
       () async {
     const account = '11111111-1111-4111-8111-111111111111';

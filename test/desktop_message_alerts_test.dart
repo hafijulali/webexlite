@@ -535,7 +535,7 @@ void main() {
         expect(
             calls.map((call) => call.method),
             switch (scenario) {
-              'ineligible' => ['remaining', 'start', 'finish'],
+              'ineligible' => ['remaining', 'start', 'activity', 'finish'],
               _ => ['remaining', 'finish'],
             });
         expect(calls.last.arguments, {'result': 'stopped'});

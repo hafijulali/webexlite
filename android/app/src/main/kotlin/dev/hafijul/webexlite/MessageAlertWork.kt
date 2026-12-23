@@ -37,13 +37,40 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = withContext(Dispatchers.Main.immediate) {
         Log.i(LOG_TAG, "worker_entry")
-        return@withContext scan(applicationContext, service = false) { !isStopped }
+        val alerts = scan(applicationContext, service = false) { !isStopped }
+        if (isStopped || alerts != Result.success()) return@withContext alerts
+        if (favoritesDelay(applicationContext) > 0) return@withContext alerts
+        scan(applicationContext, service = false, favorites = true) { !isStopped }
+
     }
 
     companion object {
-        internal suspend fun scan(context: Context, service: Boolean, running: () -> Boolean): Result {
+        internal suspend fun scan(
+            context: Context, service: Boolean, favorites: Boolean = false, running: () -> Boolean
+        ): Result {
+            val activity = NotificationWorkerActivity(
+                context,
+                if (service) "android_service_scan" else "android_workmanager",
+                if (service) "service" else "scheduler"
+            )
+            try {
+                return scanWithActivity(context, service, favorites, running, activity)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                activity.end("skip", "interrupted")
+                throw error
+            } catch (error: Exception) {
+                activity.end("failure", "engine_failed")
+                throw error
+            }
+        }
+
+        private suspend fun scanWithActivity(
+            context: Context, service: Boolean, favorites: Boolean, running: () -> Boolean,
+            activity: NotificationWorkerActivity
+        ): Result {
             val store = store(context)
             if (store.getBoolean("startupSuspended", false) && store.contains("account")) {
+                activity.end("retry", "startup_suspended")
                 Log.i(LOG_TAG, "retry=startup_suspended")
                 return Result.retry()
             }
@@ -53,7 +80,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                 AlertForegroundService.backgroundStopped(context) -> "user_stopped"
                 service != AlertForegroundService.ownsPolling -> "other_owner"
                 scanJob != null -> "scan_busy"
-                scope == null -> "no_scope"
+                scope == null -> if (store.contains("account")) "no_scope" else "account_unavailable"
                 scope == store.getString("rejectedScope", null) -> "lease_rejected"
                 System.currentTimeMillis() >= expiry -> "lease_expired"
                 channelId(context) == null ->
@@ -66,12 +93,22 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                 else -> null
             }
             if (skip != null) {
+                activity.end(if (skip == "scan_busy") "retry" else "skip", skip)
                 Log.i(LOG_TAG, "skip=$skip")
                 if (skip == "scan_busy") return Result.retry()
                 return Result.success()
             }
 
+            if (favorites && (favoritesDelay(context) > 0 || !store.edit()
+                    .putLong("favoritesAttempt", System.currentTimeMillis()).commit())) {
+                activity.end("skip", "poll_interval")
+                return Result.success()
+            }
+            val cursorKey = if (favorites) "favoritesCursor" else "cursor"
+            val sinceKey = if (favorites) "favoritesSince" else "since"
+            val completedKey = if (favorites) "favoritesCompleted" else "lastCompleted"
             val outcome = CompletableDeferred<Boolean>()
+            var activityResult: String? = null
             val engine = FlutterEngine(context, null, false)
             val job = currentCoroutineContext()[Job]
             scanJob = job
@@ -95,10 +132,11 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                     when (call.method) {
                         "start" -> reply.success(if (valid) mapOf(
                             "scope" to scope,
-                            "cursor" to store.getString("cursor", null),
-                            "since" to store.getLong("since", 0),
+                            "favorites" to favorites,
+                            "cursor" to store.getString(cursorKey, null),
+                            "since" to store.getLong(sinceKey, if (favorites) System.currentTimeMillis() else 0),
                             "defer" to store.getLong("defer", 0),
-                            "lastCompleted" to store.getLong("lastCompleted", 0)
+                            "lastCompleted" to store.getLong(completedKey, 0)
                         ) else null)
                         "valid" -> reply.success(valid)
                         "checkpoint" -> {
@@ -107,16 +145,16 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             } else {
                                 val cursor = call.argument<String>("cursor")
                                 val since = call.argument<Number>("since")!!.toLong()
-                                val edit = store.edit().putString("cursor", cursor).putLong("since", since)
-                                if (cursor == null && store.getString("cursor", null) != null &&
-                                    since > store.getLong("since", 0)
-                                ) edit.putLong("lastCompleted", System.currentTimeMillis())
+                                val edit = store.edit().putString(cursorKey, cursor).putLong(sinceKey, since)
+                                if (cursor == null && store.getString(cursorKey, null) != null &&
+                                    since > store.getLong(sinceKey, 0)
+                                ) edit.putLong(completedKey, System.currentTimeMillis())
                                 reply.success(edit.commit())
                             }
                         }
                         "defer" -> {
                             reply.success(valid && store.edit()
-                                .putLong("defer", (call.arguments as Number).toLong()).commit())
+                                .putLong("defer", maxOf(deferUntil(context), (call.arguments as Number).toLong())).commit())
                         }
                         "post" -> {
                             val fields = call.arguments<Map<String, String>>()!!
@@ -141,6 +179,11 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                 if (service) AlertForegroundService.stop(context, record.substringAfter('='))
                             }
                         }
+                        "activity" -> {
+                            val record = call.arguments as? String
+                            if (record in NotificationWorkerActivity.scanResults) activityResult = record
+                            reply.success(null)
+                        }
                         "finish" -> {
                             reply.success(null)
                             outcome.complete(call.arguments == true)
@@ -153,7 +196,14 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                     DartExecutor.DartEntrypoint(bundle, "messageAlertWorker")
                 )
                 val completed = withTimeoutOrNull(150_000) { outcome.await() }
-                return if (completed == true && !store.getBoolean("startupSuspended", false)) {
+                val suspended = store.getBoolean("startupSuspended", false)
+                val record = when {
+                    suspended -> "retry:startup_suspended"
+                    completed == null -> "timeout:worker_timeout"
+                    else -> activityResult ?: if (completed) "complete:worker_result" else "retry:worker_result"
+                }
+                activity.end(record.substringBefore(':'), record.substringAfter(':'))
+                return if (completed == true && !suspended) {
                     Result.success()
                 } else {
                     val reason = when {
@@ -192,6 +242,23 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             return scope.takeIf { cardGate(context, it) == null }
         }
         internal fun deferUntil(context: Context): Long = store(context).getLong("defer", 0)
+
+        internal fun favoritesDelay(context: Context, now: Long = System.currentTimeMillis()): Long {
+            val state = store(context)
+            val seconds = state.getInt("favoritesSeconds", 0)
+            if (seconds <= 0 || foreground || AlertForegroundService.backgroundStopped(context) ||
+                pollingScope(context) == null ||
+                state.getLong("expiry", 0) <= now) return Long.MAX_VALUE
+            return maxOf(
+                state.getLong("favoritesAttempt", 0) + seconds * 1000L,
+                deferUntil(context)
+            ) - now
+        }
+
+        private fun clearFavorites(edit: android.content.SharedPreferences.Editor) = edit
+            .remove("favoritesSeconds").remove("favoritesSince").remove("favoritesCursor")
+            .remove("favoritesAttempt").remove("favoritesCompleted")
+
 
         private var pendingScope: String? = null
         private var invalidateActiveRun: (() -> Unit)? = null
@@ -306,9 +373,9 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
         fun invalidate(context: Context) {
             pendingScope = null
             invalidateActiveRun?.invoke()
-            store(context).edit().remove("startupSuspended").remove("scope").remove("expiry")
-                .remove("account").remove("cursor").remove("since").remove("defer").remove("rejectedScope")
-                .remove("lastCompleted").commit()
+            clearFavorites(store(context).edit()).remove("startupSuspended").remove("scope")
+                .remove("expiry").remove("account").remove("cursor").remove("since")
+                .remove("defer").remove("rejectedScope").remove("lastCompleted").commit()
             if (!pollingRegistered(context)) {
                 runCatching { WorkManager.getInstance(context).cancelUniqueWork(JOB) }
             }
@@ -353,6 +420,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             if (accountKey != previous) {
                 cancelPosted(context)
                 if (!AlertForegroundService.ownsPolling) BackgroundWorkerNotification.hide(context)
+                clearFavorites(edit)
                 edit.putString("account", accountKey).putLong("since", System.currentTimeMillis())
                     .remove("cursor").remove("defer").remove("lastCompleted")
             }
@@ -365,6 +433,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             scope: String,
             expiry: Long,
             operation: () -> androidx.work.Operation = { enqueue(WorkManager.getInstance(context)) },
+            favoritesSeconds: Int? = null,
             report: (Map<String, String>) -> Unit
         ) {
             val store = store(context)
@@ -380,13 +449,28 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                 return
             }
             pendingScope = null
-            if (!store.edit().remove("startupSuspended").putString("scope", scope)
-                    .putLong("expiry", expiry).commit()
-            ) {
+            val edit = store.edit().remove("startupSuspended").putString("scope", scope)
+                .putLong("expiry", expiry)
+            if (favoritesSeconds != null) {
+                if (favoritesSeconds in setOf(30, 60, 300, 900, 1800, 3600, 7200, 14400, 28800)) {
+                    edit.putInt("favoritesSeconds", favoritesSeconds)
+                    if (!store.contains("favoritesSince")) {
+                        val now = System.currentTimeMillis()
+                        edit.putLong("favoritesSince", now).putLong("favoritesAttempt", now)
+                    }
+                } else {
+                    edit.putInt("favoritesSeconds", 0)
+                }
+            }
+            if (!edit.commit()) {
                 result("state_write_failed", "not_scheduled")
                 return
             }
 
+            if (AlertForegroundService.backgroundStopped(context)) {
+                result("user_stopped", "not_scheduled")
+                return
+            }
             serviceGate(context)?.let {
                 result(it, it)
                 return
@@ -433,7 +517,9 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                         "schedule" -> {
                             val scope = call.argument<String>("scope")!!
                             val expiry = call.argument<Number>("expiry")!!.toLong()
-                            schedule(activity, scope, expiry) { reply.success(it) }
+                            schedule(activity, scope, expiry,
+                                favoritesSeconds = call.argument<Int>("favoriteSeconds")
+                            ) { reply.success(it) }
                         }
                         "pause", "disable" -> {
                             if (call.method == "pause" && call.arguments == true) {
@@ -445,6 +531,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                             val edit = store.edit().remove("scope").remove("expiry").remove("rejectedScope")
                             if (call.method == "disable") {
                                 activity.notificationEnable.cancelLaunch()
+                                clearFavorites(edit)
                                 AlertForegroundService.stop(activity, "alerts_disabled")
                                 edit.remove("startupSuspended").remove("account").remove("cursor").remove("since")
                                     .remove("defer").remove("lastCompleted")
@@ -455,6 +542,18 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                                 if (!AlertForegroundService.ownsPolling) BackgroundWorkerNotification.hide(activity)
                             }
                             reply.success(edit.commit())
+                        }
+                        "favoritesBackoff" -> {
+                            val accountKey = call.argument<String>("account")
+                            if (accountKey == null || accountKey != account(context = activity)) {
+                                reply.success(0L)
+                            } else {
+                                val until = call.argument<Number>("until")?.toLong()
+                                if (until != null && until > deferUntil(activity)) {
+                                    store.edit().putLong("defer", until).commit()
+                                }
+                                reply.success(deferUntil(activity))
+                            }
                         }
                         "reserve" -> {
                             val key = deliveryKey(call.arguments as String)

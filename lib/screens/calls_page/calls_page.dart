@@ -13,10 +13,12 @@ import 'bloc/calls_state.dart';
 class CallsPage extends StatefulWidget {
   final VoidCallback onGoToFirstPage;
   final bool visible;
+  final Future<void> Function() beforeRequest;
   const CallsPage({
     super.key,
     required this.onGoToFirstPage,
     this.visible = true,
+    this.beforeRequest = afterHistoryFrame,
   });
 
   @override
@@ -44,8 +46,8 @@ class _CallsPageState extends State<CallsPage> {
   void _updateVisibility() {
     _bloc.setVisible(widget.visible);
     if (widget.visible) {
-      _bloc.add(const LoadCalls(
-          onlyWhileVisible: true, beforeRequest: afterHistoryFrame));
+      _bloc.add(LoadCalls(
+          onlyWhileVisible: true, beforeRequest: widget.beforeRequest));
     }
   }
 

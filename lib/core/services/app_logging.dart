@@ -1,20 +1,33 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show FileSystemException;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:packer/logging/file_logger.dart';
 
-FileLogger? _appLogger;
+import 'app_file_logger.dart';
+
+AppFileLogger? _appLogger;
 bool Function()? _debugEnabled;
 final _lastAndroidNotificationLog = <String, String>{};
 
 Future<FileLogger> createAppLogger(
     {required bool Function() debugEnabled}) async {
-  final logger = FileLogger(debugEnabled: debugEnabled);
+  final logger = AppFileLogger(debugEnabled: debugEnabled);
   await logger.log('Application logging ready', source: 'Logging');
   _appLogger = logger;
   _debugEnabled = debugEnabled;
   _lastAndroidNotificationLog.clear();
   return logger;
 }
+
+void recordForegroundAlertWorker(
+  String outcome,
+  String reason, [
+  Stopwatch? clock,
+]) =>
+    _appLogger?.recordForeground(outcome, reason, clock);
 
 enum AppDebugEvent {
   startupStorage,
@@ -75,6 +88,44 @@ void logAppDebug(AppDebugEvent event, AppDebugOutcome outcome,
       .debug('${event.name} outcome=${outcome.name}$elapsed$status',
           source: 'WebexLite')
       .catchError((Object _) {}));
+}
+
+// Packer's native writer appends. Bound only the additional response records.
+const _responseLineBytes = 2048;
+const _responseFileBytes = 2 * 1024 * 1024;
+final _responseBudgets = Expando<({Stopwatch interval, int attempts})>();
+
+bool logAppDebugMessageResponse(String? Function() buildLine) {
+  final logger = _appLogger;
+  if (logger == null || !appDebugLoggingEnabled) return false;
+
+  final budget = _responseBudgets[logger];
+  if (budget != null &&
+      (budget.attempts >= 32 || budget.interval.elapsedMilliseconds < 1000)) {
+    return false;
+  }
+  _responseBudgets[logger] = (
+    interval: Stopwatch()..start(),
+    attempts: (budget?.attempts ?? 0) + 1,
+  );
+  try {
+    if (!kIsWeb &&
+        logger.activeLogBytes + _responseLineBytes > _responseFileBytes) {
+      return false;
+    }
+  } on FileSystemException {
+    return false;
+  }
+
+  final line = buildLine();
+  // Include room for the existing printer's timestamp, level and source.
+  if (line == null ||
+      utf8.encode(line).length + 64 > _responseLineBytes ||
+      !appDebugLoggingEnabled) {
+    return false;
+  }
+  unawaited(logger.debug(line, source: 'WebexLite').catchError((Object _) {}));
+  return true;
 }
 
 const _notificationCodes = {

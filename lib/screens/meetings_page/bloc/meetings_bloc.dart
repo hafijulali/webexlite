@@ -1,6 +1,7 @@
 import '../../../core/services/history_snapshot_pages.dart';
 import 'dart:async';
 
+import 'package:webexlite/core/services/automatic_database_recovery.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce/hive.dart';
@@ -53,6 +54,7 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
       !isClosed &&
       !databaseRestoreInProgress.value &&
       !databaseRestoreNeedsRecovery &&
+      databaseRecovery?.requested != true &&
       _accountGeneration == currentAccountGeneration &&
       identical(_eagerMeetings, meetingsDatabase) &&
       identical(_publishedApi, activeWebexApi.value) &&
@@ -220,13 +222,17 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             }
             if (previous != null && !stale && !event.forceRefresh) {
               if (!identical(previous, state)) emit(previous);
+              await event.beforeRequest?.call();
               return;
             }
             // A fresh local read does not supersede active pagination.
             generation = ++_generation;
             emit(previous?.copyWith(
                     isRefreshing: true, isLoadingMore: false, isStale: stale) ??
-                MeetingsLoading());
+                (event.beforeRequest != null
+                    ? const MeetingsLoaded(
+                        meetings: [], hasMore: false, isRefreshing: true)
+                    : MeetingsLoading()));
             // The API defaults to one meetingSeries entry per recurring series and
             // a range starting now. Calendar views need occurrences, including
             // earlier today, rather than only each series' next future occurrence.

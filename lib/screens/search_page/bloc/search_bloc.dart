@@ -21,6 +21,7 @@ import 'search_state.dart';
 class SearchBloc extends Bloc<SearchEvent, SearchState> {
   final WebexApis webexApis;
   final Box<dynamic>? _search = searchDatabase;
+  StreamSubscription<BoxEvent>? _blocks;
   final _roomsStore = roomsStore;
   final _inbox = roomsInboxCache;
   final _preferences = accountPreferencesDatabase;
@@ -96,6 +97,21 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   }
 
   SearchBloc({required this.webexApis}) : super(SearchInitial()) {
+    on<_BlockedRoomsChanged>((event, emit) {
+      final session = _session;
+      final current = state;
+      if (_active && session != null && current is SearchLoaded) {
+        _publish(session, emit,
+            refreshing: current.isRefreshing,
+            loadingMore: current.isLoadingMore);
+      }
+    });
+    final blockStore = blockDatabase;
+    if (blockStore != null && blockStore.isOpen) {
+      _blocks = blockStore.watch().listen((_) {
+        if (_active) add(const _BlockedRoomsChanged());
+      });
+    }
     databaseRestoreInProgress.addListener(_invalidateForRestore);
     on<PerformSearch>((event, emit) async {
       if (!_active) return;
@@ -343,15 +359,23 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
 
   void _publish(SearchSession session, Emitter<SearchState> emit,
       {bool refreshing = false, bool loadingMore = false}) {
+    final results = session.results.where((result) {
+      final roomId = switch (result.type) {
+        'room' => result.data['id'],
+        'message' => result.data['roomId'],
+        _ => null,
+      };
+      return roomId is! String || !isRoomBlocked(roomId);
+    }).take(_limit + 1).toList();
     emit(SearchLoaded(
         query: session.query,
-        results: session.results.take(_limit).toList(),
+        results: results.take(_limit).toList(),
         recentSearches: _recentSearches(),
         incomplete: session.incomplete,
         isRefreshing: refreshing,
         isLoadingMore: loadingMore,
         hasMore: session.hasMore,
-        hasLocalOverflow: session.results.length > _limit,
+        hasLocalOverflow: results.length > _limit,
         hasWebexResults: session.hasWebexResults));
   }
 
@@ -418,8 +442,13 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
     _cancelLocal();
     _session?.cancel();
     databaseRestoreInProgress.removeListener(_invalidateForRestore);
+    unawaited(_blocks?.cancel());
     return super.close();
   }
+}
+
+class _BlockedRoomsChanged extends SearchEvent {
+  const _BlockedRoomsChanged();
 }
 
 class _LocalSearch {

@@ -75,6 +75,7 @@ Future<void> runAppleMessageAlertWorker() async {
       authority: authority,
       timeLimit: remaining,
       scanBudget: remaining,
+      activity: (result) => _worker.invokeMethod<void>('activity', result),
     );
   } finally {
     _worker.setMethodCallHandler(null);

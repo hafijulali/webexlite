@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:packer/logging/file_logger.dart';
-import 'package:packer/widgets/log_view.dart';
+
+import 'selectable_log_view.dart';
 
 class LogViewerPage extends StatelessWidget {
   final FileLogger fileLogger;
@@ -9,6 +10,6 @@ class LogViewerPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return PackerLogView(fileLogger: fileLogger);
+    return SelectableLogView(fileLogger: fileLogger);
   }
 }

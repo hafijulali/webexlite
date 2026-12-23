@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:provider/provider.dart';
+import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
@@ -13,6 +15,8 @@ import 'package:webexlite/app_shell.dart';
 import 'package:webexlite/core/services/background_sync.dart';
 import 'package:webexlite/core/services/chat_sections.dart';
 import 'package:webexlite/core/services/local_unread.dart';
+import 'package:webexlite/core/services/important_updates_interval.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_event.dart';
@@ -132,11 +136,12 @@ class _InboxCache extends Fake implements Box<dynamic> {
 void main() {
   group('App shell startup', _appShellTests);
   group('Background sync', _backgroundSyncTests);
+  group('Favorites cadence', _favoritesCadenceTests);
 }
 
 void _appShellTests() {
   for (final (cachedRows, label) in [
-    (null, 'the loading indicator'),
+    (null, 'No favorites yet'),
     (<Map<String, dynamic>>[], 'No favorites yet'),
     ([unreadRoom(1, title: 'Cached inbox row').toJson()], 'Cached inbox row'),
   ]) {
@@ -165,11 +170,7 @@ void _appShellTests() {
         await api.events.close();
       });
 
-      final target = cachedRows == null
-          ? find.descendant(
-              of: find.byType(RoomsPage),
-              matching: find.byType(CircularProgressIndicator))
-          : find.text(label);
+      final target = find.text(label);
       void observePaint(Duration _) {
         if (!watching) return;
         if (target.evaluate().length == 1) {
@@ -692,4 +693,169 @@ void _backgroundSyncTests() {
     expect(api.requests, greaterThan(0));
     sync!.dispose();
   });
+}
+
+class _FavoriteBox extends Fake implements Box<dynamic> {
+  _FavoriteBox(this.data);
+
+  final Map<String, dynamic> data;
+  @override
+  bool get isOpen => true;
+  @override
+  Iterable<String> get keys => data.keys;
+  @override
+  Iterable<dynamic> get values => data.values;
+  @override
+  bool containsKey(dynamic key) => data.containsKey(key);
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) => data[key] ?? defaultValue;
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => const Stream.empty();
+}
+
+class _FavoriteApi extends _Api implements WebexSearchReader {
+  @override
+  Token? token;
+  final favorites = <String>[];
+  Completer<WebexSearchPage>? hold;
+  bool offline = false;
+  bool throttle = false;
+
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken}) async {
+    expectSync(resource, 'messages');
+    favorites.add(roomId!);
+    final request = RequestOptions(path: '/v1/messages');
+    if (offline) {
+      throw DioException.connectionError(
+          requestOptions: request, reason: 'synthetic offline');
+    }
+    if (throttle) {
+      throw DioException.badResponse(
+          statusCode: 429,
+          requestOptions: request,
+          response: Response(
+              requestOptions: request,
+              statusCode: 429,
+              headers: Headers.fromMap({
+                'retry-after': ['75']
+              })));
+    }
+    if (hold != null) return hold!.future;
+    return (rows: <Map<String, dynamic>>[], next: null);
+  }
+}
+
+void _favoritesCadenceTests() {
+  for (final seconds in importantUpdatesIntervals.keys) {
+    testWidgets(
+        'only unblocked Favorites at the ${seconds}s target after paint',
+        (tester) async {
+      final original = (
+        app.activeWebexApi.value,
+        app.favoritesDatabase,
+        app.blockDatabase,
+        app.accountPreferencesDatabase,
+        app.currentAccountGeneration
+      );
+      final api = _FavoriteApi();
+      final now = tester.binding.clock.now;
+      api.token = Token(
+          accessToken: 'synthetic',
+          refreshToken: '',
+          expiresIn: now().add(const Duration(days: 3)));
+      app.activeWebexApi.value = api;
+      final eligible = [
+        'allowed',
+        if (seconds == 300)
+          for (var i = 2; i <= 21; i++) 'allowed-$i',
+      ];
+      app.favoritesDatabase = _FavoriteBox({
+        for (final id in eligible) id: null,
+        'blocked': null,
+      });
+      app.blockDatabase = _FavoriteBox({'blocked': true});
+      app.accountPreferencesDatabase =
+          _FavoriteBox({importantUpdatesIntervalKey: seconds});
+      final unread = LocalUnread(api: api);
+      final rooms = RoomsBloc(webexApis: api);
+      final painted = Completer<void>();
+      final sync = BackgroundSync(
+          api: api,
+          rooms: rooms,
+          unread: unread,
+          clock: now,
+          startAfter: painted.future,
+          reconciliationPeriod: const Duration(days: 1));
+      try {
+        await tester.pump(Duration(seconds: seconds));
+        expect(api.favorites, isEmpty);
+        painted.complete();
+        await tester.pump();
+        await unread.observeRoomActivity([]);
+        await tester.pump(Duration(seconds: seconds - 1));
+        expect(api.favorites, isEmpty);
+        await tester.pump(const Duration(seconds: 1));
+        expect(api.favorites, eligible);
+        if (seconds == 300) {
+          await tester.pump(const Duration(seconds: 300));
+          expect(api.favorites, [...eligible, ...eligible]);
+        }
+
+        if (seconds == 30) {
+          api.hold = Completer<WebexSearchPage>();
+          await tester.pump(const Duration(seconds: 30));
+          await tester.pump(const Duration(seconds: 90));
+          expect(api.favorites, ['allowed', 'allowed']);
+          (app.blockDatabase as _FavoriteBox).data['allowed'] = true;
+          api.hold!.complete((rows: <Map<String, dynamic>>[], next: null));
+          api.hold = null;
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 30));
+          expect(api.favorites, hasLength(2));
+          (app.blockDatabase as _FavoriteBox).data.remove('allowed');
+          api.offline = true;
+          await tester.pump(const Duration(seconds: 30));
+          expect(api.favorites, hasLength(3));
+          api.offline = false;
+          api.throttle = true;
+          await tester.pump(const Duration(seconds: 30));
+          expect(api.favorites, hasLength(4));
+          api.throttle = false;
+          await tester.pump(const Duration(seconds: 60));
+          expect(api.favorites, hasLength(4));
+          await tester.pump(const Duration(seconds: 30));
+          expect(api.favorites, hasLength(5));
+        }
+        sync.pauseFavorites();
+        await tester.pump(Duration(seconds: seconds));
+        final beforeResume = api.favorites.length;
+        sync.resume();
+        await tester.pump(Duration.zero);
+        expect(api.favorites, hasLength(beforeResume + eligible.length));
+        api.token = null;
+        await tester.pump(Duration(seconds: seconds));
+        expect(api.favorites, hasLength(beforeResume + eligible.length));
+        app.currentAccountGeneration++;
+        await tester.pump(Duration(seconds: seconds));
+        expect(api.favorites, hasLength(beforeResume + eligible.length));
+      } finally {
+        sync.dispose();
+        unread.dispose();
+        addTearDown(() async {
+          await rooms.close();
+          await api.events.close();
+        });
+        app.activeWebexApi.value = original.$1;
+        app.favoritesDatabase = original.$2;
+        app.blockDatabase = original.$3;
+        app.accountPreferencesDatabase = original.$4;
+        app.currentAccountGeneration = original.$5;
+      }
+    });
+  }
 }

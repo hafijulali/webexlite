@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/android_message_alerts_native.dart';
 import 'package:webexlite/core/services/notification_tap_payload.dart';
+import 'package:webexlite/init.dart' show messageAlertPolicy;
 
 const _channel = MethodChannel('webexlite/message_alert_work');
 const _leaseKey = 'webexlite.android.message-alert.access.v1';
@@ -93,7 +94,7 @@ void main() {
         'start' => start,
         'checkpoint' || 'defer' || 'valid' => true,
         'post' => 'posted',
-        'finish' || 'diagnostic' => null,
+        'finish' || 'diagnostic' || 'activity' => null,
         _ => throw StateError('Unexpected worker call'),
       };
     });
@@ -102,6 +103,70 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(_channel, null);
     publish(null);
+  });
+
+  test(
+      'Favorites use the generated Messages endpoint without discovering rooms',
+      () async {
+    start!['favorites'] = true;
+    final muted = _id('ROOM', '9833aa52-e818-4a47-90d9-afcba058b319');
+    lease['favoriteIds'] = [room, muted, room];
+    publish(jsonEncode(lease));
+    final http = _SyntheticHttp((request) => _page([
+          {
+            'id': _id('MESSAGE', _messageUuid),
+            'roomId': request.uri.queryParameters['roomId']!,
+            'roomType': 'group',
+            'personId': _id('PEOPLE', '12345678-1234-1234-1234-123456789abd'),
+            'created': lower.add(const Duration(minutes: 1)).toIso8601String(),
+          },
+        ]));
+    await runMessageAlertWorker(adapter: http);
+    expect(
+        http.requests.map((r) => r.uri.path), ['/v1/messages', '/v1/messages']);
+    expect(http.requests.map((r) => r.uri.queryParameters['roomId']),
+        [room, muted]);
+    expect(calls.where((call) => call.method == 'post'), hasLength(1));
+  });
+
+  test('Favorites honor worker deferral and expired leases without API calls',
+      () async {
+    start!['favorites'] = true;
+    lease['favoriteIds'] = [room];
+    final http = _SyntheticHttp((_) => _page([]));
+    start!['defer'] =
+        DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch;
+    await runMessageAlertWorker(adapter: http);
+    expect(http.requests, isEmpty);
+    start!['defer'] = 0;
+    lease['expiry'] = DateTime.now()
+        .subtract(const Duration(seconds: 1))
+        .millisecondsSinceEpoch;
+    publish(jsonEncode(lease));
+    await runMessageAlertWorker(adapter: http);
+    expect(http.requests, isEmpty);
+  });
+
+  test('Favorites 429 stops the batch and retains a long server delay',
+      () async {
+    start!['favorites'] = true;
+    lease['favoriteIds'] = [
+      room,
+      _id('ROOM', '9833aa52-e818-4a47-90d9-afcba058b319'),
+    ];
+    publish(jsonEncode(lease));
+    final before = DateTime.now().millisecondsSinceEpoch;
+    final http =
+        _SyntheticHttp((_) => ResponseBody.fromString('{}', 429, headers: {
+              Headers.contentTypeHeader: [Headers.jsonContentType],
+              'retry-after': ['900000']
+            }));
+    await runMessageAlertWorker(adapter: http);
+    expect(http.requests, hasLength(1));
+    final deferred =
+        calls.singleWhere((c) => c.method == 'defer').arguments as int;
+    expect(deferred, greaterThanOrEqualTo(before + 900000000));
+    expect(calls.where((call) => call.method == 'post'), isEmpty);
   });
 
   test('generated Rooms and Messages requests produce a stable routed alert',
@@ -156,8 +221,31 @@ void main() {
       matches(r'^api_result endpoint=messages status=200 duration_ms=[0-9]+$'),
       'scan=completed',
     ]);
+    expect(calls.singleWhere((call) => call.method == 'activity').arguments,
+        'complete:scan_complete');
     expect(calls.last.method, 'finish');
     expect(http.closed, isTrue);
+  });
+
+  test(
+      'a blocked room overrides the worker policy without altering preferences',
+      () async {
+    final preferences = <String, Object>{
+      'enabled': true,
+      'rooms': <String, bool>{room: true, 'other-room': false},
+    };
+    lease['preferences'] = messageAlertPolicy(preferences, [room]);
+    publish(jsonEncode(lease));
+    final http = _SyntheticHttp((_) => _page([
+          {'id': room, 'title': 'Synthetic room', 'type': 'group'},
+        ]));
+
+    await runMessageAlertWorker(adapter: http);
+
+    expect(http.requests.map((request) => request.uri.path), ['/v1/rooms']);
+    expect(calls.any((call) => call.method == 'post'), isFalse);
+    expect(preferences['rooms'], {room: true, 'other-room': false});
+    expect(messageAlertPolicy(preferences, const []), preferences);
   });
 
   test('a refused checkpoint after a request reports an incomplete scan',
@@ -256,10 +344,27 @@ void main() {
           contains(matches(
             '^api_result endpoint=rooms status=$status duration_ms=[0-9]+\$',
           )));
+      expect(calls.singleWhere((call) => call.method == 'activity').arguments,
+          status == 503 ? 'retry:rate_limited' : 'skip:authorization_rejected');
       expect(calls.last.method, 'finish');
       expect(http.closed, isTrue);
     });
   }
+
+  test('a request timeout records a terminal timeout and preserves retry',
+      () async {
+    final http = _SyntheticHttp((request) => throw DioException(
+          requestOptions: request,
+          type: DioExceptionType.receiveTimeout,
+          message: 'synthetic-private-error',
+        ));
+    await runMessageAlertWorker(adapter: http);
+    expect(calls.singleWhere((call) => call.method == 'activity').arguments,
+        'timeout:request_timeout');
+    expect(calls.last.method, 'finish');
+    expect(calls.last.arguments, isFalse);
+    expect(http.closed, isTrue);
+  });
 
   for (final invalid in [
     'ineligible',
@@ -293,7 +398,16 @@ void main() {
           calls
               .where((call) => call.method != 'diagnostic')
               .map((call) => call.method),
-          ['start', 'finish']);
+          ['start', 'activity', 'finish']);
+      expect(
+          calls.singleWhere((call) => call.method == 'activity').arguments,
+          switch (invalid) {
+            'ineligible' => 'skip:authority_unavailable',
+            'deferred' => 'skip:server_defer',
+            'cadence' => 'skip:poll_interval',
+            'malformed' => 'failure:scan_failed',
+            _ => 'skip:lease_unavailable',
+          });
       expect(
           diagnostics().where((record) => record.toString().startsWith('api_')),
           isEmpty);

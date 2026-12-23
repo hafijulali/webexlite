@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,12 +10,17 @@ import 'package:provider/provider.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/services/chat_notification_preferences.dart';
+import 'package:webexlite/core/services/important_updates_interval.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/messages_page/bloc/messages_bloc.dart';
+import 'package:webexlite/screens/messages_page/messages_page.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_bloc.dart';
 import 'package:webexlite/screens/rooms_page/bloc/rooms_state.dart';
 import 'package:webexlite/screens/rooms_page/rooms_page.dart';
 import 'package:webexlite/screens/settings_page/settings_page.dart';
+import 'package:webexlite/screens/settings_page/settings_choice_tile.dart';
 
+import 'message_notifications_test.dart' as navigation_fixture;
 import 'support/notification_test_fakes.dart' as fixture;
 
 class _SettingsBox extends Fake implements Box<dynamic> {
@@ -33,13 +41,43 @@ class _SettingsBox extends Fake implements Box<dynamic> {
   }
 }
 
+class _IntervalStore extends Fake implements Box<dynamic> {
+  final changes = StreamController<BoxEvent>.broadcast();
+  final saved = <dynamic, dynamic>{};
+
+  @override
+  bool get isOpen => true;
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) =>
+      saved[key] ?? defaultValue;
+  @override
+  Stream<BoxEvent> watch({dynamic key}) => changes.stream;
+  @override
+  Future<void> put(dynamic key, dynamic value) async {
+    saved[key] = value;
+    changes.add(BoxEvent(key, value, false));
+  }
+}
+
+class _OfflineRoomsApi extends fixture.NotificationApi {
+  @override
+  Future<Map<String, dynamic>> getRooms({
+    int max = 10,
+    String sortBy = 'lastactivity',
+    String? search,
+    String? teamId,
+    String? type,
+  }) async =>
+      throw StateError('Offline fixture');
+}
+
 class _LoadedRooms extends RoomsBloc {
-  _LoadedRooms(WebexApis api) : super(webexApis: api) {
+  _LoadedRooms(WebexApis api, {String type = 'group'}) : super(webexApis: api) {
     emit(RoomsLoaded(rooms: [
       Room(
           id: fixture.roomId,
           title: 'Room for alerts',
-          type: 'group',
+          type: type,
           creatorId: fixture.meId,
           created: '')
     ], hasMore: false));
@@ -87,6 +125,52 @@ void main() {
         home: SettingsPage(
             notificationPreferences: prefs, accountId: fixture.meId)));
     await tester.pumpAndSettle();
+  }
+
+  for (final width in [390.0, 1129.0]) {
+    testWidgets('Important Updates Interval at ${width.toInt()}px',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(width, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final previous = app.accountPreferencesDatabase;
+      final store = _IntervalStore();
+      app.accountPreferencesDatabase = store;
+      addTearDown(() async {
+        app.accountPreferencesDatabase = previous;
+        await store.changes.close();
+      });
+      await mountSettings(tester, preferences());
+      final label = find.text('Important Updates Interval');
+      await tester.scrollUntilVisible(label, 80);
+      await tester.pumpAndSettle();
+      final tile =
+          find.ancestor(of: label, matching: find.byType(SettingsChoiceTile));
+      await Scrollable.ensureVisible(tester.element(tile), alignment: 0.6);
+      await tester.pumpAndSettle();
+      final cache = find.text('Cache refresh interval');
+      expect(cache, findsOneWidget);
+      expect(tester.getTopLeft(label).dy,
+          greaterThan(tester.getTopLeft(cache).dy));
+      expect(find.text('Get regular updates from your favorite chats.'),
+          findsOneWidget);
+      final dropdown =
+          find.descendant(of: tile, matching: find.byType(DropdownButton<int>));
+      final control = tester.widget<DropdownButton<int>>(dropdown);
+      expect(control.value, 300);
+      expect(control.items!.map((item) => (item.child as Text).data),
+          importantUpdatesIntervals.values);
+      await tester.tap(find.descendant(
+          of: tile, matching: find.byIcon(Icons.arrow_drop_down)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('30 seconds').hitTestable().last);
+      await tester.pumpAndSettle();
+      expect(store.saved, {importantUpdatesIntervalKey: 30});
+      expect(find.text('30 seconds'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
   }
 
   testWidgets(
@@ -189,10 +273,23 @@ void main() {
   });
 
   Future<void> mountRooms(
-      WidgetTester tester, ChatNotificationPreferences prefs) async {
+      WidgetTester tester, ChatNotificationPreferences prefs,
+      {String type = 'group'}) async {
     app.settingsDatabase = null;
-    final api = fixture.NotificationApi();
-    final bloc = _LoadedRooms(api);
+    final api =
+        type == 'direct' ? _OfflineRoomsApi() : fixture.NotificationApi();
+    api.roomList = {
+      'items': [
+        {
+          'id': fixture.roomId,
+          'title': 'Room for alerts',
+          'type': type,
+          'creatorId': fixture.meId,
+          'created': ''
+        },
+      ],
+    };
+    final bloc = _LoadedRooms(api, type: type);
     addTearDown(bloc.close);
     await tester.pumpWidget(Provider<WebexApis?>.value(
         value: api,
@@ -206,6 +303,100 @@ void main() {
                         onRoomSelected: (_) {}))))));
     await tester.pumpAndSettle();
   }
+
+  for (final type in ['direct', 'group']) {
+    testWidgets('Block confirms $type and unblock restores the Chats row',
+        (tester) async {
+      final blocks = await Hive.openBox<dynamic>('blocks', bytes: Uint8List(0));
+      app.blockDatabase = blocks;
+      addTearDown(() async {
+        app.blockDatabase = null;
+        await blocks.close();
+      });
+
+      await mountRooms(tester, preferences(), type: type);
+      final row = find.byKey(ValueKey('room-${fixture.roomId}'));
+      Future<void> openConfirmation() async {
+        if (type == 'direct') {
+          await tester.longPress(row);
+        } else {
+          await tester.tap(row,
+              kind: PointerDeviceKind.mouse, buttons: kSecondaryMouseButton);
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Block'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+              type == 'direct' ? 'Block this chat?' : 'Block this space?'),
+          findsOneWidget,
+        );
+      }
+
+      await openConfirmation();
+      expect(blocks.containsKey(fixture.roomId), isFalse);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(row, findsOneWidget);
+
+      await openConfirmation();
+      await tester.tap(find.text('Block'));
+      await tester.pumpAndSettle();
+      expect(blocks.containsKey(fixture.roomId), isTrue);
+      expect(row, findsNothing);
+
+      // Restore the entry as Settings → Blocked List does.
+      await blocks.delete(fixture.roomId);
+      await tester.pumpAndSettle();
+      expect(row, findsOneWidget);
+
+      await openConfirmation();
+      final generation = app.currentAccountGeneration;
+      app.currentAccountGeneration++;
+      try {
+        await tester.tap(find.text('Block'));
+        await tester.pumpAndSettle();
+        expect(blocks.containsKey(fixture.roomId), isFalse);
+      } finally {
+        app.currentAccountGeneration = generation;
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+      'an already blocked room cannot show its direct conversation route',
+      (tester) async {
+    final blocks = await Hive.openBox<dynamic>('blocks', bytes: Uint8List(0));
+    await blocks.put(fixture.roomId, '');
+    app.blockDatabase = blocks;
+    addTearDown(() async {
+      app.blockDatabase = null;
+      await blocks.close();
+    });
+    final api = navigation_fixture.NotificationApi();
+    await tester.pumpWidget(Provider<WebexApis>.value(
+      value: api,
+      child: BlocProvider<MessagesBloc>(
+        create: (_) => MessagesBloc(webexApis: api),
+        child: MaterialApp(
+          home: MessagesPage(
+            roomId: fixture.roomId,
+            roomTitle: 'Direct-navigation fixture',
+            roomType: 'direct',
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Direct-navigation fixture'), findsNothing);
+    expect(find.byKey(const ValueKey('message-draft')), findsNothing);
+
+    await blocks.delete(fixture.roomId);
+    await tester.pumpAndSettle();
+    expect(find.text('Direct-navigation fixture'), findsWidgets);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final global in [true, false]) {
     for (final override in [null, !global]) {

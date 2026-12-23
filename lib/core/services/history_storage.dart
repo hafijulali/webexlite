@@ -67,25 +67,37 @@ class HistoryStorage {
     if (!segmentRecords || path == null || _isInboxProjection(name)) {
       return open(name, legacyMetadata: legacyMetadata);
     }
-    return _segmented.putIfAbsent(
-        name,
-        () => openSegmentedHistory(path, name, () async {
-              if (!Hive.isBoxOpen(name) &&
-                  !await Hive.boxExists(name, path: path)) {
-                return null;
-              }
-              databaseRecovery?.checkAccess();
-              return open(name, legacyMetadata: legacyMetadata);
-            }));
+    final existing = _segmented[name];
+    if (existing != null && existing.isOpen) return existing;
+    return _segmented[name] = openSegmentedHistory(path, name, () async {
+      if (!Hive.isBoxOpen(name) && !await Hive.boxExists(name, path: path)) {
+        return null;
+      }
+      return open(name, legacyMetadata: legacyMetadata);
+    });
   }
 
-  Future<BoxBase<dynamic>> open(String name, {bool legacyMetadata = false}) {
+  Future<BoxBase<dynamic>> open(String name,
+      {bool legacyMetadata = false}) async {
     databaseRecovery?.checkAccess();
-    final existing = _opened[name];
-    if (existing != null) return existing;
-    // Keep the failed future as well. Hive may still be closing the backend
-    // asynchronously after initialization fails.
-    return _opened[name] = _open(name, legacyMetadata: legacyMetadata);
+    final pending = _opened[name] ??= _openRetryable(name, legacyMetadata);
+    final box = await pending;
+    databaseRecovery?.checkAccess();
+    if (box.isOpen) return box;
+    if (identical(_opened[name], pending)) _opened.remove(name);
+    return open(name, legacyMetadata: legacyMetadata);
+  }
+
+  Future<BoxBase<dynamic>> _openRetryable(
+      String name, bool legacyMetadata) async {
+    try {
+      final result = await _open(name, legacyMetadata: legacyMetadata);
+      databaseRecovery?.checkAccess();
+      return result;
+    } catch (_) {
+      _opened.remove(name);
+      rethrow;
+    }
   }
 
   /// Run before starting cache writers, under exclusive profile ownership.
@@ -384,6 +396,7 @@ class HistoryCache {
   int _items = 0;
   int _bytes = 0;
   int _revision = 0;
+  final _reads = <(String, int), Future<dynamic>>{};
 
   Future<dynamic> read(String key) async {
     if (!_isCurrent() || _isInvalidated(key)) return null;
@@ -392,14 +405,24 @@ class HistoryCache {
       _hot[key] = hit;
       return hit.value;
     }
-    final revision = _revision;
+    final request = (key, _revision);
+    final pending = _reads[request] ??= _read(key, request.$2);
+    try {
+      final value = await pending;
+      if (!_isCurrent() || _isInvalidated(key)) return null;
+      // A concurrent edit or deletion superseded the joined read.
+      return request.$2 == _revision ? value : read(key);
+    } finally {
+      if (identical(_reads[request], pending)) _reads.remove(request);
+    }
+  }
+
+  Future<dynamic> _read(String key, int revision) async {
     final box = await _open();
     if (!_isCurrent() || box == null) return null;
     final value = await readBoxValue(box, key);
-    if (!_isCurrent() || _isInvalidated(key)) return null;
-    if (_revision != revision) {
-      // A concurrent edit or deletion invalidated this read. Retry from disk.
-      return read(key);
+    if (!_isCurrent() || _isInvalidated(key) || _revision != revision) {
+      return null;
     }
     if (value is List && value.length <= _itemLimit) {
       final bytes = _estimate(value, _byteLimit, 0);

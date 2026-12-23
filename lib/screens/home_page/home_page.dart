@@ -35,7 +35,8 @@ import '../search_page/bloc/search_state.dart';
 import '../teams_page/teams_page.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.notifications});
+  const HomePage({super.key, this.notifications, this.onStartupPagePainted});
+  final VoidCallback? onStartupPagePainted;
   final MessageNotifications? notifications;
 
   @override
@@ -62,20 +63,33 @@ class _HomePageState extends State<HomePage> {
   bool _mobileConversation = false;
   int _selectionGeneration = 0;
   late MessageNotifications _notifications;
+  Listenable? _blockedRooms;
+
+  void _onBlockedRoomsChanged() {
+    final room = _selectedRoom;
+    if (room != null && isRoomBlocked(room.id)) _closeConversation();
+  }
 
   @override
   void initState() {
     super.initState();
     _index = currentPageIndex.clamp(0, _aiIndex);
     _visited.add(_index);
+    if (_index == 0) _observeInboxPaint();
+    if (_index == _aiIndex) _afterPagePaint(_aiIndex);
     _notifications = widget.notifications ?? messageNotifications;
     _notifications.addListener(_notificationClicked);
+    final blocks = blockDatabase;
+    if (blocks != null && blocks.isOpen) {
+      _blockedRooms = blocks.listenable()..addListener(_onBlockedRoomsChanged);
+    }
     _notificationClicked();
   }
 
   @override
   void dispose() {
     _notifications.removeListener(_notificationClicked);
+    _blockedRooms?.removeListener(_onBlockedRoomsChanged);
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -121,6 +135,18 @@ class _HomePageState extends State<HomePage> {
     _openRoom(room);
   }
 
+  void _observeInboxPaint() {
+    if (widget.onStartupPagePainted == null) return;
+    context.read<RoomsBloc>().initialCachePainted.then((_) {
+      if (mounted && _index == 0) widget.onStartupPagePainted?.call();
+    });
+  }
+
+  Future<void> _afterPagePaint(int index) async {
+    await afterHistoryFrame();
+    if (mounted && _index == index) widget.onStartupPagePainted?.call();
+  }
+
   void _navigate(int index) {
     ++_selectionGeneration;
     setState(() {
@@ -128,6 +154,8 @@ class _HomePageState extends State<HomePage> {
       _visited.add(index);
       currentPageIndex = index;
     });
+    if (index == 0) _observeInboxPaint();
+    if (index == _aiIndex) _afterPagePaint(_aiIndex);
   }
 
   void _openWorkspaceRoute(String route) {
@@ -183,6 +211,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _openRoom(Room room, {Message? initialMessage}) {
+    if (isRoomBlocked(room.id)) return;
     ++_selectionGeneration;
     FocusScope.of(context).unfocus();
     setState(() {
@@ -441,7 +470,7 @@ class _HomePageState extends State<HomePage> {
       title = data['roomTitle'] as String? ?? 'Conversation';
       type = data['roomType'] as String? ?? 'group';
     }
-    if (id == null || !current()) return;
+    if (id == null || !current() || isRoomBlocked(id)) return;
     _navigate(0);
     _openRoom(
         Room(id: id, title: title, type: type, creatorId: '', created: ''),
@@ -997,6 +1026,7 @@ class _HomePageState extends State<HomePage> {
                               'Calls',
                               CallsPage(
                                   visible: _index == 1,
+                                  beforeRequest: () => _afterPagePaint(1),
                                   onGoToFirstPage: () => _navigate(0)))
                         else
                           const SizedBox.shrink(),
@@ -1013,6 +1043,7 @@ class _HomePageState extends State<HomePage> {
                               Expanded(
                                   child: MeetingsPage(
                                       visible: _index == 2,
+                                      beforeRequest: () => _afterPagePaint(2),
                                       onGoToFirstPage: () => _navigate(0))),
                             ]),
                           )
@@ -1062,6 +1093,8 @@ class _HomePageState extends State<HomePage> {
     final api = context.watch<WebexApis?>();
     return TeamsPage(
       key: ValueKey((api, currentAccountGeneration)),
+      beforeRequest: () => _afterPagePaint(3),
+      visible: _index == 3,
       cache: teamsHistory == null ? null : TeamsCache(teamsHistory!),
       reader: switch (api) {
         WebexTeamsReader reader => reader,

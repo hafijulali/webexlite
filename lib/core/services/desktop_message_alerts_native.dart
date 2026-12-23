@@ -178,6 +178,7 @@ Future<void> runDesktopMessageAlertWorker({HttpClientAdapter? adapter}) async {
       timeLimit: remaining,
       scanBudget: remaining,
       adapter: adapter,
+      activity: (result) => _worker.invokeMethod<void>('activity', result),
     );
   } finally {
     _worker.setMethodCallHandler(null);

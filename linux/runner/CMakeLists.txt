@@ -33,6 +33,7 @@ if(WEBEXLITE_LINUX_ALERT_QUALIFICATION)
   target_compile_definitions(${BINARY_NAME} PRIVATE
     WEBEXLITE_LINUX_ALERT_QUALIFICATION=1)
   target_sources(${BINARY_NAME} PRIVATE
+    message_alert_activity.cc
     message_alert_foreground.cc
     message_alert_lease.cc
     message_alert_portal.cc

@@ -125,6 +125,31 @@ private enum AppleAlertStore {
     return directory.appendingPathComponent("state.json")
   }
 
+  static func workerActivity(_ outcome: String, reason: String, started: TimeInterval) {
+    // BGAppRefresh and its Flutter channel callbacks run on the main queue.
+    // The atomic replacement lets the app read a complete snapshot.
+    do {
+      let file = try location().deletingLastPathComponent()
+        .appendingPathComponent("notification-worker-native.tsv")
+      let reader = try? FileHandle(forReadingFrom: file)
+      defer { try? reader?.close() }
+      let bytes = try reader?.read(upToCount: 32_769) ?? Data()
+      let records = bytes.count <= 32_768 ?
+        String(decoding: bytes, as: UTF8.self).split(separator: "\n").suffix(255) :
+        []
+      let date = Int64(Date().timeIntervalSince1970 * 1000)
+      let elapsed = outcome == "start" ? 0 :
+        Int64(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
+      let line = "\(date)\tUTC\tios_app_refresh\tscheduler\t\(outcome)\t\(elapsed)\t\(reason)"
+      let text = (records.map(String.init) + [line]).joined(separator: "\n") + "\n"
+      try Data(text.utf8).write(
+        to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+      )
+    } catch {
+      // Optional diagnostics cannot prevent a background task from completing.
+    }
+  }
+
   static func load() -> AppleAlertState? {
     do {
       return try JSONDecoder().decode(AppleAlertState.self, from: Data(contentsOf: location()))
@@ -157,10 +182,13 @@ final class AppleMessageAlerts {
     let task: BGAppRefreshTask
     let scope: String
     let deadline = ProcessInfo.processInfo.systemUptime + 23
+    let started: TimeInterval
+    var activityResult: String?
     var engine: FlutterEngine?
     var channel: FlutterMethodChannel?
 
-    init(_ task: BGAppRefreshTask, scope: String) {
+    init(_ task: BGAppRefreshTask, scope: String, started: TimeInterval) {
+      self.started = started
       self.task = task
       self.scope = scope
     }
@@ -319,32 +347,50 @@ final class AppleMessageAlerts {
   }
 
   private func launch(_ task: BGAppRefreshTask) {
-    guard run == nil, let state = AppleAlertStore.load(),
-          canRefresh(AppleAlertVault.read(scope: state.scope)) else {
+    let started = ProcessInfo.processInfo.systemUptime
+    AppleAlertStore.workerActivity("start", reason: "invoked", started: started)
+    guard run == nil else {
+      AppleAlertStore.workerActivity("skip", reason: "scan_busy", started: started)
       task.setTaskCompleted(success: true)
       return
     }
-    let current = Run(task, scope: state.scope)
+    let state = AppleAlertStore.load()
+    let lease = state.flatMap { AppleAlertVault.read(scope: $0.scope) }
+    guard let snapshot = state, canRefresh(lease) else {
+      let reason: String
+      if state?.principal == nil {
+        reason = "account_unavailable"
+      } else if lease?.optedIn == false ||
+          UIApplication.shared.backgroundRefreshStatus != .available {
+        reason = "alerts_disabled"
+      } else {
+        reason = "lease_unavailable"
+      }
+      AppleAlertStore.workerActivity("skip", reason: reason, started: started)
+      task.setTaskCompleted(success: true)
+      return
+    }
+    let current = Run(task, scope: snapshot.scope, started: started)
     run = current
     task.expirationHandler = { [weak self, weak current] in
       DispatchQueue.main.async {
         guard let self, let current else { return }
-        self.end(current, result: "retry", reschedule: true)
+        self.end(current, result: "retry", reschedule: true, activity: "timeout:platform_timeout")
       }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(current.remaining)) {
       [weak self, weak current] in
       guard let self, let current else { return }
-      self.end(current, result: "retry", reschedule: true)
+      self.end(current, result: "retry", reschedule: true, activity: "timeout:worker_timeout")
     }
 
     permission { [weak self, weak current] allowed in
       guard let self, let current, self.run === current else { return }
       guard allowed else {
-        self.end(current, result: "stopped", reschedule: false)
+        self.end(current, result: "stopped", reschedule: false, activity: "skip:permission_denied")
         return
       }
-      guard self.authorized(current) != nil, state.deferUntil <= self.now else {
+      guard self.authorized(current) != nil, snapshot.deferUntil <= self.now else {
         self.end(current, result: "stopped", reschedule: true)
         return
       }
@@ -355,7 +401,7 @@ final class AppleMessageAlerts {
                                  allowHeadlessExecution: true)
       current.engine = engine
       guard engine.run(withEntrypoint: "appleMessageAlertWorker") else {
-        self.end(current, result: "retry", reschedule: true)
+        self.end(current, result: "retry", reschedule: true, activity: "failure:engine_failed")
         return
       }
       let channel = FlutterMethodChannel(name: Self.runName, binaryMessenger: engine.binaryMessenger)
@@ -387,6 +433,13 @@ final class AppleMessageAlerts {
       return
     }
     if call.method == "remaining" { return reply(current.remaining) }
+    if call.method == "activity" {
+      if run === current, let code = call.arguments as? String,
+         Self.scanActivityCodes.contains(code) {
+        current.activityResult = code
+      }
+      return reply(nil)
+    }
     permission { [weak self, weak current] allowed in
       guard let self, let current else { return reply(nil) }
       guard allowed, let (snapshot, lease) = self.authorized(current) else {
@@ -514,8 +567,22 @@ final class AppleMessageAlerts {
     center.removeDeliveredNotifications(withIdentifiers: keys)
   }
 
-  private func end(_ current: Run, result: String, reschedule: Bool) {
+  private static let scanActivityCodes: Set<String> = [
+    "complete:scan_complete", "complete:continuation",
+    "skip:authority_unavailable", "skip:server_defer", "skip:poll_interval",
+    "skip:lease_unavailable", "skip:invalid_identity", "skip:authorization_rejected",
+    "retry:rate_limited", "retry:transport", "timeout:scan_timeout",
+    "timeout:request_timeout", "failure:scan_failed",
+  ]
+
+  private func end(_ current: Run, result: String, reschedule: Bool, activity: String? = nil) {
     guard run === current else { return }
+    let code = activity ?? current.activityResult ?? (
+      result == "stopped" ? "skip:authority_unavailable" :
+        result == "completed" ? "complete:worker_result" : "retry:worker_result"
+    )
+    let fields = code.split(separator: ":")
+    AppleAlertStore.workerActivity(String(fields[0]), reason: String(fields[1]), started: current.started)
     run = nil
     current.task.expirationHandler = nil
     if !reschedule {
