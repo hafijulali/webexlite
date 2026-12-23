@@ -88,6 +88,25 @@ void main() {
     expect(next.toMap()['notificationEpoch'], greaterThan(epoch));
   });
 
+  test('App Login recovery provenance survives reload and token changes',
+      () async {
+    final ordinary = await repository.upsertVerified(identity('ordinary'));
+    final explicit = await repository.upsertVerified(identity('explicit'),
+        requiresAppLoginSecret: true);
+    expect(ordinary.toMap().containsKey('requiresAppLoginSecret'), isFalse);
+    expect(explicit.toMap()['requiresAppLoginSecret'], isTrue);
+    await repository.persistRefresh(
+        explicit.uid, explicit.credentialRevision, token('refreshed'));
+    await repository.reload();
+    expect(repository.get(explicit.uid)!.requiresAppLoginSecret, isTrue);
+    await repository.signOut(explicit.uid);
+    expect(repository.get(explicit.uid)!.requiresAppLoginSecret, isTrue);
+    final ordinaryReauth =
+        await repository.upsertVerified(identity('explicit'));
+    expect(ordinaryReauth.uid, explicit.uid);
+    expect(ordinaryReauth.requiresAppLoginSecret, isFalse);
+  });
+
   test('old account maps default notification epoch and reject invalid epoch',
       () async {
     final first = await repository.upsertVerified(identity('A'));
@@ -228,6 +247,30 @@ void main() {
     await expectLater(coordinator.addAccount(token('B')), throwsStateError);
     expect(coordinator.activeUid, a.uid);
     expect(repository.accounts, hasLength(1));
+    await coordinator.close();
+  });
+
+  test('App Login recovery rejects a different Webex identity', () async {
+    final target = await repository.upsertVerified(identity('target'),
+        requiresAppLoginSecret: true);
+    await repository.select(target.uid);
+    WebexServiceSession createSession(AccountRecord _) =>
+        WebexServiceSession(createApi: _Api.new);
+    final coordinator = AccountCoordinator(
+        repository: repository,
+        storage: storage,
+        verifyCandidate: (candidate) async =>
+            identity(candidate.accessToken),
+        sessionFactory: createSession);
+    await coordinator.initialize();
+    await expectLater(
+        coordinator.addAppLoginAccount(token('other'),
+            reauthUid: target.uid,
+            canActivate: () => true,
+            sessionFactory: createSession),
+        throwsStateError);
+    expect(repository.accounts.map((record) => record.uid), [target.uid]);
+    expect(coordinator.currentContext?.uid, target.uid);
     await coordinator.close();
   });
 

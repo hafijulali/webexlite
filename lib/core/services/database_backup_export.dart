@@ -99,6 +99,7 @@ class DatabaseBackupV2 {
         'token',
         'credentialRevision',
         if (row.containsKey('notificationEpoch')) 'notificationEpoch',
+        if (row.containsKey('requiresAppLoginSecret')) 'requiresAppLoginSecret',
         'authState'
       })) _invalid();
       final record = AccountRecord.fromMap(row);

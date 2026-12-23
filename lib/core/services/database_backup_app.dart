@@ -537,6 +537,7 @@ class AppDatabaseBackup implements DatabaseBackupOperations {
                       userEmail: record.userEmail,
                       displayName: record.displayName,
                       token: record.token,
+                      requiresAppLoginSecret: record.requiresAppLoginSecret,
                       credentialRevision: math.max(
                               record.credentialRevision,
                               repository.get(record.uid)?.credentialRevision ??

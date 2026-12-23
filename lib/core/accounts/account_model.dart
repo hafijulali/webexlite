@@ -35,6 +35,7 @@ class AccountRecord {
       this.token,
       this.credentialRevision = 0,
       this.notificationEpoch = 0,
+      this.requiresAppLoginSecret = false,
       this.authState = AccountAuthState.verificationRequired}) {
     validateAccountUid(uid);
     if (userId.isEmpty ||
@@ -60,6 +61,9 @@ class AccountRecord {
   final int notificationEpoch;
   final AccountAuthState authState;
 
+  /// Non-secret provenance for recovery after opener memory is lost.
+  final bool requiresAppLoginSecret;
+
   Map<String, dynamic> toMap() => {
         'schemaVersion': 1,
         'uid': uid,
@@ -70,6 +74,7 @@ class AccountRecord {
         'token': token?.toJson(),
         'credentialRevision': credentialRevision,
         'notificationEpoch': notificationEpoch,
+        if (requiresAppLoginSecret) 'requiresAppLoginSecret': true,
         'authState': authState.name,
       };
 
@@ -90,6 +95,8 @@ class AccountRecord {
               : Token.fromStorage(Map<String, dynamic>.from(rawToken as Map)),
           credentialRevision: value['credentialRevision'] as int,
           notificationEpoch: (value['notificationEpoch'] ?? 0) as int,
+          requiresAppLoginSecret:
+              (value['requiresAppLoginSecret'] ?? false) as bool,
           authState:
               AccountAuthState.values.byName(value['authState'] as String));
     } catch (_) {

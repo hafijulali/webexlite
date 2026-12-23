@@ -4,7 +4,9 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:pkce/pkce.dart';
 import 'package:webexapis/core/apicontract.dart';
+import '../../core/services/app_login_secret.dart';
 
+import 'app_login_popup.dart';
 import 'callback_uri.dart';
 
 enum LoginPhase { idle, signingIn, exchanging, error, success }
@@ -77,6 +79,16 @@ abstract interface class AttemptBoundLoginGateway implements LoginGateway {
       {required bool Function() canSave});
 }
 
+abstract interface class AppLoginGateway implements LoginGateway {
+  bool get canAppLogin;
+  bool get needsAppLoginSecret;
+  Uri appLoginAuthorization(PendingLogin attempt);
+  Future<Token> exchangeAppLogin(
+      String code, PendingLogin attempt, AppLoginSecret secret);
+  Future<void> saveAppLogin(Token token, AppLoginSecret secret,
+      {required bool Function() canSave, String? targetUid});
+}
+
 class LoginController extends ChangeNotifier {
   LoginController(
       {required this.gateway,
@@ -92,6 +104,12 @@ class LoginController extends ChangeNotifier {
   bool _disposed = false;
   int _generation = 0;
   PendingLogin? _attempt;
+  AppLoginPopup? _popup;
+  AppLoginSecret? _appSecret;
+  bool _isAppLogin = false;
+  bool get completedAppLogin => _isAppLogin && phase == LoginPhase.success;
+  AppLoginGateway? get appLoginGateway =>
+      gateway is AppLoginGateway ? gateway as AppLoginGateway : null;
 
   bool get canBegin =>
       !_disposed &&
@@ -124,12 +142,41 @@ class LoginController extends ChangeNotifier {
   }
 
   Future<void> begin(
-      {String purpose = 'signIn',
+          {String purpose = 'signIn',
+          String? previousUid,
+          String? targetUid}) =>
+      _begin(purpose: purpose, previousUid: previousUid, targetUid: targetUid);
+
+  Future<void> beginAppLogin(
+      AppLoginPopup? popup, AppLoginSecret secret,
+      {String? targetUid}) async {
+    final adapter = appLoginGateway;
+    if (!canBegin || adapter?.canAppLogin != true) {
+      popup?.close();
+      secret.clear();
+      return;
+    }
+    if (popup == null) {
+      secret.clear();
+      _setPhase(LoginPhase.error,
+          'The App Login window was blocked. Allow pop-ups and try App Login again.');
+      return;
+    }
+    _popup = popup;
+    _appSecret = secret;
+    await _begin(
+        purpose: 'appLogin', popupGateway: adapter, targetUid: targetUid);
+  }
+
+  Future<void> _begin(
+      {required String purpose,
       String? previousUid,
-      String? targetUid}) async {
+      String? targetUid,
+      AppLoginGateway? popupGateway}) async {
     if (!canBegin) {
       return;
     }
+    _isAppLogin = popupGateway != null;
     final generation = ++_generation;
     _busy = true;
     _setPhase(LoginPhase.signingIn);
@@ -138,9 +185,8 @@ class LoginController extends ChangeNotifier {
       final pair = PkcePair.generate();
       final random = Random.secure();
       pending = PendingLogin(
-        state:
-            base64UrlEncode(List<int>.generate(32, (_) => random.nextInt(256)))
-                .replaceAll('=', ''),
+        state: '${popupGateway == null ? '' : 'app-login.'}'
+            '${base64UrlEncode(List<int>.generate(32, (_) => random.nextInt(256))).replaceAll('=', '')}',
         verifier: pair.codeVerifier,
         challenge: pair.codeChallenge,
         redirectUri: gateway.redirectUri,
@@ -153,6 +199,21 @@ class LoginController extends ChangeNotifier {
         targetUid: targetUid,
       );
       _attempt = pending;
+      if (popupGateway != null) {
+        final callback = await _popup!
+            .authorize(popupGateway.appLoginAuthorization(pending));
+        if (!_owns(generation)) return;
+        if (callback == null || !hasOAuthResponse(callback)) {
+          _attempt = null;
+          _clearAppLogin();
+          _setPhase(LoginPhase.error,
+              'The App Login window closed or expired. Start App Login again.');
+          return;
+        }
+        _busy = false;
+        await _handleCallback(callback, popupAttempt: pending);
+        return;
+      }
       await gateway.storePending(pending);
       if (!_owns(generation)) {
         await _clearAttempt(pending);
@@ -164,7 +225,10 @@ class LoginController extends ChangeNotifier {
         return;
       }
       try {
-        if (pending != null) {
+        if (popupGateway != null) {
+          _attempt = null;
+          _clearAppLogin();
+        } else if (pending != null) {
           await _clearAttempt(pending);
         }
       } catch (_) {/* Recovery remains visible. */}
@@ -185,7 +249,9 @@ class LoginController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    var pending = _attempt;
+    final appLogin = _isAppLogin && _attempt != null;
+    var pending = appLogin ? null : _attempt;
+    _clearAppLogin();
     final generation = ++_generation;
     _attempt = null;
     _busy = false;
@@ -194,7 +260,7 @@ class LoginController extends ChangeNotifier {
     try {
       // The application-root owner may be reconstructed after a browser reload;
       // explicitly switching/restoring must also revoke that persisted intent.
-      if (pending == null && includeStored) {
+      if (pending == null && includeStored && !appLogin) {
         pending = await gateway.readPending();
       }
       if (!_owns(generation)) {
@@ -212,7 +278,9 @@ class LoginController extends ChangeNotifier {
     }
   }
 
-  Future<void> handleCallback(Uri uri) async {
+  Future<void> handleCallback(Uri uri) => _handleCallback(uri);
+
+  Future<void> _handleCallback(Uri uri, {PendingLogin? popupAttempt}) async {
     if (_busy || _disposed || phase == LoginPhase.success) {
       return;
     }
@@ -224,7 +292,7 @@ class LoginController extends ChangeNotifier {
     _setPhase(LoginPhase.exchanging);
     try {
       final parameters = uri.queryParameters;
-      final pending = await gateway.readPending();
+      final pending = popupAttempt ?? await gateway.readPending();
       final age = pending == null ? null : _now().difference(pending.createdAt);
       final redirect = pending == null ? null : Uri.parse(pending.redirectUri);
       final valid = pending != null &&
@@ -236,11 +304,17 @@ class LoginController extends ChangeNotifier {
           uri.scheme == redirect!.scheme &&
           uri.host == redirect.host &&
           uri.port == redirect.port &&
-          uri.path == redirect.path;
+          uri.path == redirect.path &&
+          (popupAttempt == null ||
+              (uri.userInfo.isEmpty &&
+                  parameters.containsKey('code') !=
+                      parameters.containsKey('error') &&
+                  ['state', 'code', 'error'].every((key) =>
+                      (uri.queryParametersAll[key]?.length ?? 0) <= 1)));
       if (!_owns(generation)) {
         // Cancellation can win before a reloaded controller adopts the stored
         // intent. Consume only this fully bound callback, never a newer intent.
-        if (valid) {
+        if (valid && popupAttempt == null) {
           await _clearAttempt(pending);
         }
         return;
@@ -253,7 +327,7 @@ class LoginController extends ChangeNotifier {
       _attempt = pending;
       // Consume the attempt before any network request. Codes are single-use,
       // including after an ambiguous network failure; never replay on reload.
-      await _clearAttempt(pending);
+      if (popupAttempt == null) await _clearAttempt(pending);
       if (!_owns(generation)) {
         return;
       }
@@ -269,12 +343,20 @@ class LoginController extends ChangeNotifier {
             'Webex did not return a sign-in code. Start a fresh sign-in.');
         return;
       }
-      final newToken = await gateway.exchange(code, pending);
+      final popupGateway = popupAttempt == null ? null : appLoginGateway;
+      final suppliedSecret = _appSecret;
+      final newToken = popupGateway == null
+          ? await gateway.exchange(code, pending)
+          : await popupGateway.exchangeAppLogin(code, pending, suppliedSecret!);
       if (!_owns(generation)) {
         return;
       }
       final adapter = gateway;
-      if (adapter is AttemptBoundLoginGateway) {
+      if (popupGateway != null) {
+        await popupGateway.saveAppLogin(newToken, suppliedSecret!,
+            targetUid: pending.targetUid,
+            canSave: () => _owns(generation));
+      } else if (adapter is AttemptBoundLoginGateway) {
         await adapter.saveAttemptToken(newToken, pending,
             canSave: () => _owns(generation));
       } else {
@@ -284,6 +366,7 @@ class LoginController extends ChangeNotifier {
         return;
       }
       _attempt = null;
+      if (popupGateway != null) _appSecret = null; // The session owns it now.
       _setPhase(LoginPhase.success);
     } catch (_) {
       if (!_owns(generation)) {
@@ -291,21 +374,35 @@ class LoginController extends ChangeNotifier {
       }
       _setPhase(
           LoginPhase.error,
-          gateway.isBrowser
-              ? 'We couldn’t complete sign-in. This browser may have blocked the token exchange (CORS), or the sign-in link may have expired. Codes work only once. Start a fresh sign-in; if this continues, contact your app administrator about server-side sign-in support.'
-              : 'We couldn’t complete sign-in. Check your connection. Sign-in codes expire and work only once, so start a fresh sign-in to try again.');
+          popupAttempt != null
+              ? 'We couldn’t complete App Login. Check the integration configuration and start App Login again.'
+              : gateway.isBrowser
+                  ? 'We couldn’t complete sign-in. This browser may have blocked the token exchange (CORS), or the sign-in link may have expired. Codes work only once. Start a fresh sign-in; if this continues, contact your app administrator about server-side sign-in support.'
+                  : 'We couldn’t complete sign-in. Check your connection. Sign-in codes expire and work only once, so start a fresh sign-in to try again.');
     } finally {
       if (_owns(generation)) {
+        if (popupAttempt != null) {
+          _attempt = null;
+          _clearAppLogin();
+        }
         _busy = false;
         notifyListeners();
       }
     }
   }
 
+  void _clearAppLogin() {
+    _appSecret?.clear();
+    _appSecret = null;
+    _popup?.close();
+    _popup = null;
+  }
+
   @override
   void dispose() {
     _disposed = true;
     ++_generation;
+    _clearAppLogin();
     super.dispose();
   }
 }

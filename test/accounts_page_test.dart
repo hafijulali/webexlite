@@ -13,7 +13,8 @@ import 'redesign_login_test.dart' show MemoryLoginGateway;
 
 class _Account extends Fake implements AccountRecord {
   _Account(this.uid, this.displayName, this.userEmail,
-      [this.authState = AccountAuthState.signedIn]);
+      [this.authState = AccountAuthState.signedIn,
+      this.requiresAppLoginSecret = false]);
   @override
   final String uid;
   @override
@@ -22,6 +23,18 @@ class _Account extends Fake implements AccountRecord {
   final String userEmail;
   @override
   final AccountAuthState authState;
+  @override
+  final bool requiresAppLoginSecret;
+}
+
+class _RecoveryGateway extends MemoryLoginGateway implements AppLoginGateway {
+  @override
+  final bool canAppLogin = true;
+  @override
+  bool needsAppLoginSecret = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Coordinator extends ChangeNotifier implements AccountCoordinator {
@@ -74,6 +87,38 @@ class _SelectedContext extends Fake implements AccountContext {
 void main() {
   setUp(() {});
   tearDown(() {});
+
+  testWidgets('Accounts only shows App Login for an account that used it',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final accounts = _Coordinator();
+    final gateway = _RecoveryGateway();
+    final login = LoginController(gateway: gateway);
+    addTearDown(accounts.dispose);
+    addTearDown(login.dispose);
+    Widget buildAccounts() => MaterialApp(
+        home: AccountOAuthScope(
+            controller: login,
+            child: AccountsPage(coordinator: accounts, chooser: true)));
+    await tester.pumpWidget(buildAccounts());
+    expect(find.text('App Login'), findsNothing);
+    accounts.entries.add(_Account('app-login', 'Fixture account',
+        'app-login@example.invalid', AccountAuthState.signedIn, true));
+    final scrollable = find.byType(Scrollable).first;
+    await tester.pumpWidget(buildAccounts());
+    await tester.scrollUntilVisible(find.text('App Login'), 100,
+        scrollable: scrollable);
+    final recoveryRow = find.ancestor(
+        of: find.text('Fixture account'), matching: find.byType(ListTile));
+    expect(find.descendant(of: recoveryRow, matching: find.text('App Login')),
+        findsOneWidget);
+    expect(find.text('App Login'), findsOneWidget);
+    expect(find.text('Add account'), findsOneWidget);
+    gateway.needsAppLoginSecret = false;
+    await tester.pumpWidget(buildAccounts());
+    expect(find.text('App Login'), findsNothing);
+  });
 
   testWidgets(
       'saved imported account is selectable without a verification step',

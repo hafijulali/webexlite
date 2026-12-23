@@ -141,6 +141,22 @@ class AccountCoordinator extends ChangeNotifier {
 
   Future<void> addAccount(Token token,
           {String? reauthUid, bool Function()? canActivate}) =>
+      _addAccount(token, reauthUid: reauthUid, canActivate: canActivate);
+
+  Future<void> addAppLoginAccount(Token token,
+          {required bool Function() canActivate,
+          String? reauthUid,
+          required WebexServiceSession Function(AccountRecord)
+              sessionFactory}) =>
+      _addAccount(token,
+          reauthUid: reauthUid,
+          canActivate: canActivate,
+          newSessionFactory: sessionFactory);
+
+  Future<void> _addAccount(Token token,
+          {String? reauthUid,
+          bool Function()? canActivate,
+          WebexServiceSession Function(AccountRecord)? newSessionFactory}) =>
       _operation(() async {
         _checkAuthority(canActivate);
         final handoff =
@@ -172,11 +188,13 @@ class AccountCoordinator extends ChangeNotifier {
             _checkAuthority(authorized);
           }
           final record = await repository.upsertVerified(verified,
+              requiresAppLoginSecret: newSessionFactory != null,
               canWrite: () => !_closed && authorized());
           _checkAuthority(authorized);
           // Do not cancel the OAuth attempt that authorized this activation.
           await _switch(record.uid,
               canActivate: authorized,
+              newSessionFactory: newSessionFactory,
               onSelectionCommitted: (revision) =>
                   ownedSelectionRevision = revision);
         } catch (_) {
@@ -234,6 +252,7 @@ class AccountCoordinator extends ChangeNotifier {
     ++_epoch;
     final previous = _session;
     _session = null;
+    previous?.revokeAppLoginSecret?.call();
     try {
       _publish(null);
       await awaitUiDisposed?.call();
@@ -244,13 +263,16 @@ class AccountCoordinator extends ChangeNotifier {
 
   Future<void> _switch(String uid,
       {bool Function()? canActivate,
+      WebexServiceSession Function(AccountRecord)? newSessionFactory,
       void Function(int)? onSelectionCommitted}) async {
     final prepared = await _prepare(uid, canActivate: canActivate);
     final boxes = await storage.open(uid);
     _checkAuthority(canActivate);
-    if (_context?.uid == uid &&
-        _context?.account.credentialRevision == prepared.credentialRevision)
+    if (newSessionFactory == null &&
+        _context?.uid == uid &&
+        _context?.account.credentialRevision == prepared.credentialRevision) {
       return;
+    }
     final previousUid = _context?.uid;
     final previousSelection = activeUid;
     final previousSelectionRevision = repository.state.selectionRevision;
@@ -281,7 +303,7 @@ class AccountCoordinator extends ChangeNotifier {
       }
       await selectOwned(uid, requireAuthority: true);
       _checkAuthority(canActivate);
-      await _activate(latest, boxes);
+      await _activate(latest, boxes, newSessionFactory: newSessionFactory);
       _checkAuthority(canActivate);
       await _stabilize();
       _checkAuthority(canActivate);
@@ -321,9 +343,10 @@ class AccountCoordinator extends ChangeNotifier {
     }
   }
 
-  Future<void> _activate(AccountRecord record, AccountBoxes boxes) async {
+  Future<void> _activate(AccountRecord record, AccountBoxes boxes,
+      {WebexServiceSession Function(AccountRecord)? newSessionFactory}) async {
     _checkAuthority(null);
-    final session = sessionFactory(record);
+    final session = (newSessionFactory ?? sessionFactory)(record);
     _session = session;
     _connectionStarted = false;
     final api = await session.prepare(record.token!);

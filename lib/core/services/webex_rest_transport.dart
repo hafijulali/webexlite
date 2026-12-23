@@ -19,6 +19,7 @@ import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
 
 import 'webex_rest_diagnostics.dart';
+import 'app_login_secret.dart';
 import 'webex_rest_transport_stub.dart'
     if (dart.library.io) 'webex_rest_transport_native.dart' as platform;
 
@@ -44,6 +45,7 @@ WebexApis createWebexRestApi({
   required Token token,
   String? clientId,
   String? clientSecret,
+  AppLoginSecret? appLoginSecret,
   Function(Token)? onTokenRefreshed,
   Dio? dio,
   MercuryClient Function(WebexApis)? mercuryClientFactory,
@@ -53,6 +55,7 @@ WebexApis createWebexRestApi({
       token: token,
       clientId: clientId,
       clientSecret: clientSecret,
+      appLoginSecret: appLoginSecret,
       onTokenRefreshed: onTokenRefreshed,
       mercuryClientFactory: mercuryClientFactory,
     );
@@ -95,20 +98,62 @@ class _OwnedRestApi extends WebexApis
       RegExp(r'^https://webexapis\.com(?::443)?/v1/teams(?:\?[^\s#]*)?$');
 
   final Dio _rest;
+  final AppLoginSecret? _appLoginSecret;
 
   _OwnedRestApi(this._rest,
       {required super.token,
       super.clientId,
       super.clientSecret,
+      AppLoginSecret? appLoginSecret,
       super.onTokenRefreshed,
       super.mercuryClientFactory})
-      : super(customApiClient: DioApiClient(dio: _rest)) {
-    _rest.interceptors.add(InterceptorsWrapper(onRequest: (request, handler) {
-      if (request.extra[_noRedirectRequest] == true) {
-        request.followRedirects = false;
-      }
-      handler.next(request);
-    }));
+      : _appLoginSecret = appLoginSecret,
+        super(customApiClient: DioApiClient(dio: _rest)) {
+    _rest.interceptors.add(InterceptorsWrapper(
+      onRequest: (request, handler) {
+        if (request.extra[_noRedirectRequest] == true) {
+          request.followRedirects = false;
+        }
+        handler.next(request);
+      },
+      onError: (error, handler) => handler.next(_redactRefreshError(error)),
+    ));
+  }
+
+  @override
+  String? get clientSecret {
+    final secret = _appLoginSecret;
+    return secret == null ? super.clientSecret : secret.value;
+  }
+
+  @override
+  Future<String?> getValidAccessToken({bool forceRefresh = false}) async {
+    try {
+      return await super.getValidAccessToken(forceRefresh: forceRefresh);
+    } on DioException catch (error) {
+      throw _redactRefreshError(error);
+    }
+  }
+
+  DioException _redactRefreshError(DioException error) {
+    final secret = _appLoginSecret;
+    if (secret == null ||
+        error.requestOptions.uri.pathSegments.lastOrNull != 'access_token') {
+      return error;
+    }
+    final status = error.response?.statusCode;
+    if (status == 400 || status == 401 || status == 403) {
+      secret.clear();
+    }
+    final request = RequestOptions(path: '/access_token', method: 'POST');
+    return DioException(
+      requestOptions: request,
+      response: status == null
+          ? null
+          : Response(requestOptions: request, statusCode: status),
+      type: error.type,
+      message: 'App Login token refresh failed',
+    );
   }
 
   late final _roomStatusMessaging =
@@ -300,6 +345,7 @@ class _OwnedRestApi extends WebexApis
 
   @override
   Future<void> signOut() async {
+    _appLoginSecret?.clear();
     try {
       await super.signOut();
     } finally {

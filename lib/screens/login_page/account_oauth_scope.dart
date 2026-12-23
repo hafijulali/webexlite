@@ -8,7 +8,8 @@ import 'package:webexlite/init.dart' as app;
 import 'callback_uri.dart';
 import 'login_controller.dart';
 import 'login_gateway.dart';
-import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
+import 'web_helper_stub.dart'
+    if (dart.library.js_interop) 'web_helper_web.dart';
 
 /// Stays above the selected Navigator, including during additional sign-in.
 class AccountOAuthScope extends StatefulWidget {

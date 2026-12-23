@@ -230,7 +230,7 @@ class AccountRepository extends ChangeNotifier {
   }
 
   Future<AccountRecord> upsertVerified(VerifiedAccount verified,
-          {bool Function()? canWrite}) =>
+          {bool Function()? canWrite, bool requiresAppLoginSecret = false}) =>
       _serialize(() async {
         AccountRecord? old;
         for (final record in accounts) {
@@ -251,6 +251,7 @@ class AccountRepository extends ChangeNotifier {
             token: verified.token,
             credentialRevision: (old?.credentialRevision ?? 0) + 1,
             notificationEpoch: (old?.notificationEpoch ?? 0) + 1,
+            requiresAppLoginSecret: requiresAppLoginSecret,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, record.uid: record},
@@ -321,6 +322,7 @@ class AccountRepository extends ChangeNotifier {
             token: old.token,
             credentialRevision: old.credentialRevision + 1,
             notificationEpoch: old.notificationEpoch,
+            requiresAppLoginSecret: old.requiresAppLoginSecret,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, uid: record},
@@ -347,6 +349,7 @@ class AccountRepository extends ChangeNotifier {
             token: token,
             credentialRevision: old.credentialRevision + 1,
             notificationEpoch: old.notificationEpoch,
+            requiresAppLoginSecret: old.requiresAppLoginSecret,
             authState: AccountAuthState.signedIn);
         await _commit(
             {..._records, uid: record},
@@ -385,6 +388,7 @@ class AccountRepository extends ChangeNotifier {
                   displayName: old.displayName,
                   credentialRevision: old.credentialRevision + 1,
                   notificationEpoch: old.notificationEpoch + 1,
+                  requiresAppLoginSecret: old.requiresAppLoginSecret,
                   authState: AccountAuthState.signInRequired)
             },
             AccountState(

@@ -4,6 +4,7 @@ import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/init.dart' as app;
 
 import '../login_page/account_oauth_scope.dart';
+import '../login_page/app_login_button.dart';
 import '../login_page/login_controller.dart';
 import 'account_action_errors.dart';
 
@@ -133,6 +134,11 @@ class _AccountsPageState extends State<AccountsPage> {
   Widget _accountTile(AccountRecord account, AccountCoordinator accounts,
       LoginController? login, bool busy) {
     final selected = accounts.currentContext?.uid == account.uid;
+    final gateway = login?.appLoginGateway;
+    final needsAppLoginRecovery = gateway?.canAppLogin == true &&
+        gateway?.needsAppLoginSecret == true &&
+        account.requiresAppLoginSecret &&
+        (!selected || accounts.currentContext?.api.clientSecret == null);
     final needsSignIn = account.authState == AccountAuthState.signInRequired;
     final name = account.displayName?.trim();
     final title = name != null && name.isNotEmpty
@@ -154,7 +160,11 @@ class _AccountsPageState extends State<AccountsPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (account.userEmail != null) Text(account.userEmail!),
-                  Text(status)
+                  Text(status),
+                  if (needsAppLoginRecovery)
+                    AppLoginButton(login!,
+                        enabled: !busy && login.canBegin,
+                        recoveryUid: account.uid),
                 ]),
             onTap: busy || selected
                 ? null

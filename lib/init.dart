@@ -27,6 +27,7 @@ import 'core/services/apple_message_alerts.dart';
 import 'core/services/desktop_message_alerts.dart';
 import 'core/services/account_platform.dart';
 import 'core/services/account_refresh_binding.dart';
+import 'core/services/app_login_secret.dart';
 import 'core/services/legacy_account_migration.dart';
 import 'core/services/legacy_database_policy.dart';
 import 'core/services/webex_service_session.dart';
@@ -1012,7 +1013,7 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
   final api = WebexApis(
       token: candidate,
       clientId: dotenv.env['CLIENT_ID'],
-      clientSecret: dotenv.env['CLIENT_SECRET']);
+      clientSecret: _configuredAccountSecret());
   // No socket, event subscription, global token or cached identity is involved.
   final me = await api.getMe().timeout(const Duration(seconds: 20));
   final id = me['id'];
@@ -1039,6 +1040,11 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
 
 final _refreshBindings = Expando<AccountRefreshBinding>();
 
+String? _configuredAccountSecret() {
+  final secret = dotenv.env['CLIENT_SECRET'];
+  return kIsWeb && secret?.trim().isNotEmpty != true ? null : secret;
+}
+
 /// Per-account-session dedupe for real-time connection failure logs: each
 /// distinct reason warns once, and repeats are demoted to debug.
 @visibleForTesting
@@ -1062,8 +1068,13 @@ class RealtimeUnavailableLog {
   void reset() => _warnedReasons.clear();
 }
 
+WebexServiceSession createAppLoginSession(AccountRepository repository,
+        AccountRecord owner, AppLoginSecret secret) =>
+    _accountSession(repository, owner, appLoginSecret: secret);
+
 WebexServiceSession _accountSession(
-    AccountRepository repository, AccountRecord owner) {
+    AccountRepository repository, AccountRecord owner,
+    {AppLoginSecret? appLoginSecret}) {
   if (databaseRestoreNeedsRecovery) {
     throw StateError(
         'Finish restoring local data before connecting an account.');
@@ -1072,11 +1083,13 @@ WebexServiceSession _accountSession(
   final connectionLog = RealtimeUnavailableLog();
   WebexApis? api;
   return WebexServiceSession(
+    revokeAppLoginSecret: appLoginSecret?.clear,
     createApi: (credential) {
       final created = createWebexRestApi(
           token: credential,
           clientId: dotenv.env['CLIENT_ID'],
-          clientSecret: dotenv.env['CLIENT_SECRET'],
+          clientSecret: _configuredAccountSecret(),
+          appLoginSecret: appLoginSecret,
           onTokenRefreshed: (refreshed) async {
             try {
               await binding.persist(refreshed);

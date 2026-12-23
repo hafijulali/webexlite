@@ -5,10 +5,14 @@ import 'package:webexapis/webexapis.dart';
 
 class WebexServiceSession {
   WebexServiceSession(
-      {required this.createApi, this.onEvent, this.onConnectionError});
+      {required this.createApi,
+      this.onEvent,
+      this.onConnectionError,
+      this.revokeAppLoginSecret});
   final WebexApis Function(Token) createApi;
   final void Function(Map<String, dynamic>)? onEvent;
   final void Function(Object error)? onConnectionError;
+  final void Function()? revokeAppLoginSecret;
   WebexApis? _api;
   WebexApis? _connectingApi;
   StreamSubscription<Map<String, dynamic>>? _events;
@@ -17,7 +21,10 @@ class WebexServiceSession {
   WebexApis? get current => _api;
 
   /// Serializes removal/login races; token refresh retains API and stream identity.
-  Future<WebexApis?> update(Token? token) => _queue(token, connect: true);
+  Future<WebexApis?> update(Token? token) {
+    if (token == null) revokeAppLoginSecret?.call();
+    return _queue(token, connect: true);
+  }
 
   /// Mounts a restored session without starting any background network work.
   Future<WebexApis?> prepare(Token token) => _queue(token, connect: false);

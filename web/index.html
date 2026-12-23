@@ -76,11 +76,40 @@
     <p>Getting your workspace ready…</p>
   </div>
   <script>
-    window.addEventListener('flutter-first-frame', function () {
-      document.getElementById('loading-screen')?.remove();
-    }, { once: true });
+    (() => {
+      const query = new URLSearchParams(location.search);
+      if (query.has('code') || query.has('error')) {
+        if (window.opener) {
+          try {
+            // Only the same-origin opener can claim this exact WindowProxy.
+            if (window.opener.webexLiteAppLoginCallback?.(window)) return;
+          } catch (_) {
+            // Ordinary sign-in may have been opened from a different origin.
+          }
+        }
+        if (query.get('state')?.startsWith('app-login.')) {
+          // The opener can disappear during authorization. An unclaimed
+          // App Login callback cannot resume a normal, persisted sign-in.
+          const clean = new URL(location.href);
+          for (const key of ['code', 'state', 'error', 'error_description', 'error_uri']) {
+            clean.searchParams.delete(key);
+          }
+          history.replaceState(null, '', clean);
+          document.querySelector('#loading-screen progress')?.remove();
+          document.querySelector('#loading-screen p').textContent =
+            'Return to WebexLite and start App Login again.';
+          return;
+        }
+      }
+      window.addEventListener('flutter-first-frame', () => {
+        document.getElementById('loading-screen')?.remove();
+      }, { once: true });
+      const bootstrap = document.createElement('script');
+      bootstrap.src = 'flutter_bootstrap.js';
+      bootstrap.async = true;
+      document.body.append(bootstrap);
+    })();
   </script>
-  <script src="flutter_bootstrap.js" async></script>
 </body>
 
 </html>

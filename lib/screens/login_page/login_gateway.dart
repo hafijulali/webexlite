@@ -6,6 +6,7 @@ import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/core/constants/oauth.dart';
 import 'package:webexlite/core/accounts/account_coordinator.dart';
+import 'package:webexlite/core/services/app_login_secret.dart';
 import 'package:webexlite/init.dart';
 
 import '../../core/services/legacy_database_policy.dart';
@@ -13,7 +14,7 @@ import 'login_controller.dart';
 
 /// Adapter for the existing OAuth contract. Browser token exchange still needs
 /// server-side support for production: a bundled client secret is not private.
-class WebexLoginGateway implements AttemptBoundLoginGateway {
+class WebexLoginGateway implements AttemptBoundLoginGateway, AppLoginGateway {
   WebexLoginGateway({AccountCoordinator? coordinator})
       : _coordinator = coordinator;
   final AccountCoordinator? _coordinator;
@@ -52,11 +53,20 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
   @override
   bool get isBrowser => kIsWeb;
 
+  @override
+  bool get canAppLogin =>
+      kIsWeb && (_coordinator ?? accountCoordinator) != null;
+
+  String? get _configuredSecret => dotenv.env['CLIENT_SECRET'];
+
+  @override
+  bool get needsAppLoginSecret => _configuredSecret?.trim().isNotEmpty != true;
+
   // Keep credential reads out of widget initialization and builds. A missing
   // configuration is reported through the controller's safe recovery state.
-  WebexApis _api() {
+  WebexApis _api([String? overrideSecret]) {
     final id = dotenv.env['CLIENT_ID'];
-    final secret = dotenv.env['CLIENT_SECRET'];
+    final secret = overrideSecret ?? _configuredSecret;
     if (id == null ||
         id.trim().isEmpty ||
         secret == null ||
@@ -131,12 +141,12 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
   }
 
   @override
-  Future<void> launch(PendingLogin value) async {
+  Uri appLoginAuthorization(PendingLogin value) {
     final id = dotenv.env['CLIENT_ID'];
     if (id == null || id.trim().isEmpty) {
       throw StateError('OAuth configuration unavailable');
     }
-    final uri = Uri.https('webexapis.com', '/v1/authorize', {
+    return Uri.https('webexapis.com', '/v1/authorize', {
       'client_id': id,
       'response_type': 'code',
       'redirect_uri': value.redirectUri,
@@ -144,11 +154,17 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
       'state': value.state,
       'code_challenge': value.challenge,
       'code_challenge_method': 'S256',
-      if (value.purpose == 'addAccount') 'prompt': 'select_account',
+      if (value.purpose == 'addAccount' || value.purpose == 'appLogin')
+        'prompt': 'select_account',
     });
+  }
+
+  @override
+  Future<void> launch(PendingLogin value) async {
     // Same-window web navigation avoids popup blockers after async persistence.
     // No provider URL or credential is logged by this adapter.
-    final launched = await launchUrl(uri, webOnlyWindowName: '_self');
+    final launched = await launchUrl(appLoginAuthorization(value),
+        webOnlyWindowName: '_self');
     if (!launched) throw StateError('Authorization launch unavailable');
   }
 
@@ -159,6 +175,43 @@ class WebexLoginGateway implements AttemptBoundLoginGateway {
         redirectUri: value.redirectUri,
         codeVerifier: value.verifier,
       );
+
+  @override
+  Future<Token> exchangeAppLogin(
+      String code, PendingLogin attempt, AppLoginSecret secret) async {
+    if (needsAppLoginSecret && secret.value == null) {
+      throw StateError('App Login requires a client secret');
+    }
+    return _api(secret.value).exchangeCodeForToken(
+      code: code,
+      redirectUri: attempt.redirectUri,
+      codeVerifier: attempt.verifier,
+    );
+  }
+
+  @override
+  Future<void> saveAppLogin(Token value, AppLoginSecret secret,
+      {required bool Function() canSave, String? targetUid}) async {
+    final accounts = _coordinator ?? accountCoordinator;
+    if (accounts == null || databaseRestoreNeedsRecovery || !canSave()) {
+      throw StateError('App Login is no longer active');
+    }
+    bool canActivate() =>
+        canSave() &&
+        !databaseRestoreNeedsRecovery &&
+        (targetUid == null ||
+            accounts.repository.get(targetUid)?.requiresAppLoginSecret == true);
+    if (secret.value == null) {
+      await accounts.addAccount(value,
+          reauthUid: targetUid, canActivate: canActivate);
+    } else {
+      await accounts.addAppLoginAccount(value,
+          reauthUid: targetUid,
+          canActivate: canActivate,
+          sessionFactory: (owner) =>
+              createAppLoginSession(accounts.repository, owner, secret));
+    }
+  }
 
   @override
   Future<void> saveToken(Token value, {bool Function()? canSave}) async {

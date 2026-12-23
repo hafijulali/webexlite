@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:packer/utils/package_utils.dart' show getAppVersion;
 import 'package:webexlite/core/constants/constants.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/custom/widgets/staged_session_transfer.dart';
@@ -12,13 +13,15 @@ import 'callback_uri.dart';
 import 'login_controller.dart';
 import 'login_gateway.dart';
 import 'account_oauth_scope.dart';
-import 'web_helper_stub.dart' if (dart.library.html) 'web_helper_web.dart';
+import 'app_login_button.dart';
+import 'web_helper_stub.dart'
+    if (dart.library.js_interop) 'web_helper_web.dart';
 
 @visibleForTesting
 bool developerBackupShortcutEnabled({
   bool debugMode = kDebugMode,
-  bool featureEnabled =
-      const bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP', defaultValue: true),
+  bool featureEnabled = const bool.fromEnvironment('WEBEXLITE_DEVELOPER_BACKUP',
+      defaultValue: true),
 }) =>
     debugMode && featureEnabled;
 
@@ -39,6 +42,7 @@ class _LoginPageState extends State<LoginPage> {
   bool _navigated = false;
   bool _backupOpen = false;
   final _accounts = app.accountCoordinator;
+  late final Future<String> _appVersion = getAppVersion();
   int _logoTaps = 0;
   Timer? _logoTapReset;
 
@@ -132,7 +136,7 @@ class _LoginPageState extends State<LoginPage> {
       _navigated = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        if (kIsWeb) {
+        if (kIsWeb && !_controller.completedAppLogin) {
           WebHelper.reload();
         } else {
           Navigator.of(context)
@@ -384,6 +388,8 @@ class _LoginPageState extends State<LoginPage> {
                   ],
                 ]),
               )),
+          AppLoginButton(_controller,
+              enabled: _controller.canBegin && !_accountBusy),
           if (_controller.canCancel) ...[
             const SizedBox(height: 8),
             Center(
@@ -396,9 +402,32 @@ class _LoginPageState extends State<LoginPage> {
           const SizedBox(height: 32),
           Divider(color: colors.outlineVariant),
           const SizedBox(height: 16),
-          Text('Your conversations, with room to focus.',
-              style: theme.textTheme.bodySmall
-                  ?.copyWith(color: colors.onSurfaceVariant)),
+          FutureBuilder<String>(
+            future: _appVersion,
+            builder: (context, snapshot) {
+              final version = snapshot.data
+                  ?.split('+')
+                  .first
+                  .trim()
+                  .replaceFirst(RegExp(r'^[vV]+'), '');
+              final style = theme.textTheme.bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant);
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Expanded(
+                    child: Text('Your conversations, with room to focus.',
+                        style: style),
+                  ),
+                  if (version != null && version.isNotEmpty) ...[
+                    const SizedBox(width: 12),
+                    Text('v$version', style: style, softWrap: false),
+                  ],
+                ],
+              );
+            },
+          ),
         ]);
   }
 }
