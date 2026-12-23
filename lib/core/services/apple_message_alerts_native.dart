@@ -141,11 +141,13 @@ class _ApplePort implements MessageAlertPort {
 
   @override
   Future<MessageAlertPost> post(
-      String key, NotificationTapPayload tap, String body) async {
+      String key, NotificationTapPayload tap, String body,
+      {String? title}) async {
     final result = await _worker.invokeMethod<String>('post', {
       'key': key,
       'tap': tap.toMap(),
       'body': body,
+      if (title != null) 'title': title,
     });
     return switch (result) {
       'posted' => MessageAlertPost.posted,

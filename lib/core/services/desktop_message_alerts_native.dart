@@ -142,12 +142,14 @@ Future<MessageAlertPost> postDesktopMessageAlert(
   String key,
   NotificationTapPayload tap, {
   required String body,
+  required String title,
   int? createdAt,
 }) async =>
     _decodePost(await _foreground<String>('post', {
       'key': key,
       'tap': tap.toMap(),
       'body': body,
+      'title': title,
       if (defaultTargetPlatform == TargetPlatform.linux &&
           createdAt != null &&
           createdAt > 0)
@@ -239,11 +241,13 @@ class _DesktopPort implements MessageAlertPort {
 
   @override
   Future<MessageAlertPost> post(
-      String key, NotificationTapPayload tap, String body) async =>
+          String key, NotificationTapPayload tap, String body,
+          {String? title}) async =>
       _decodePost(await _worker.invokeMethod<String>('post', {
         'key': key,
         'tap': tap.toMap(),
         'body': body,
+        if (title != null) 'title': title,
       }));
 
   @override

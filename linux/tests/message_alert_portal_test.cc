@@ -55,8 +55,8 @@ void HandleCall(GDBusConnection*, const gchar*, const gchar*, const gchar*,
     g_assert_true(g_variant_lookup(payload, "default-action", "&s", &action));
     g_assert_true(
         g_variant_lookup(payload, "default-action-target", "&s", &target));
-    g_assert_cmpstr(title, ==, "WebexLite");
-    const char* expected[] = {"Synthetic message", "Review & plan",
+    g_assert_cmpstr(title, ==, fixture.bodies_received == 0 ? "Fixture room" : "WebexLite");
+    const char* expected[] = {"Mina • Synthetic message", "Review & plan",
                               "New attachment", "Message content unavailable"};
     g_assert_cmpuint(fixture.bodies_received, <, G_N_ELEMENTS(expected));
     g_assert_cmpstr(body, ==, expected[fixture.bodies_received++]);
@@ -138,7 +138,10 @@ void TestPortal() {
   g_assert_true(webexlite::SubmitMessageAlert(proxy, kNoReplyId, nullptr, nullptr) ==
                 AlertSubmission::kUnacknowledged);
   g_assert_cmpint(g_get_monotonic_time() - started, <, 5 * G_USEC_PER_SEC);
-  for (const char* body : {"Synthetic message", "Review & plan", "New attachment",
+  g_assert_true(webexlite::SubmitMessageAlert(
+      proxy, kMessageId, "Mina • Synthetic message", nullptr, "Fixture room") ==
+                AlertSubmission::kAcknowledged);
+  for (const char* body : {"Review & plan", "New attachment",
                            static_cast<const char*>(nullptr)}) {
     g_assert_true(webexlite::SubmitMessageAlert(proxy, kMessageId, body, nullptr) ==
                   AlertSubmission::kAcknowledged);

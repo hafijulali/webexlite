@@ -45,7 +45,8 @@ abstract interface class MessageAlertPort {
   Future<bool> valid();
   Future<bool> checkpoint({required int since, required String? cursor});
   Future<MessageAlertPost> post(
-      String key, NotificationTapPayload tap, String body);
+      String key, NotificationTapPayload tap, String body,
+      {String? title});
   Future<void> defer(int until);
   Future<void> finish(MessageAlertResult result);
 }
@@ -230,6 +231,11 @@ Future<bool> scanMessageAlerts(
   final pages = <Uri>{};
   final budget = Stopwatch()..start();
   var posted = 0;
+  final roomTitles = <String, String?>{};
+  final senderNames = <String, String?>{};
+  final labels = api is WebexNotificationLabelReader
+      ? api as WebexNotificationLabelReader
+      : null;
   final cancellation = CancelToken();
   final lifetime = Timer(
     Duration(milliseconds: lease.expiry - clock().millisecondsSinceEpoch),
@@ -261,6 +267,19 @@ Future<bool> scanMessageAlerts(
         cursor: complete ? null : jsonEncode(cursor),
       );
 
+  Future<String?> readLabel(Future<String?> Function() read) async {
+    if (budget.elapsed >= scanBudget) return null;
+    try {
+      return await read().timeout(const Duration(milliseconds: 750));
+    } on DioException catch (error) {
+      final status = error.response?.statusCode;
+      if (status == 429 || status == 503) rethrow;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   try {
     for (var requests = 0;
         requests < 25 && budget.elapsed < scanBudget;
@@ -278,6 +297,10 @@ Future<bool> scanMessageAlerts(
         if (!await valid()) return false;
         if (page.next != null && !pages.add(page.next!)) {
           throw const FormatException('Repeated room page');
+        }
+        for (final room in page.rows) {
+          roomTitles[room['id'] as String] =
+              notificationLabel(room['title'], limit: 120);
         }
         cursor['rooms'] =
             page.rows.map((room) => room['id'] as String).toList();
@@ -346,10 +369,23 @@ Future<bool> scanMessageAlerts(
             eventId: const Uuid().v4(),
           );
           if (!await valid()) return false;
+          final senderId = row['personId'] as String;
+          if (labels != null &&
+              roomTitles[room] == null &&
+              !roomTitles.containsKey(room)) {
+            roomTitles[room] = await readLabel(
+                () => labels.notificationRoom(room, cancelToken: cancellation));
+          }
+          if (labels != null && !senderNames.containsKey(senderId)) {
+            senderNames[senderId] = await readLabel(() =>
+                labels.notificationSender(senderId, cancelToken: cancellation));
+          }
+          if (!await valid()) return false;
           final outcome = await port.post(
             '${lease.uid}/${lease.epoch}/$roomKey/$message',
             tap,
-            messageNotificationPreview(row),
+            notificationMessageLine(row, senderNames[senderId]),
+            title: notificationRoomTitle(roomTitles[room]),
           );
           if (outcome == MessageAlertPost.rejected) return false;
           if (outcome == MessageAlertPost.posted && ++posted >= 12) {

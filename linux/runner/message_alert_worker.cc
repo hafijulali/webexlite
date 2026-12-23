@@ -211,7 +211,8 @@ FlValue* Post(Worker& worker, AlertState& state, FlValue* args) {
   g_autoptr(GVariant) lease = worker.Authority(state.Read());
   if (!lease) return fl_value_new_string("rejected");
   const auto result = SubmitMessageAlert(worker.portal, reference.c_str(),
-                                         String(args, "body"), worker.cancel);
+                                         String(args, "body"), worker.cancel,
+                                         String(args, "title"));
   if (result == AlertSubmission::kAcknowledged) {
     g_autoptr(GVariant) current = worker.Authority(state.Read());
     if (!current) {

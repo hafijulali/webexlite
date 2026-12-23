@@ -293,7 +293,7 @@ void main() {
               'permission' => permission,
               'initialTap' => null,
               'post' => (() {
-                  expect(call.arguments, {'key': _key, 'tap': tap.toMap(), 'body': 'Fixture'});
+                  expect(call.arguments, {'key': _key, 'tap': tap.toMap(), 'body': 'Fixture', 'title': 'Fixture'});
                   return ++posted == 1 ? 'posted' : 'handled';
                 })(),
               _ => fail('Unexpected foreground method'),
@@ -389,7 +389,10 @@ void main() {
         }
         expect(arguments, {
           'key': '$_uid/2/${fixture.roomUuid}/${fixture.messageUuid}',
-          if (visibility == 'hidden') 'body': 'Message content unavailable',
+          if (visibility == 'hidden') ...{
+            'body': 'Someone • Message content unavailable',
+            'title': 'Verified space',
+          },
           if (expected != null) 'createdAt': expected,
         });
       });
@@ -459,12 +462,14 @@ void main() {
           call.method == 'checkpoint' &&
           (call.arguments as Map)['cursor'] == null);
       if (scenario == 'complete') {
-        expect(http.requests.map((request) => request.uri.path),
-            ['/v1/rooms', '/v1/messages']);
+        expect(http.requests.map((request) => request.uri.pathSegments.take(2).join('/')),
+            ['v1/rooms', 'v1/messages', 'v1/people']);
         expect(http.requests.last.headers['Authorization'],
             'Bearer fixture-access');
         final post = posts.single.arguments as Map;
         expect(post['key'], _key);
+        expect(post['title'], 'Fixture');
+        expect(post['body'], 'Someone • Message content unavailable');
         expect(
             NotificationTapPayload.parse(
                     Map<String, String>.from(post['tap'] as Map))

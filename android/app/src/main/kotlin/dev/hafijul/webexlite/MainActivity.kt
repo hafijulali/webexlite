@@ -16,6 +16,7 @@ class MainActivity : FlutterActivity() {
     internal val notificationEnable by lazy {
         NotificationEnable(this) { alertChannel?.invokeMethod("notificationReport", it) }
     }
+    private var meetingNotificationsChannel: MethodChannel? = null
     private var alertChannel: MethodChannel? = null
     private var startupChannel: MethodChannel? = null
     private var updateChannel: MethodChannel? = null
@@ -27,6 +28,11 @@ class MainActivity : FlutterActivity() {
         MessageAlertWork.suspendStartup(this)
         super.configureFlutterEngine(flutterEngine)
         alertChannel = MessageAlertWork.uiChannel(this, flutterEngine)
+        meetingNotificationsChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger, "webexlite/meeting_notifications"
+        ).also { channel ->
+            channel.setMethodCallHandler { call, reply -> MeetingReminders.handle(this, call, reply) }
+        }
         updateChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "webexlite/updates"
@@ -174,6 +180,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         notificationEnable.cancelLaunch()
+        meetingNotificationsChannel?.setMethodCallHandler(null)
+        meetingNotificationsChannel = null
         alertChannel?.setMethodCallHandler(null)
         recoveryDocuments.dispose()
         super.onDestroy()

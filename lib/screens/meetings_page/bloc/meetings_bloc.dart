@@ -1,4 +1,5 @@
 import '../../../core/services/history_snapshot_pages.dart';
+import '../../../core/services/meeting_notifications.dart';
 import 'dart:async';
 
 import 'package:webexlite/core/services/automatic_database_recovery.dart';
@@ -263,7 +264,9 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             if (!_active || emit.isDone || generation != _generation) return;
             if (stopForHiddenTab()) return;
             if (response['items'] != null) {
-              final meetings = (response['items'] as List)
+              final rows = response['items'] as List;
+              unawaited(meetingNotifications.fetched(webexApis, rows));
+              final meetings = rows
                   .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
                   .toList();
               final nextLink = response['nextLink'] as String?;
@@ -374,7 +377,9 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
           return;
         }
         if (response['items'] is List) {
-          final newMeetings = (response['items'] as List)
+          final rows = response['items'] as List;
+          unawaited(meetingNotifications.fetched(webexApis, rows));
+          final newMeetings = rows
               .map((item) => Meeting.fromJson(item as Map<String, dynamic>))
               .toList();
 

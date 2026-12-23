@@ -354,7 +354,8 @@ FlValue* LinuxAlertForeground::Call(const char* method, FlValue* args) {
       AlertDeliverySuspended(directory_))
     return fl_value_new_string("rejected");
   return fl_value_new_string(
-      SubmitMessageAlert(portal_, id.c_str(), Text(args, "body"), nullptr) == AlertSubmission::kAcknowledged
+      SubmitMessageAlert(portal_, id.c_str(), Text(args, "body"), nullptr,
+                         Text(args, "title")) == AlertSubmission::kAcknowledged
           ? "posted" : "rejected");
 }
 

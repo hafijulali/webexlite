@@ -13,6 +13,7 @@ import 'android_message_alerts.dart';
 import 'app_logging.dart';
 import 'apple_message_alerts.dart';
 import 'desktop_message_alerts.dart';
+import 'webex_rest_transport.dart';
 
 class NotificationIntent {
   const NotificationIntent._(this.roomId, this._session, this._expiresAt);
@@ -32,6 +33,7 @@ class _NotificationSession {
   final seen = <String>{};
   final inflight = <String>{};
   final queued = <String, _NotificationVerification>{};
+  final senderNames = <String, (String?, DateTime)>{};
   final polledRooms = <String, (String, DateTime)>{};
   Timer? pollTimer;
   bool polling = false;
@@ -600,13 +602,37 @@ class MessageNotifications extends ChangeNotifier {
         handled = true;
         return;
       }
-      final body = messageNotificationPreview(message);
+      String? name;
+      final reader = session.api;
+      if (reader is WebexNotificationLabelReader) {
+        final saved = session.senderNames[sender.uuid];
+        if (saved != null &&
+            _clock().isBefore(saved.$2)) {
+          name = saved.$1;
+        } else {
+          try {
+            name = notificationLabel(
+                await (reader as WebexNotificationLabelReader)
+                    .notificationSender(message['personId'] as String)
+                    .timeout(const Duration(seconds: 1)));
+          } catch (_) {
+            // The message is verified even if directory access is unavailable.
+          }
+          if (!active()) return;
+          if (session.senderNames.length >= 128) {
+            session.senderNames.remove(session.senderNames.keys.first);
+          }
+          final ttl = Duration(minutes: name == null ? 1 : 15);
+          session.senderNames[sender.uuid] = (name, _clock().add(ttl));
+        }
+      }
+      final body = notificationMessageLine(message, name);
       final delivery = await _submit(
           session.accountUid != null && session.notificationEpoch != null
               ? RoutedNotificationContent(
                   deliveryKey: deliveryKey,
                   createdAt: createdAt,
-                  title: _clip(room['title'], 120),
+                  title: notificationRoomTitle(room['title']),
                   body: body,
                   target: NotificationTapPayload(
                     roomId: canonicalRoom.id,
@@ -616,7 +642,7 @@ class MessageNotifications extends ChangeNotifier {
                   ),
                   onClick: () => _clicked(canonicalRoom.id, session))
               : NotificationContent(
-                  title: _clip(room['title'], 120),
+                  title: notificationRoomTitle(room['title']),
                   body: body,
                   onClick: () => _clicked(canonicalRoom.id, session)),
           session,
@@ -715,6 +741,7 @@ class MessageNotifications extends ChangeNotifier {
     } catch (_) {
       _diagnose('Notification permission request failed');
       return NotificationPermission.unsupported;
+
     }
   }
 
@@ -742,11 +769,8 @@ class MessageNotifications extends ChangeNotifier {
     }
     return delivery;
   }
-
 }
 
-String _clip(String value, int limit) =>
-    value.length <= limit ? value : '${value.substring(0, limit - 1)}…';
 String _encode(String cluster, String kind, String uuid) =>
     base64.encode(utf8.encode('ciscospark://$cluster/$kind/$uuid'));
 final _uuid = RegExp(

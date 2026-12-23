@@ -112,19 +112,29 @@ void main() {
     final muted = _id('ROOM', '9833aa52-e818-4a47-90d9-afcba058b319');
     lease['favoriteIds'] = [room, muted, room];
     publish(jsonEncode(lease));
-    final http = _SyntheticHttp((request) => _page([
-          {
-            'id': _id('MESSAGE', _messageUuid),
-            'roomId': request.uri.queryParameters['roomId']!,
-            'roomType': 'group',
-            'personId': _id('PEOPLE', '12345678-1234-1234-1234-123456789abd'),
-            'created': lower.add(const Duration(minutes: 1)).toIso8601String(),
-          },
-        ]));
+    final http = _SyntheticHttp((request) {
+      if (request.uri.pathSegments.length == 3) {
+        return ResponseBody.fromString('{}', 403, headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        });
+      }
+      return _page([
+        {
+          'id': _id('MESSAGE', _messageUuid),
+          'roomId': request.uri.queryParameters['roomId']!,
+          'roomType': 'group',
+          'personId': _id('PEOPLE', '12345678-1234-1234-1234-123456789abd'),
+          'created': lower.add(const Duration(minutes: 1)).toIso8601String(),
+        },
+      ]);
+    });
     await runMessageAlertWorker(adapter: http);
+    expect(http.requests.map((r) => r.uri.pathSegments.take(2).join('/')),
+        ['v1/messages', 'v1/rooms', 'v1/people', 'v1/messages']);
     expect(
-        http.requests.map((r) => r.uri.path), ['/v1/messages', '/v1/messages']);
-    expect(http.requests.map((r) => r.uri.queryParameters['roomId']),
+        http.requests
+            .where((r) => r.uri.path == '/v1/messages')
+            .map((r) => r.uri.queryParameters['roomId']),
         [room, muted]);
     expect(calls.where((call) => call.method == 'post'), hasLength(1));
   });
@@ -190,23 +200,31 @@ void main() {
 
     await runMessageAlertWorker(adapter: http);
 
-    expect(http.requests.map((request) => request.uri.path),
-        ['/v1/rooms', '/v1/messages']);
+    expect(
+        http.requests
+            .map((request) => request.uri.pathSegments.take(2).join('/')),
+        ['v1/rooms', 'v1/messages', 'v1/people']);
     for (final request in http.requests) {
       expect(request.uri.origin, 'https://webexapis.com');
       expect(request.method, 'GET');
       expect(request.headers['Authorization'], 'Bearer synthetic-access');
       expect(request.followRedirects, isFalse);
-      expect(request.uri.queryParameters['max'], '50');
+      if (request.uri.pathSegments.length == 2) {
+        expect(request.uri.queryParameters['max'], '50');
+      }
     }
-    final messageQuery = http.requests.last.uri.queryParameters;
+    final messageQuery = http.requests
+        .firstWhere((r) => r.uri.path == '/v1/messages')
+        .uri
+        .queryParameters;
     expect(messageQuery['roomId'], room);
     final upper = DateTime.parse(messageQuery['before']!);
     final post = Map<String, String>.from(
       calls.singleWhere((call) => call.method == 'post').arguments as Map,
     );
     expect(post.remove('delivery'), '$_accountUid/2/$_roomUuid/$_messageUuid');
-    expect(post.remove('body'), 'Message content unavailable');
+    expect(post.remove('body'), 'Someone • Message content unavailable');
+    expect(post.remove('title'), 'Synthetic room');
     final tap = NotificationTapPayload.parse(post);
     expect(tap?.accountUid, _accountUid);
     expect(tap?.notificationEpoch, 2);

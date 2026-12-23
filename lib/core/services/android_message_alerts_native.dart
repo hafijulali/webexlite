@@ -256,11 +256,13 @@ class _AndroidMessageAlertPort implements MessageAlertPort {
 
   @override
   Future<MessageAlertPost> post(
-      String key, NotificationTapPayload tap, String body) async {
+      String key, NotificationTapPayload tap, String body,
+      {String? title}) async {
     final result = await _channel.invokeMethod<String>('post', {
       ...tap.toMap(),
       'delivery': key,
       'body': body,
+      if (title != null) 'title': title,
     });
     return switch (result) {
       'posted' => MessageAlertPost.posted,

@@ -30,6 +30,18 @@ class _Pages implements HttpClientAdapter {
     final uri = options.uri;
     requests.add(uri);
     expect(uri.origin, 'https://webexapis.com');
+    if (uri.pathSegments.length == 3) {
+      final resource = uri.pathSegments[1];
+      expect(uri.pathSegments.last, resource == 'people' ? _other : _room);
+      return ResponseBody.fromString(
+          jsonEncode(resource == 'people'
+              ? {'id': _other, 'displayName': 'Mina'}
+              : {'id': _room, 'type': 'group', 'title': 'Fixture room'}),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType]
+          });
+    }
     final rooms = uri.path == '/v1/rooms';
     final secondPage = uri.queryParameters['cursor'] == 'next';
     expect(uri.queryParameters['roomId'], rooms ? null : _room);
@@ -165,12 +177,16 @@ void main() {
           case 'post':
             final arguments = call.arguments as Map;
             bodies.add(arguments['body']);
+            expect(arguments['title'], 'Fixture room');
             final tap = android ? arguments : arguments['tap'] as Map;
             expect(tap['roomId'], _room);
             expect(tap['accountUid'], _uid);
             expect((arguments[android ? 'delivery' : 'key'] as String),
                 startsWith('$_uid/2/'));
-            if (!android) expect(tap, isNot(contains('body')));
+            if (!android) {
+              expect(tap, isNot(contains('body')));
+              expect(tap, isNot(contains('title')));
+            }
             return 'posted';
           case 'finish':
             finishes.add(call.arguments);
@@ -199,17 +215,24 @@ void main() {
         ],
         reason: diagnostics.join(', '),
       );
-      expect(pages.requests.map((uri) => uri.path),
-          [if (!favorites) '/v1/rooms', '/v1/messages', '/v1/messages']);
-      expect(bodies, [
-        'Synthetic plain text',
-        'Release review',
-        'Plan & review',
-        'New card',
-        'New card',
-        'New attachment',
-        'Message content unavailable',
+      expect(pages.requests.map((uri) => uri.pathSegments.take(2).join('/')), [
+        if (!favorites) 'v1/rooms',
+        'v1/messages',
+        if (favorites) 'v1/rooms',
+        'v1/people',
+        'v1/messages',
       ]);
+      expect(
+          bodies,
+          [
+            'Synthetic plain text',
+            'Release review',
+            'Plan & review',
+            'New card',
+            'New card',
+            'New attachment',
+            'Message content unavailable',
+          ].map((preview) => 'Mina • $preview'));
       for (final body in bodies.cast<String>()) {
         expect(diagnostics.join(' '), isNot(contains(body)));
       }

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meeting_reminder_starts">Starts %1$s at %2$s</string>
+</resources>

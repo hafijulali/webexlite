@@ -48,14 +48,18 @@ class MessageAlertWorkTest {
                 "eventId" to "synthetic-event-$index"
             )
             if (preview != null) fields["body"] = preview
+            fields["title"] = "Fixture room"
             val result = MessageAlertWork.post(context, store, fields, "basic_channel",
                 notify = { _, _, notification ->
+                    assertEquals("Fixture room", notification.extras.getCharSequence(
+                        android.app.Notification.EXTRA_TITLE).toString())
                     assertEquals(expected, notification.extras.getCharSequence(
                         android.app.Notification.EXTRA_TEXT).toString())
                     assertEquals(android.app.Notification.VISIBILITY_PRIVATE, notification.visibility)
                     val tap = org.robolectric.Shadows.shadowOf(notification.contentIntent).savedIntent
                     assertEquals(fields["roomId"], tap.getStringExtra("roomId"))
                     assertNull(tap.getStringExtra("body"))
+                    assertNull(tap.getStringExtra("title"))
                 })
             assertEquals("posted", result)
             assertEquals("seen", MessageAlertWork.post(context, store, fields, "basic_channel",

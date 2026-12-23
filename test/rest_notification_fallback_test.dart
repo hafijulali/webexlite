@@ -95,7 +95,7 @@ void main() {
 
       expect(platform.shown, hasLength(1),
           reason: 'A later own message must not consume an incoming alert.');
-      expect(platform.shown.single.body, 'Newest incoming');
+      expect(platform.shown.single.body, 'Someone • Newest incoming');
       expect(platform.shown.single.title, 'Verified space');
 
       // Reconciliation and a delayed Mercury event must share deduplication.
@@ -142,7 +142,7 @@ void main() {
       expect(api.roomLists, 3);
       expect(api.messageLists, 2);
       expect(platform.shown.map((content) => content.body),
-          ['First incoming', 'Later incoming']);
+          ['Someone • First incoming', 'Someone • Later incoming']);
     } finally {
       notifications.endSession();
       notifications.dispose();
@@ -167,7 +167,7 @@ void main() {
       expect(api.messageLists, 2,
           reason: 'A failed verification must not advance the room watermark.');
       expect(api.messageRequests, 2);
-      expect(platform.shown.single.body, 'Incoming from REST');
+      expect(platform.shown.single.body, 'Someone • Incoming from REST');
 
       await tester.pump(const Duration(seconds: 15));
       expect(api.messageLists, 2);
@@ -195,7 +195,7 @@ void main() {
       platform.failDelivery = false;
       await tester.pump(const Duration(seconds: 15));
       expect(api.messageLists, 2);
-      expect(platform.shown.single.body, 'Incoming from REST');
+      expect(platform.shown.single.body, 'Someone • Incoming from REST');
 
       await tester.pump(const Duration(seconds: 15));
       expect(api.messageLists, 2);
@@ -284,7 +284,7 @@ void main() {
       expect(api.requestedMessageRooms, contains(rooms.last),
           reason: 'Retrying failed rooms must not monopolize every poll.');
       expect(api.messageLists, lessThanOrEqualTo(16));
-      expect(platform.shown.single.body, 'Verified plaintext');
+      expect(platform.shown.single.body, 'Someone • Verified plaintext');
     } finally {
       notifications.endSession();
       notifications.dispose();

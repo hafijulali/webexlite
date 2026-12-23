@@ -84,7 +84,6 @@ void main() {
   const labels = [
     'App theme',
     'Start page',
-    'Chat notifications',
     'Items per page',
     'Cache refresh interval',
   ];
@@ -208,7 +207,6 @@ void main() {
 
       await choose('Cache refresh interval', '5 minutes');
       await choose('Items per page', '31');
-      await choose('Chat notifications', 'Disabled');
       await choose('Start page', 'Calls');
       await choose('App theme', Constants().darkTheme);
       final keys = Constants();
@@ -216,6 +214,11 @@ void main() {
       expect(box.get(keys.maxItemsSettingsKey), 31);
       expect(box.get(keys.landingPageSettingsKey), 1);
       expect(box.get(keys.appThemeSettingsKey), keys.darkTheme);
+      expect(find.text('Chat notifications'), findsNothing);
+      await tester.scrollUntilVisible(find.text('Notifications'), 150);
+      await tester.tap(find.text('Notifications'));
+      await tester.pumpAndSettle();
+      await choose('Chat notifications', 'Disabled');
       expect(prefs.globalEnabled('settings-fixture'), isFalse);
       expect(tester.takeException(), isNull);
     });

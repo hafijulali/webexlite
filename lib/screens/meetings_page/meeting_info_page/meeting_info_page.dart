@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import '../../../core/services/history_snapshot_pages.dart';
+import '../../../core/services/meeting_notifications.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:packer/utils/date_time_utils.dart';
@@ -21,6 +24,7 @@ class MeetingInfoPage extends StatefulWidget {
 
 class _MeetingInfoPageState extends State<MeetingInfoPage> {
   Meeting? _meeting;
+  MeetingStatus? _status;
   bool _isLoading = true;
   String? _error;
 
@@ -49,8 +53,10 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
       final cachedMeeting = await cache?.read('meeting_${widget.meetingId}');
       if (!current()) return;
       if (cachedMeeting != null) {
+        final row = Map<String, dynamic>.from(cachedMeeting);
         setState(() {
-          _meeting = Meeting.fromJson(Map<String, dynamic>.from(cachedMeeting));
+          _meeting = Meeting.fromJson(row);
+          _status = MeetingStatus.fromWebex(row);
           _isLoading = false;
         });
       }
@@ -65,8 +71,9 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
     try {
       final response = await webexApis.getMeeting(widget.meetingId);
       if (!current()) return;
-      if (response['id'] != null) {
+      if (response['id'] == widget.meetingId) {
         final meeting = Meeting.fromJson(response);
+        unawaited(meetingNotifications.fetched(webexApis, [response]));
         // Cache the meeting details
         try {
           await cache?.putAll({'meeting_${widget.meetingId}': response});
@@ -76,6 +83,7 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
         if (!current()) return;
         setState(() {
           _meeting = meeting;
+          _status = MeetingStatus.fromWebex(response);
           _isLoading = false;
         });
       } else {
@@ -145,7 +153,8 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
         _buildHeader(),
         const SizedBox(height: 16),
         _buildDetails(),
-        if (_meeting!.webLink != null) ...[
+        if (_meeting!.webLink != null &&
+            _status != MeetingStatus.cancelled) ...[
           const SizedBox(height: 16),
           _buildActions(),
         ],
@@ -159,15 +168,10 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
         padding: const EdgeInsets.all(16),
         child: Row(
           children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Theme.of(context)
-                    .colorScheme
-                    .primary
-                    .withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(12),
-              ),
+            CircleAvatar(
+              radius: 40,
+              backgroundColor:
+                  Theme.of(context).colorScheme.primary.withValues(alpha: 0.1),
               child: Icon(
                 Icons.video_call,
                 color: Theme.of(context).colorScheme.primary,
@@ -205,6 +209,14 @@ class _MeetingInfoPageState extends State<MeetingInfoPage> {
         'End Time',
         formatDateTime(_meeting!.end),
         Icons.schedule,
+      ));
+    }
+
+    if (_status case final status?) {
+      items.add(_buildInfoRow(
+        'Status',
+        status.label,
+        Icons.monitor_heart_outlined,
       ));
     }
 

@@ -22,7 +22,8 @@ enum class AlertSubmission { kAcknowledged, kUnacknowledged, kInvalidId };
 // The caller must authorize the run and reserve this opaque UUID durably
 // before submitting. Keep one UUID per delivery ledger entry across processes.
 AlertSubmission SubmitMessageAlert(GDBusProxy* portal, const char* id,
-                                   const char* body, GCancellable* cancellable);
+                                   const char* body, GCancellable* cancellable,
+                                   const char* title = nullptr);
 AlertSubmission RemoveMessageAlert(GDBusProxy* portal, const char* id,
                                    GCancellable* cancellable);
 

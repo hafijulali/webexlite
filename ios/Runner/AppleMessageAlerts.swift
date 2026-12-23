@@ -524,7 +524,8 @@ final class AppleMessageAlerts {
     if next.backgroundIDs.count > 128 { next.backgroundIDs.removeFirst() }
     guard AppleAlertStore.save(next) else { return reply("rejected") }
 
-    let request = Self.notification(id: id, tap: tap, body: input["body"] as? String)
+    let request = Self.notification(id: id, tap: tap, body: input["body"] as? String,
+      title: input["title"] as? String)
     guard run === current, current.remaining > 0, now < lease.expiry else {
       return reply("rejected")
     }
@@ -540,21 +541,23 @@ final class AppleMessageAlerts {
     }
   }
 
-  static func notification(id: Int, tap: [String: String], body: String?) -> UNNotificationRequest {
+  static func notification(id: Int, tap: [String: String], body: String?, title: String? = nil) -> UNNotificationRequest {
     let preview = body?.trimmingCharacters(in: .whitespacesAndNewlines)
     let resolvedBody = preview.flatMap { $0.isEmpty ? nil : $0 } ?? "Message content unavailable"
+    let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let room = cleanTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "WebexLite"
     let model = NotificationModel()
     let message = NotificationContentModel()
     message.id = id
     message.channelKey = Self.messagesChannel
-    message.title = "WebexLite"
+    message.title = room
     message.body = resolvedBody
     message.payload = tap.mapValues { Optional($0) }
     message.createdSource = .Local
     message.createdLifeCycle = .Background
     model.content = message
     let content = UNMutableNotificationContent()
-    content.title = "WebexLite"
+    content.title = room
     content.body = resolvedBody
     content.sound = .default
     NotificationBuilder.newInstance().setUserInfoContent(

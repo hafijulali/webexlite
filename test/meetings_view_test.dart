@@ -624,6 +624,55 @@ void main() {
     expect(find.text('Meeting first'), findsOneWidget);
   });
 
+  for (final (wire, label) in [
+    ('scheduled', 'Scheduled'),
+    ('inProgress', 'In Progress'),
+    ('canceled', 'Cancelled'),
+  ]) {
+    testWidgets('Meeting details show authoritative $label and copy SIP',
+        (tester) async {
+      const sip = 'cedar@meet.example.invalid';
+      api.details = () async => {
+            ...meeting('first'),
+            'state': wire,
+            'sipAddress': sip,
+            'webLink': 'https://meet.example.invalid/cedar',
+          };
+      String? copied;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(() =>
+          messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      await tester.pumpWidget(Provider<WebexApis>.value(
+        value: api,
+        child: const MaterialApp(home: MeetingInfoPage(meetingId: 'first')),
+      ));
+      await tester.pumpAndSettle();
+      final status = find.widgetWithText(ListTile, 'Status');
+      expect(find.descendant(of: status, matching: find.text(label)),
+          findsOneWidget);
+      expect(
+          find.descendant(
+              of: status, matching: find.byIcon(Icons.monitor_heart_outlined)),
+          findsOneWidget);
+      final address = find.widgetWithText(ListTile, 'SIP Address');
+      expect(find.descendant(of: address, matching: find.text(sip)),
+          findsOneWidget);
+      await tester.ensureVisible(address);
+      await tester
+          .tap(find.descendant(of: address, matching: find.byIcon(Icons.copy)));
+      expect(copied, sip);
+      expect(find.text('Join Meeting'),
+          wire == 'canceled' ? findsNothing : findsOneWidget);
+    });
+  }
+
   testWidgets('closing meeting details ignores a late successful response',
       (tester) async {
     final pending = Completer<Map<String, dynamic>>();

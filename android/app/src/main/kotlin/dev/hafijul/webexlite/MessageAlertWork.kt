@@ -644,7 +644,7 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
             val body = fields["body"]?.takeIf { it.isNotBlank() } ?: "Message content unavailable"
             val notification = NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.res_notification_icon)
-                .setContentTitle("WebexLite")
+                .setContentTitle(fields["title"]?.takeIf { it.isNotBlank() } ?: "WebexLite")
                 .setContentText(body)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)

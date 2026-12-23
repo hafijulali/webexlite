@@ -315,6 +315,11 @@ void main() {
         child: MaterialApp(home: SettingsPage(notifications: notifications))));
     await tester.pumpAndSettle();
     expect(platform.permissionRequests, 0);
+    expect(find.text('Enable notifications'), findsNothing);
+    await tester.scrollUntilVisible(find.text('Notifications'), 250,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(find.text('Notifications'));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Enable notifications'), 400,
         scrollable: find.byType(Scrollable).first);
     await tester.tap(find.text('Enable notifications'));
@@ -324,6 +329,8 @@ void main() {
         find.text(
             'Notifications are blocked. Allow them in browser or system settings.'),
         findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Send Test Notification'), 200,
         scrollable: find.byType(Scrollable).first);
     expect(

@@ -7,7 +7,6 @@ import '../../../init.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/cache_strategy.dart';
 import '../../core/services/important_updates_interval.dart';
-import '../../core/services/notification_platform.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_notification_preferences.dart';
 import '../../core/services/app_update_controller.dart';
@@ -15,7 +14,7 @@ import '../../core/services/app_updates.dart';
 import 'app_updates_page.dart';
 import 'settings_choice_tile.dart';
 import 'app_theme/app_theme.dart';
-import 'chat_notification_settings.dart';
+import 'notifications_page.dart';
 import 'thread_expansion_settings.dart';
 import '../accounts_page/accounts_page.dart';
 import '../accounts_page/account_action_errors.dart';
@@ -44,8 +43,6 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  MessageNotifications get _notifications =>
-      widget.notifications ?? messageNotifications;
   late int _cacheExpiryTime;
 
   Widget _cacheExpiryTimeDropdown(BuildContext context) {
@@ -235,52 +232,6 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  ListTile _sendTestNotification(BuildContext context) {
-    return ListTile(
-      leading: const Icon(Icons.notification_add_outlined),
-      title: const Text('Send Test Notification'),
-      subtitle: const Text('Show a local notification on this device.'),
-      onTap: () async {
-        final result = await _notifications.sendTest();
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(switch (result) {
-          NotificationDelivery.submitted =>
-            'Notification submitted. Device settings may silence it.',
-          NotificationDelivery.permissionRequired =>
-            'Choose Enable notifications first.',
-          NotificationDelivery.denied =>
-            'Notifications are blocked. Allow them in browser or system settings.',
-          NotificationDelivery.unsupported =>
-            'Notifications are unavailable on this device or app session.',
-          NotificationDelivery.failed =>
-            'Could not submit a notification. Check View Logs and device notification settings.',
-        })));
-      },
-    );
-  }
-
-  ListTile _enableNotifications(BuildContext context) => ListTile(
-        leading: const Icon(Icons.notifications_active_outlined),
-        title: const Text('Enable notifications'),
-        subtitle: const Text('Allow incoming message alerts on this device.'),
-        onTap: () async {
-          final permission = await _notifications.enable();
-          if (!context.mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text(switch (permission) {
-            NotificationPermission.granted =>
-              'Notifications enabled. You can send a test notification.',
-            NotificationPermission.denied =>
-              'Notifications are blocked. Allow them in browser or system settings.',
-            NotificationPermission.notRequested =>
-              'Permission was not granted. You can try again.',
-            NotificationPermission.unsupported =>
-              'Notifications are unavailable on this device or app session.',
-          })));
-        },
-      );
-
   Widget _importantUpdatesInterval() {
     final store = accountPreferencesDatabase;
     final generation = currentAccountGeneration;
@@ -348,14 +299,19 @@ class _SettingsPageState extends State<SettingsPage> {
       appTheme(context),
       landingPage(context),
       const ThreadExpansionSettings(),
-      ChatNotificationSettings(
-        preferences:
-            widget.notificationPreferences ?? chatNotificationPreferences,
-        notifications: _notifications,
-        accountId: widget.accountId,
+      ListTile(
+        leading: const Icon(Icons.notifications_outlined),
+        title: const Text('Notifications'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => NotificationsPage(
+            preferences:
+                widget.notificationPreferences ?? chatNotificationPreferences,
+            notifications: widget.notifications ?? messageNotifications,
+            accountId: widget.accountId,
+          ),
+        )),
       ),
-      _enableNotifications(context),
-      _sendTestNotification(context),
       _section(context, 'Local data'),
       maxItemsLimit(context),
       _cacheExpiryTimeDropdown(context),

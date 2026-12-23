@@ -10,6 +10,8 @@ import 'package:webexapis/webexapis.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/core/services/webex_service_session.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:webexlite/core/services/message_notifications.dart';
 import 'package:webexlite/core/services/notification_platform.dart';
 import 'package:webexlite/core/services/notification_tap_payload.dart';
@@ -25,7 +27,22 @@ final meId = base64.encode(
 final otherId = base64.encode(
     utf8.encode('ciscospark://us/PEOPLE/77777777-7777-4777-8777-777777777777'));
 
-class NotificationApi implements WebexApis {
+class NotificationApi implements WebexApis, WebexNotificationLabelReader {
+  String? senderName;
+  final senderRequests = <String>[];
+
+  @override
+  Future<String?> notificationSender(String id,
+      {CancelToken? cancelToken}) async {
+    senderRequests.add(id);
+    return senderName;
+  }
+
+  @override
+  Future<String?> notificationRoom(String id,
+          {CancelToken? cancelToken}) async =>
+      null;
+
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnsupportedError('${invocation.memberName}');
@@ -263,10 +280,13 @@ void main() {
       'REST fallback notifies without a Mercury event and deduplicates both paths',
       (tester) async {
     bindPollingFixture();
+    api.senderName = '  Mina  ';
     preparePolledMessage();
     notifications.startRestFallback(api);
     await tester.pump();
-    expect(platform.shown.single.body, 'Verified plaintext');
+    expect(platform.shown.single.title, 'Verified space');
+    expect(api.senderRequests, [otherId]);
+    expect(platform.shown.single.body, 'Mina • Verified plaintext');
     await notifications.handleEvent(event());
     await tester.pump(const Duration(seconds: 15));
     expect(platform.shown, hasLength(1));
@@ -336,7 +356,7 @@ void main() {
       'authoritative incoming message uses activity id and verified EU cluster',
       () async {
     await notifications.handleEvent(event());
-    expect(platform.shown.single.body, 'Verified plaintext');
+    expect(platform.shown.single.body, 'Someone • Verified plaintext');
     expect(platform.shown.single.title, 'Verified space');
     expect(api.requestedRooms, [roomId]);
     expect(platform.shown.single.body, isNot(contains('ENCRYPTED')));
@@ -350,21 +370,33 @@ void main() {
       'files': ['https://example.com/file']
     };
     await notifications.handleEvent(event(verb: 'share'));
-    expect(platform.shown.single.body, 'New attachment');
+    expect(platform.shown.single.body, 'Someone • New attachment');
   });
   for (final (fields, body) in [
-    ({'markdown': '**Release** [notes](https://example.invalid/private)'},
-      'Release notes'),
-    ({'html': '<div>Plan &amp; review</div><script>ignore()</script><p>Next</p>'},
-      'Plan & review Next'),
-    ({
-      'attachments': [
-        {'contentType': 'application/vnd.microsoft.card.adaptive'}
-      ]
-    }, 'New card'),
+    (
+      {'markdown': '**Release** [notes](https://example.invalid/private)'},
+      'Release notes'
+    ),
+    (
+      {
+        'html':
+            '<div>Plan &amp; review</div><script>ignore()</script><p>Next</p>'
+      },
+      'Plan & review Next'
+    ),
+    (
+      {
+        'attachments': [
+          {'contentType': 'application/vnd.microsoft.card.adaptive'}
+        ]
+      },
+      'New card'
+    ),
     ({'isVoiceClip': true}, 'New voice message'),
-    ({'text': '  ', 'html': '<style>ignore</style>'},
-      'Message content unavailable'),
+    (
+      {'text': '  ', 'html': '<style>ignore</style>'},
+      'Message content unavailable'
+    ),
     ({'text': '${'x' * 238}👨‍👩‍👧!'}, '${'x' * 238}…'),
   ]) {
     test('verified message produces preview: $body', () async {
@@ -375,7 +407,7 @@ void main() {
         ...fields,
       };
       await notifications.handleEvent(event());
-      expect(platform.shown.single.body, body);
+      expect(platform.shown.single.body, 'Someone • $body');
     });
   }
   test('self messages never notify', () async {

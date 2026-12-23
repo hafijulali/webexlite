@@ -81,8 +81,27 @@ abstract interface class WebexSearchReader {
       required CancelToken cancelToken});
 }
 
+abstract interface class WebexNotificationLabelReader {
+  Future<String?> notificationSender(String id, {CancelToken? cancelToken});
+  Future<String?> notificationRoom(String id, {CancelToken? cancelToken});
+}
+
 class _OwnedRestApi extends WebexApis
-    implements WebexTeamsReader, WebexSearchReader, WebexRoomStatusReader {
+    implements
+        WebexTeamsReader,
+        WebexSearchReader,
+        WebexRoomStatusReader,
+        WebexNotificationLabelReader {
+  late final _labels = _WebexCollectionReader(_rest);
+
+  @override
+  Future<String?> notificationSender(String id, {CancelToken? cancelToken}) =>
+      _labels.notificationSender(id, cancelToken: cancelToken);
+
+  @override
+  Future<String?> notificationRoom(String id, {CancelToken? cancelToken}) =>
+      _labels.notificationRoom(id, cancelToken: cancelToken);
+
   static const _noRedirectRequest = 'webexlite.noRedirectRequest';
   static final _linkTarget = RegExp(r'[ \t,]*<([^>]*)>');
   static final _linkParameter = RegExp(
@@ -395,9 +414,38 @@ WebexSearchReader createWebexBackgroundPageReader(Dio dio, String token) {
 
 const _previewAttachments = 'webexlite.workerPreviewAttachments';
 
-class _WebexCollectionReader implements WebexSearchReader {
+class _WebexCollectionReader
+    implements WebexSearchReader, WebexNotificationLabelReader {
   _WebexCollectionReader(this._rest);
   final Dio _rest;
+  late final _messaging =
+      WebexMessagingGenerated(dio: _rest, interceptors: const []);
+
+  @override
+  Future<String?> notificationSender(String id,
+      {CancelToken? cancelToken}) async {
+    final response = await _messaging.getPeopleApi().getPersonDetails(
+      personId: id,
+      cancelToken: cancelToken,
+      extra: const {_OwnedRestApi._noRedirectRequest: true},
+    );
+    return !response.isRedirect && response.data?.id == id
+        ? response.data?.displayName
+        : null;
+  }
+
+  @override
+  Future<String?> notificationRoom(String id,
+      {CancelToken? cancelToken}) async {
+    final response = await _messaging.getRoomsApi().getRoomDetails(
+      roomId: id,
+      cancelToken: cancelToken,
+      extra: const {_OwnedRestApi._noRedirectRequest: true},
+    );
+    return !response.isRedirect && response.data?.id == id
+        ? response.data?.title
+        : null;
+  }
 
   @override
   Future<WebexSearchPage> searchPage(String resource, String query,

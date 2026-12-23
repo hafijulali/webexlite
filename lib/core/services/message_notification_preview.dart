@@ -14,6 +14,27 @@ final _whitespace = RegExp(r'\s+');
 bool _isAdaptiveCardAttachment(Object? attachment) =>
     attachment is Map && attachment['contentType'] == _adaptiveCardType;
 
+String? notificationLabel(Object? value, {int limit = 80}) {
+  if (value is! String || value.isEmpty) return null;
+  final cleaned = (value.length > 1024 ? value.substring(0, 1024) : value)
+      .replaceAll(_controlCharacters, '')
+      .replaceAll(_whitespace, ' ')
+      .trim();
+  if (cleaned.isEmpty) return null;
+  final graphemes = cleaned.characters;
+  return graphemes.length <= limit
+      ? cleaned
+      : '${graphemes.take(limit - 1).join()}…';
+}
+
+String notificationRoomTitle(Object? roomTitle) =>
+    notificationLabel(roomTitle, limit: 120) ?? 'Conversation';
+
+String notificationMessageLine(Map<String, dynamic> message, Object? sender) {
+  final name = notificationLabel(sender, limit: 48) ?? 'Someone';
+  return '$name • ${messageNotificationPreview(message)}';
+}
+
 /// A bounded, plain-text body for an already verified incoming message.
 String messageNotificationPreview(Map<String, dynamic> message) {
   for (final field in ['text', 'markdown', 'html']) {

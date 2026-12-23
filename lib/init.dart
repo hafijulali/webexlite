@@ -34,6 +34,7 @@ import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
 import 'core/services/important_updates_interval.dart';
 import 'core/services/message_notifications.dart';
+import 'core/services/meeting_notifications.dart';
 import 'core/services/message_drafts.dart';
 import 'core/services/notification_platform.dart';
 import 'core/services/app_logging.dart';
@@ -573,6 +574,7 @@ Future<void> Function()? databaseRestoreUiBarrier;
 /// untouched. The caller must not release the lock if shutdown fails.
 Future<void> stopServicesForStartupExit() async {
   ++currentAccountGeneration;
+  unawaited(meetingNotifications.bind(null, null));
   messageDrafts.detach();
   await messageDrafts.drain;
   activeWebexApi.value = null;
@@ -594,6 +596,7 @@ Future<void> stopServicesForStartupExit() async {
 Future<void> pauseServicesForDatabaseRestore(
     {WebexServiceSession? services}) async {
   ++currentAccountGeneration;
+  unawaited(meetingNotifications.bind(null, null));
   messageDrafts.detach();
   accountPreferencesDatabase = null;
   currentUserEmail = null;
@@ -640,6 +643,7 @@ Future<WebexApis?> resumeServicesAfterDatabaseRestore(
 Future<void> clearCurrentAccountIdentity() async {
   ++currentAccountGeneration;
   messageNotifications.endSession();
+  unawaited(meetingNotifications.bind(null, null));
   currentUserEmail = null;
   if (_canonicalAccounts || useLegacyDatabases) {
     await currentUserDatabase?.delete('me');
@@ -1139,6 +1143,7 @@ WebexServiceSession _accountSession(
 
 void _publishAccountContext(AccountContext? context) {
   final api = context?.api;
+  unawaited(meetingNotifications.bind(api, context?.account));
   if (context != null) {
     _refreshBindings[context.api]?.acceptCanonical(context.account);
   }

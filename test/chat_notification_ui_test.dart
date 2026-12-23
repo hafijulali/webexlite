@@ -127,6 +127,13 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> openNotifications(WidgetTester tester) async {
+    final entry = find.text('Notifications');
+    await tester.scrollUntilVisible(entry, 150);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+  }
+
   for (final width in [390.0, 1129.0]) {
     testWidgets('Important Updates Interval at ${width.toInt()}px',
         (tester) async {
@@ -182,8 +189,8 @@ void main() {
     expect(find.text('Use Message Overlay'), findsNothing);
     expect(find.text('Use overlay for sending messages instead of a new page'),
         findsNothing);
-    expect(find.byKey(const ValueKey('chat-notifications-global')),
-        findsOneWidget);
+    expect(find.text('Notifications'), findsOneWidget);
+    expect(find.byKey(const ValueKey('chat-notifications-global')), findsNothing);
     expect(find.text('App theme'), findsOneWidget);
     expect((app.settingsDatabase! as _SettingsBox).reads,
         isNot(contains('MessageOverlay')));
@@ -199,8 +206,8 @@ void main() {
     expect(find.text('Show subtitle in list items'), findsNothing);
     expect(find.byIcon(Icons.subtitles_outlined), findsNothing);
     expect(find.text('App theme'), findsOneWidget);
-    expect(find.byKey(const ValueKey('chat-notifications-global')),
-        findsOneWidget);
+    expect(find.text('Notifications'), findsOneWidget);
+    expect(find.byKey(const ValueKey('chat-notifications-global')), findsNothing);
     expect((app.settingsDatabase! as _SettingsBox).reads,
         isNot(contains('Subtitle')));
     expect(tester.takeException(), isNull);
@@ -241,6 +248,7 @@ void main() {
       (tester) async {
     final prefs = preferences();
     await mountSettings(tester, prefs);
+    await openNotifications(tester);
     final dropdown = find.byKey(const ValueKey('chat-notifications-global'));
     expect(dropdown, findsOneWidget);
     await tester.ensureVisible(dropdown);
@@ -259,6 +267,7 @@ void main() {
       (tester) async {
     final prefs = preferences(failWrite: true);
     await mountSettings(tester, prefs);
+    await openNotifications(tester);
     final dropdown = find.byKey(const ValueKey('chat-notifications-global'));
     expect(dropdown, findsOneWidget);
     await tester.ensureVisible(dropdown);

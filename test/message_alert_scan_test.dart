@@ -101,7 +101,8 @@ class _Port implements MessageAlertPort {
 
   @override
   Future<MessageAlertPost> post(
-      String key, NotificationTapPayload tap, String body) async {
+      String key, NotificationTapPayload tap, String body,
+      {String? title}) async {
     if (!ledger.add(key)) return MessageAlertPost.handled;
     if (loseFirstPost) {
       loseFirstPost = false;
