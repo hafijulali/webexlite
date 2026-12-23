@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
@@ -23,6 +24,21 @@ class _Coordinator extends Fake implements AccountCoordinator {
 
 class _Boxes extends Fake implements AccountBoxes {}
 
+class _RoomCache extends Fake implements Box<dynamic> {
+  _RoomCache(this.data);
+
+  final Map<String, dynamic> data;
+
+  @override
+  bool get isOpen => true;
+
+  @override
+  dynamic get(dynamic key, {dynamic defaultValue}) => data[key] ?? defaultValue;
+
+  @override
+  Future<void> put(dynamic key, dynamic value) async => data[key] = value;
+}
+
 class _Adapter implements HttpClientAdapter {
   _Adapter(this.type);
 
@@ -30,6 +46,7 @@ class _Adapter implements HttpClientAdapter {
   final requests = <RequestOptions>[];
   bool? announcement = true;
   String? presence = 'meeting';
+  int roomCode = 200;
   int personCode = 200;
   String detailsPerson = 'peer';
   bool paginate = false;
@@ -48,6 +65,12 @@ class _Adapter implements HttpClientAdapter {
     var code = 200;
     switch (request.uri.path) {
       case '/v1/rooms/demo':
+        code = roomCode;
+        if (code != 200) {
+          return ResponseBody.fromString(
+              '{"message":"Fixture room metadata unavailable"}', code,
+              headers: headers);
+        }
         data = {
           'id': 'demo',
           'type': type,
@@ -140,8 +163,46 @@ Future<void> _refresh(WidgetTester tester) async {
 
 void main() {
   tearDown(() {
+    app.roomsDatabase = null;
     app.accountCoordinator = null;
     app.activeWebexApi.value = null;
+  });
+
+  testWidgets('a fresh typeless snapshot still resolves direct presence',
+      (tester) async {
+    app.roomsDatabase = _RoomCache({
+      '_roomProfile.v1:demo': {
+        'data': {'id': 'demo', 'title': 'Cached Avery'},
+        'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+      }
+    });
+    final fixture = _Adapter('direct');
+    await tester.pumpWidget(_page(_bind(fixture)));
+    await tester.pumpAndSettle();
+    expect(find.text('In a meeting'), findsOneWidget);
+    expect(fixture.requests.map((request) => request.uri.path),
+        ['/v1/rooms/demo', '/v1/memberships', '/v1/people/peer']);
+  });
+
+  testWidgets('direct presence refresh works when room metadata refresh fails',
+      (tester) async {
+    app.roomsDatabase = _RoomCache({
+      '_roomProfile.v1:demo': {
+        'data': {'id': 'demo', 'type': 'direct', 'title': 'Cached Avery'},
+        'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+      }
+    });
+    final fixture = _Adapter('direct');
+    await tester.pumpWidget(_page(_bind(fixture)));
+    await tester.pumpAndSettle();
+    expect(find.text('In a meeting'), findsOneWidget);
+    fixture
+      ..roomCode = 403
+      ..presence = 'OutOfOffice';
+    await _refresh(tester);
+    expect(find.text('Out of office'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(find.text('Cached Avery'), findsWidgets);
   });
 
   testWidgets('compact direct details use the peer and clear missing presence',

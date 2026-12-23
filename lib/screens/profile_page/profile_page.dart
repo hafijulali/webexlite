@@ -202,7 +202,8 @@ class _ProfilePageState extends State<ProfilePage> {
             _profileData = data;
             _isLoading = false;
           });
-          if (fresh && !force) {
+          // A snapshot without a type cannot select the status API.
+          if (fresh && !force && data['type'] != null) {
             loadRoomStatus(roomId, data['type']);
             return;
           }
@@ -270,6 +271,14 @@ class _ProfilePageState extends State<ProfilePage> {
     } catch (_) {
       if (!ownsRequest()) {
         return;
+      }
+      final roomId = widget.roomId;
+      if (roomId != null &&
+          _profileData?['id'] == roomId &&
+          _profileData?['type'] == 'direct') {
+        // Cached room metadata can identify a direct room. Presence still
+        // requires a fresh roster and a fresh peer lookup on this account.
+        loadRoomStatus(roomId, 'direct');
       }
       setState(() {
         _error = 'Could not load this profile. Try again.';
