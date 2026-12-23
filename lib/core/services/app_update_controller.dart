@@ -73,6 +73,7 @@ class AppUpdateController extends ChangeNotifier {
   int _generation = 0;
   Timer? _timer;
   DateTime? _lastAttempt;
+  DateTime? _releaseApiRetryAt;
   CancelToken? _cancelToken;
   Future<void> _preferenceWrites = Future<void>.value();
   final Map<String, int> _preferenceRevisions = {};
@@ -143,6 +144,8 @@ class AppUpdateController extends ChangeNotifier {
     _progress = null;
     _emit();
     var autoDownload = false;
+    final elapsed = Stopwatch()..start();
+    var checkStep = 'installedVersion';
     _Version? installed;
     try {
       installed = _Version.parse(
@@ -150,46 +153,62 @@ class AppUpdateController extends ChangeNotifier {
       if (installed == null) throw const FormatException();
       if (!_active(generation)) return;
       _cancelToken = CancelToken();
-      final response = await _client
-          .get<Object?>(
-            _api,
-            cancelToken: _cancelToken,
-            options: Options(
-              followRedirects: false,
-              sendTimeout: const Duration(seconds: 15),
-              receiveTimeout: const Duration(seconds: 20),
-              headers: {
-                'Accept': 'application/vnd.github+json',
-                'User-Agent': 'WebexLite-Updater'
-              },
-            ),
-          )
-          .timeout(const Duration(seconds: 30));
+      checkStep = 'releaseLookup';
+      final publicLatest = platform.platform == 'macos'
+          ? await _publicLatestVersion(_cancelToken!)
+          : null;
       if (!_active(generation)) return;
-      if (response.statusCode != 200 || response.data is! Map) {
-        throw const FormatException();
-      }
-      final data = response.data as Map;
-      final tag = data['tag_name'];
-      final latest = tag is String ? _Version.parse(tag) : null;
-      if (latest == null ||
-          data['draft'] == true ||
-          data['prerelease'] == true) {
-        throw const FormatException();
+      Map? data;
+      var latest = publicLatest;
+      if (latest == null || latest.newerThan(installed)) {
+        if (_releaseApiRetryAt?.isAfter(_now()) ?? false) {
+          throw const _ReleaseApiRateLimited();
+        }
+        final response = await _client
+            .get<Object?>(
+              _api,
+              cancelToken: _cancelToken,
+              options: Options(
+                followRedirects: false,
+                sendTimeout: const Duration(seconds: 15),
+                receiveTimeout: const Duration(seconds: 20),
+                headers: {
+                  'Accept': 'application/vnd.github+json',
+                  'User-Agent': 'WebexLite-Updater'
+                },
+              ),
+            )
+            .timeout(const Duration(seconds: 30));
+        if (!_active(generation)) return;
+        checkStep = 'releaseMetadata';
+        if (response.statusCode != 200 || response.data is! Map) {
+          throw const FormatException();
+        }
+        data = response.data as Map;
+        final tag = data['tag_name'];
+        latest = tag is String ? _Version.parse(tag) : null;
+        if (latest == null ||
+            data['draft'] == true ||
+            data['prerelease'] == true) {
+          throw const FormatException();
+        }
       }
       if (!latest.newerThan(installed)) {
+        checkStep = 'settings';
         await _clearReady();
         if (!_active(generation)) return;
         _phase = AppUpdatePhase.current;
         _status = 'You are using the latest stable version.';
       } else {
+        final release = data!;
+        final tag = release['tag_name'];
         final releaseUri = Uri.parse('$_repo/releases/tag/$tag');
-        if (data['html_url'] != releaseUri.toString() ||
-            data['assets'] is! List) {
+        if (release['html_url'] != releaseUri.toString() ||
+            release['assets'] is! List) {
           throw const FormatException();
         }
         final names = _assetNames(latest.text);
-        final assets = data['assets'] as List;
+        final assets = release['assets'] as List;
         for (final name in names) {
           final matches =
               assets.whereType<Map>().where((a) => a['name'] == name).toList();
@@ -249,12 +268,24 @@ class AppUpdateController extends ChangeNotifier {
           autoDownload = false;
         }
       }
+      checkStep = 'settings';
       await _saveSetting(_lastCheckKey, _now().toUtc().toIso8601String());
-    } catch (_) {
+    } catch (error) {
       if (_active(generation)) {
         autoDownload = false;
         _cancelToken?.cancel();
-        _fail('Could not check for updates. Try again later.');
+        final response = error is DioException ? error.response : null;
+        final rateLimited = error is _ReleaseApiRateLimited ||
+            (response != null && _recordReleaseRateLimit(response));
+        final errorType = error is DioException
+            ? error.type.name
+            : error.runtimeType.toString();
+        debugPrint('App update check failed: phase=$checkStep '
+            'durationMs=${elapsed.elapsedMilliseconds} '
+            'error=$errorType httpStatus=${response?.statusCode ?? "none"}');
+        _fail(rateLimited
+            ? 'GitHub is limiting update checks. Try again later.'
+            : 'Could not check for updates. Try again later.');
         if (previousAsset != null &&
             previousDownload != null &&
             (installed == null ||
@@ -294,6 +325,67 @@ class AppUpdateController extends ChangeNotifier {
         _automaticDownloads) {
       await download();
     }
+  }
+
+  // GitHub's public latest link can confirm that no update is needed.
+  // Newer versions still require the REST release and verified asset metadata.
+  Future<_Version?> _publicLatestVersion(CancelToken token) async {
+    final latest = Uri.parse('$_repo/releases/latest');
+    try {
+      final response = await _client
+          .getUri<String>(
+            latest,
+            cancelToken: token,
+            options: Options(
+              followRedirects: false,
+              responseType: ResponseType.plain,
+              receiveTimeout: const Duration(seconds: 10),
+              validateStatus: (status) => status == 302,
+              headers: {'User-Agent': 'WebexLite-Updater'},
+            ),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode != 302) return null;
+      final location = response.headers['location'];
+      if (location == null || location.length != 1) return null;
+      final target = latest.resolve(location.single);
+      final tag = target.pathSegments.lastOrNull;
+      final version = tag == null ? null : _Version.parse(tag);
+      if (version == null ||
+          target.toString() != '$_repo/releases/tag/v${version.text}') {
+        return null;
+      }
+      return version;
+    } on DioException {
+      return null;
+    } on FormatException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
+
+  bool _recordReleaseRateLimit(Response<dynamic> response) {
+    final headers = response.headers;
+    final exhausted = headers['x-ratelimit-remaining']?.firstOrNull == '0';
+    final retryAfter = int.tryParse(headers['retry-after']?.firstOrNull ?? '');
+    if (response.statusCode != 429 &&
+        (response.statusCode != 403 || (!exhausted && retryAfter == null))) {
+      return false;
+    }
+    final now = _now();
+    final reset = int.tryParse(headers['x-ratelimit-reset']?.firstOrNull ?? '');
+    var retryAt = now.add(const Duration(minutes: 1));
+    if (exhausted && reset != null && reset > 0 && reset <= 8640000000000) {
+      final resetAt = DateTime.fromMillisecondsSinceEpoch(reset * 1000);
+      if (resetAt.isAfter(now)) retryAt = resetAt;
+    }
+    if (retryAfter != null && retryAfter > 0 && retryAfter <= 2147483647) {
+      final retryAfterTime = now.add(Duration(seconds: retryAfter));
+      if (retryAfterTime.isAfter(retryAt)) retryAt = retryAfterTime;
+    }
+    _releaseApiRetryAt = retryAt;
+    return true;
   }
 
   List<String> _assetNames(String version) {
@@ -588,6 +680,10 @@ class AppUpdateController extends ChangeNotifier {
     _client.close(force: true);
     super.dispose();
   }
+}
+
+class _ReleaseApiRateLimited implements Exception {
+  const _ReleaseApiRateLimited();
 }
 
 class _Version {

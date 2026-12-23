@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'package:webexapis/routes/rooms/model.dart';
 import 'package:webexapis/webexapis.dart';
 import '../accounts/account_model.dart' show validateAccountUid;
+import 'message_notification_preview.dart';
 import 'notification_platform.dart';
 import 'chat_notification_preferences.dart';
 import 'notification_tap_payload.dart';
@@ -599,19 +600,14 @@ class MessageNotifications extends ChangeNotifier {
         handled = true;
         return;
       }
-      final text = message['text'];
-      final body = text is String && text.trim().isNotEmpty
-          ? text.trim()
-          : (message['files'] is List && (message['files'] as List).isNotEmpty
-              ? 'New attachment'
-              : 'New message');
+      final body = messageNotificationPreview(message);
       final delivery = await _submit(
           session.accountUid != null && session.notificationEpoch != null
               ? RoutedNotificationContent(
                   deliveryKey: deliveryKey,
                   createdAt: createdAt,
                   title: _clip(room['title'], 120),
-                  body: _clip(body, 240),
+                  body: body,
                   target: NotificationTapPayload(
                     roomId: canonicalRoom.id,
                     accountUid: session.accountUid!,
@@ -621,7 +617,7 @@ class MessageNotifications extends ChangeNotifier {
                   onClick: () => _clicked(canonicalRoom.id, session))
               : NotificationContent(
                   title: _clip(room['title'], 120),
-                  body: _clip(body, 240),
+                  body: body,
                   onClick: () => _clicked(canonicalRoom.id, session)),
           session,
           deliveryKey: deliveryKey,

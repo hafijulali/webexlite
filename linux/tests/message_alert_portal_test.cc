@@ -26,6 +26,7 @@ constexpr char kInterfaceXml[] = R"xml(
 struct Fixture {
   int received = 0;
   bool has_notification = false;
+  guint bodies_received = 0;
 };
 
 void HandleCall(GDBusConnection*, const gchar*, const gchar*, const gchar*,
@@ -55,7 +56,10 @@ void HandleCall(GDBusConnection*, const gchar*, const gchar*, const gchar*,
     g_assert_true(
         g_variant_lookup(payload, "default-action-target", "&s", &target));
     g_assert_cmpstr(title, ==, "WebexLite");
-    g_assert_cmpstr(body, ==, "New message");
+    const char* expected[] = {"Synthetic message", "Review & plan",
+                              "New attachment", "Message content unavailable"};
+    g_assert_cmpuint(fixture.bodies_received, <, G_N_ELEMENTS(expected));
+    g_assert_cmpstr(body, ==, expected[fixture.bodies_received++]);
     g_assert_cmpstr(action, ==, webexlite::kAlertAction);
     g_assert_cmpstr(target, ==, id);
     fixture.has_notification = true;
@@ -124,28 +128,31 @@ void TestPortal() {
   g_assert_no_error(error);
 
   g_assert_true(webexlite::SubmitMessageAlert(proxy, "account/room/message",
-                                             nullptr) ==
+                                             nullptr, nullptr) ==
                 AlertSubmission::kInvalidId);
   g_assert_true(webexlite::RemoveMessageAlert(proxy, "", nullptr) ==
                 AlertSubmission::kInvalidId);
-  g_assert_true(webexlite::SubmitMessageAlert(proxy, kDeniedId, nullptr) ==
+  g_assert_true(webexlite::SubmitMessageAlert(proxy, kDeniedId, nullptr, nullptr) ==
                 AlertSubmission::kUnacknowledged);
   const gint64 started = g_get_monotonic_time();
-  g_assert_true(webexlite::SubmitMessageAlert(proxy, kNoReplyId, nullptr) ==
+  g_assert_true(webexlite::SubmitMessageAlert(proxy, kNoReplyId, nullptr, nullptr) ==
                 AlertSubmission::kUnacknowledged);
   g_assert_cmpint(g_get_monotonic_time() - started, <, 5 * G_USEC_PER_SEC);
-  g_assert_true(webexlite::SubmitMessageAlert(proxy, kMessageId, nullptr) ==
-                AlertSubmission::kAcknowledged);
+  for (const char* body : {"Synthetic message", "Review & plan", "New attachment",
+                           static_cast<const char*>(nullptr)}) {
+    g_assert_true(webexlite::SubmitMessageAlert(proxy, kMessageId, body, nullptr) ==
+                  AlertSubmission::kAcknowledged);
+  }
   g_assert_true(webexlite::RemoveMessageAlert(proxy, kMessageId, nullptr) ==
                 AlertSubmission::kAcknowledged);
 
   g_autoptr(GCancellable) cancelled = g_cancellable_new();
   g_cancellable_cancel(cancelled);
-  g_assert_true(webexlite::SubmitMessageAlert(proxy, kMessageId, cancelled) ==
+  g_assert_true(webexlite::SubmitMessageAlert(proxy, kMessageId, nullptr, cancelled) ==
                 AlertSubmission::kUnacknowledged);
   g_main_loop_quit(loop);
   server.join();
-  g_assert_cmpint(fixture.received, ==, 4);
+  g_assert_cmpint(fixture.received, ==, 7);
   g_assert_false(fixture.has_notification);
 }
 

@@ -54,18 +54,35 @@ class FakePlatform implements AppUpdatePlatform {
 class FakeAdapter implements HttpClientAdapter {
   Future<Map<String, Object?>> Function() respond;
   int requests = 0;
+  int publicRequests = 0;
+  String? publicLocation;
+  ResponseBody? apiFailure;
   final started = Completer<void>();
   FakeAdapter(this.respond);
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.uri.toString() ==
+        'https://github.com/hafijulali/webexlite/releases/latest') {
+      publicRequests++;
+      expect(options.followRedirects, isFalse);
+      expect(
+          options.headers.keys.any((k) => k.toLowerCase() == 'authorization'),
+          isFalse);
+      final location = publicLocation;
+      return ResponseBody.fromString('', location == null ? 404 : 302,
+          headers: {
+            if (location != null) 'location': [location],
+          });
+    }
     requests++;
     if (!started.isCompleted) started.complete();
-    expect(options.uri.toString(),
-        'https://api.github.com/repos/hafijulali/webexlite/releases/latest');
     expect(options.followRedirects, isFalse);
     expect(options.headers.keys.any((k) => k.toLowerCase() == 'authorization'),
         isFalse);
+    expect(options.uri.toString(),
+        'https://api.github.com/repos/hafijulali/webexlite/releases/latest');
+    if (apiFailure case final response?) return response;
     return ResponseBody.fromString(jsonEncode(await respond()), 200, headers: {
       Headers.contentTypeHeader: ['application/json']
     });
@@ -107,6 +124,7 @@ void main() {
       Future<void> Function(String, Object)? save,
       Future<String> Function()? currentVersion,
       Object? Function(String)? read,
+      DateTime Function()? now,
       bool automaticAllowed = false}) {
     final dio = Dio()..httpClientAdapter = adapter;
     return AppUpdateController(
@@ -119,6 +137,7 @@ void main() {
             },
         beforeHandoff: beforeHandoff,
         client: dio,
+        now: now,
         automaticAllowed: automaticAllowed);
   }
 
@@ -129,6 +148,84 @@ void main() {
     controller = create();
   });
   tearDown(() => controller.dispose());
+
+  test('macOS confirms current stable without consuming REST quota', () async {
+    platform.platform = 'macos';
+    adapter.publicLocation = '/hafijulali/webexlite/releases/tag/v0.2.5';
+    await controller.check();
+    expect(controller.phase, AppUpdatePhase.current);
+    expect(controller.candidate, isNull);
+    expect(adapter.publicRequests, 1);
+    expect(adapter.requests, 0);
+  });
+
+  test('a newer public release uses verified macOS REST assets', () async {
+    platform.platform = 'macos';
+    adapter.publicLocation =
+        'https://github.com/hafijulali/webexlite/releases/tag/v0.3.0';
+    const name = 'webexlite-0.3.0-macos-universal.zip';
+    final metadata = release();
+    final asset = (metadata['assets'] as List).single as Map;
+    asset['name'] = name;
+    asset['browser_download_url'] =
+        'https://github.com/hafijulali/webexlite/releases/download/v0.3.0/$name';
+    adapter.respond = () async => metadata;
+    await controller.check();
+    expect(controller.phase, AppUpdatePhase.available);
+    expect(controller.candidate?.name, name);
+    expect(adapter.requests, 1);
+
+    asset['digest'] = 'sha256:invalid';
+    await controller.check();
+    expect(controller.phase, AppUpdatePhase.error);
+    expect(controller.candidate, isNull);
+    expect(platform.downloads, 0);
+  });
+
+  for (final location in [
+    'https://example.invalid/hafijulali/webexlite/releases/tag/v0.2.5',
+    '/other/webexlite/releases/tag/v0.2.5',
+    '/hafijulali/webexlite/releases/tag/v0.2.5-rc.1',
+    '/hafijulali/webexlite/releases/tag/v0.2.5?unexpected=1',
+  ]) {
+    test('macOS ignores an untrusted latest redirect: $location', () async {
+      platform.platform = 'macos';
+      adapter.publicLocation = location;
+      await controller.check();
+      expect(adapter.requests, 1);
+      expect(controller.phase, AppUpdatePhase.unsupported);
+      expect(controller.candidate, isNull);
+    });
+  }
+
+  test('REST rate limit reports backoff and waits until reset', () async {
+    controller.dispose();
+    var now = DateTime.utc(2026, 1, 1);
+    final reset = now.add(const Duration(minutes: 5));
+    platform.platform = 'macos';
+    adapter.publicLocation = '/hafijulali/webexlite/releases/tag/v0.3.0';
+    adapter.apiFailure = ResponseBody.fromString(
+        '{"message":"synthetic private response detail"}', 403,
+        headers: {
+          Headers.contentTypeHeader: ['application/json'],
+          'x-ratelimit-remaining': ['0'],
+          'x-ratelimit-reset': ['${reset.millisecondsSinceEpoch ~/ 1000}'],
+        });
+    controller = create(now: () => now);
+    await controller.check();
+    expect(controller.phase, AppUpdatePhase.error);
+    expect(controller.status, contains('GitHub is limiting'));
+    expect(controller.status, isNot(contains('synthetic private')));
+    await controller.check();
+    expect(adapter.requests, 1);
+    expect(controller.candidate, isNull);
+
+    adapter.apiFailure = null;
+    now = reset.add(const Duration(seconds: 1));
+    await controller.check();
+    expect(adapter.requests, 2);
+    expect(controller.phase, AppUpdatePhase.unsupported);
+  });
 
   test('manual check selects exact newer stable asset without downloading',
       () async {

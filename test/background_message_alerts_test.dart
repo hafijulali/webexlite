@@ -206,6 +206,7 @@ void main() {
       calls.singleWhere((call) => call.method == 'post').arguments as Map,
     );
     expect(post.remove('delivery'), '$_accountUid/2/$_roomUuid/$_messageUuid');
+    expect(post.remove('body'), 'Message content unavailable');
     final tap = NotificationTapPayload.parse(post);
     expect(tap?.accountUid, _accountUid);
     expect(tap?.notificationEpoch, 2);

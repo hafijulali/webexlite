@@ -123,16 +123,24 @@ class RunnerTests: XCTestCase {
     let roomID = Data("ciscospark://us/ROOM/\(room)".utf8).base64EncodedString()
     let tap = ["version": "1", "roomId": roomID, "accountUid": uid,
                "notificationEpoch": "1", "eventId": UUID().uuidString.lowercased()]
-    let notice = AppleMessageAlerts.notification(id: 1_500_000_001, tap: tap)
-    let json = try XCTUnwrap(notice.content.userInfo["notificationJson"] as? String)
-    let model = try XCTUnwrap(
-      JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
-    )
-    let content = try XCTUnwrap(model["content"] as? [String: Any])
-    XCTAssertEqual(content["payload"] as? [String: String], tap)
-    XCTAssertEqual(content["channelKey"] as? String, "basic_channel")
-    XCTAssertEqual(notice.identifier, "1500000001")
-    XCTAssertEqual(notice.content.body, "New message")
+    for (preview, expected) in [
+      ("Synthetic preview", "Synthetic preview"),
+      ("Release & review", "Release & review"),
+      ("New attachment", "New attachment"),
+      (nil, "Message content unavailable"),
+    ] {
+      let notice = AppleMessageAlerts.notification(id: 1_500_000_001, tap: tap, body: preview)
+      let json = try XCTUnwrap(notice.content.userInfo["notificationJson"] as? String)
+      let model = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+      )
+      let content = try XCTUnwrap(model["content"] as? [String: Any])
+      XCTAssertEqual(content["payload"] as? [String: String], tap)
+      XCTAssertEqual(content["channelKey"] as? String, "basic_channel")
+      XCTAssertEqual(content["body"] as? String, expected)
+      XCTAssertEqual(notice.identifier, "1500000001")
+      XCTAssertEqual(notice.content.body, expected)
+    }
   }
 
 }

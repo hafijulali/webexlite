@@ -48,6 +48,15 @@ enum AppDebugEvent {
   personSearchDirectRoom,
   personSearchRoute,
   messageSend,
+  messageSendConfirmation,
+  messageSendAccount,
+  messageSendTarget,
+  messageSendPayload,
+  messageSendStoredClear,
+  messageSendFieldClear,
+  messageDraftHydrate,
+  messageDraftWatchAfterClear,
+  messageDraftInputAfterClear,
   notificationDelivery,
   attachmentImage,
 }
@@ -69,6 +78,9 @@ enum AppDebugOutcome {
   denied,
   unsupported,
   permissionRequired,
+  matched,
+  different,
+  skipped,
 }
 
 bool get appDebugLoggingEnabled => _debugEnabled?.call() ?? false;

@@ -55,7 +55,7 @@ void main() {
       final platform = NativeNotificationPlatform();
       final result = await platform.show(RoutedNotificationContent(
         title: 'Fixture',
-        body: 'Fixture',
+        body: 'Fixture <b>literal</b> & text',
         target: NotificationTapPayload(
           roomId: fixture.roomId,
           accountUid: _uid,
@@ -78,6 +78,7 @@ void main() {
         final content = submissions.single.arguments['content'] as Map;
         expect(content['id'], reservation ?? greaterThan(0));
         expect(content['channelKey'], 'basic_channel');
+        expect(content['body'], 'Fixture ‹b›literal‹/b› & text');
       }
       expect(pluginCalls.map((call) => call.method),
           isNot(contains('requestNotifications')));

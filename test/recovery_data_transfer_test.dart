@@ -254,4 +254,30 @@ void main() {
       expect(model.preview.applications, 1);
     });
   }
+
+  testWidgets('standalone recovery inspects only after file selection',
+      (tester) async {
+    final model = _Data();
+    await tester.pumpWidget(MaterialApp(
+        home: RecoveryDataPage(
+            action: RecoveryDataAction.import,
+            operations: model,
+            standalone: true)));
+    await tester.pumpAndSettle();
+    expect(model.inspections, 0);
+    await tester.tap(find.text('Choose local backup'));
+    await tester.pumpAndSettle();
+    expect(model.inspections, 1);
+    expect(find.text('Validated synthetic backup'), findsOneWidget);
+    await tester.tap(find.text('Review and apply'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(model.preview.applications, 0);
+    await tester.tap(find.text('Review and apply'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Apply backup'));
+    await tester.pumpAndSettle();
+    expect(model.preview.applications, 1);
+  });
 }

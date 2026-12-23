@@ -641,10 +641,12 @@ class MessageAlertWork(context: Context, parameters: WorkerParameters) :
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val issued = fields.getValue("roomId") + "/" + fields.getValue("accountUid") +
                 "/" + fields.getValue("notificationEpoch")
+            val body = fields["body"]?.takeIf { it.isNotBlank() } ?: "Message content unavailable"
             val notification = NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.res_notification_icon)
                 .setContentTitle("WebexLite")
-                .setContentText("New message")
+                .setContentText(body)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(tap)

@@ -99,17 +99,20 @@ bool AlertPortalPermission(GDBusConnection* bus) {
 }
 
 AlertSubmission SubmitMessageAlert(GDBusProxy* portal, const char* id,
-                                   GCancellable* cancellable) {
+                                   const char* body, GCancellable* cancellable) {
   if (!IsAlertId(id)) return AlertSubmission::kInvalidId;
   if (g_cancellable_is_cancelled(cancellable)) {
     return AlertSubmission::kUnacknowledged;
+  }
+  if (!body || !*body || !g_utf8_validate(body, -1, nullptr)) {
+    body = "Message content unavailable";
   }
   GVariantBuilder payload;
   g_variant_builder_init(&payload, G_VARIANT_TYPE_VARDICT);
   g_variant_builder_add(&payload, "{sv}", "title",
                         g_variant_new_string("WebexLite"));
   g_variant_builder_add(&payload, "{sv}", "body",
-                        g_variant_new_string("New message"));
+                        g_variant_new_string(body));
   g_variant_builder_add(&payload, "{sv}", "default-action",
                         g_variant_new_string(kAlertAction));
   g_variant_builder_add(&payload, "{sv}", "default-action-target",

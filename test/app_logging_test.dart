@@ -8,17 +8,29 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logger/logger.dart' as lg;
+import 'package:provider/provider.dart';
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/core/services/android_message_alerts_native.dart';
 import 'package:webexlite/core/services/app_logging.dart';
 import 'package:webexlite/core/services/webex_rest_transport.dart';
 import 'package:webexlite/init.dart' as app;
+import 'package:webexlite/screens/messages_page/widgets/message_composer.dart';
 import 'package:webexlite/screens/settings_page/settings_page.dart';
 
 class _ReleaseDefault extends lg.LogFilter {
   @override
   bool shouldLog(lg.LogEvent event) => false;
+}
+
+class _ComposerApi extends Fake implements WebexApis {
+  bool confirm = true;
+
+  @override
+  Future<Map<String, dynamic>> postMessage(
+          Map<String, dynamic> message) async =>
+      {if (confirm) 'id': 'private-synthetic-message-id'};
 }
 
 class _LogPicker extends FilePicker {
@@ -155,6 +167,8 @@ void main() {
     await tester.runAsync(() async {
       logAppDebug(
           AppDebugEvent.personSearchDirectRoom, AppDebugOutcome.complete);
+      logAppDebug(
+          AppDebugEvent.messageSendFieldClear, AppDebugOutcome.complete);
       await Future<void>.delayed(Duration.zero);
     });
     await tester.tap(toggle);
@@ -174,6 +188,50 @@ void main() {
     expect(find.textContaining('personSearchDirectRoom'), findsOneWidget);
     expect(find.textContaining('personSearchLookup'), findsNothing);
     expect(find.textContaining('personSearchRoute'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('send diagnostics are content-free and trace one subsequent edit',
+      (tester) async {
+    final logger = (await tester
+        .runAsync(() => createAppLogger(debugEnabled: () => true)))!;
+    addTearDown(logger.dispose);
+    final api = _ComposerApi();
+    await tester.pumpWidget(Provider<WebexApis>.value(
+      value: api,
+      child: const MaterialApp(
+        home: Scaffold(body: MessageComposer(roomId: 'private-synthetic-room')),
+      ),
+    ));
+    final field = find.byKey(const ValueKey('message-draft'));
+    final send = find.byTooltip('Send message');
+    await tester.enterText(field, 'private-synthetic-draft');
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, 'private-synthetic-new-draft');
+    await tester.pump();
+    await tester.enterText(field, 'private-synthetic-other-draft');
+    await tester.pump();
+    api.confirm = false;
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+
+    var text = '';
+    for (var i = 0; i < 5; i++) {
+      text = (await tester.runAsync(logger.logFile.readAsString))!;
+      await tester.pump();
+    }
+    expect(text, contains('messageSendConfirmation outcome=complete'));
+    expect(text, contains('messageSendConfirmation outcome=unavailable'));
+    expect(text, contains('messageSendAccount outcome=matched'));
+    expect(text, contains('messageSendTarget outcome=matched'));
+    expect(text, contains('messageSendPayload outcome=matched'));
+    expect(text, contains('messageSendStoredClear outcome=skipped'));
+    expect(text, contains('messageSendFieldClear outcome=started'));
+    expect(text, contains('messageSendFieldClear outcome=complete'));
+    expect('messageDraftInputAfterClear'.allMatches(text), hasLength(1));
+    expect(text, isNot(contains('private-synthetic')));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

@@ -313,8 +313,41 @@ class _OwnedRestApi extends WebexApis
 WebexSearchReader createWebexBackgroundPageReader(Dio dio, String token) {
   dio.options.followRedirects = false;
   dio.options.headers['Authorization'] = 'Bearer $token';
+  dio.interceptors.add(InterceptorsWrapper(onResponse: (response, handler) {
+    final data = response.data;
+    if (response.requestOptions.uri.path == '/v1/messages' &&
+        data is Map &&
+        data['items'] is List) {
+      // The generated list model expects enterprise file objects in
+      // attachments. Preserve only type hints for worker previews so cards
+      // can neither fail deserialization nor lose their contentType.
+      final attachments = <String, List<Map<String, String?>>>{};
+      final rows = <Object?>[];
+      for (final row in data['items'] as List) {
+        if (row is Map && row['id'] is String && row['attachments'] is List) {
+          attachments[row['id'] as String] = [
+            for (final item in (row['attachments'] as List).whereType<Map>())
+              if (item.isNotEmpty)
+                {
+                  'contentType': item['contentType'] is String
+                      ? item['contentType'] as String
+                      : null,
+                },
+          ];
+          rows.add({...row}..remove('attachments'));
+        } else {
+          rows.add(row);
+        }
+      }
+      response.data = {...data, 'items': rows};
+      response.extra[_previewAttachments] = attachments;
+    }
+    handler.next(response);
+  }));
   return _WebexCollectionReader(dio);
 }
+
+const _previewAttachments = 'webexlite.workerPreviewAttachments';
 
 class _WebexCollectionReader implements WebexSearchReader {
   _WebexCollectionReader(this._rest);
@@ -400,8 +433,14 @@ class _WebexCollectionReader implements WebexSearchReader {
     if (continuation != null && !valid(continuation)) {
       throw const FormatException('Invalid next page');
     }
+    final attachments = response.extra[_previewAttachments] as Map?;
     return (
-      rows: rows.map((row) => Map<String, dynamic>.from(row as Map)).toList(),
+      rows: rows.map((row) {
+        final item = Map<String, dynamic>.from(row as Map);
+        final hints = attachments?[item['id']];
+        if (hints != null) item['attachments'] = hints;
+        return item;
+      }).toList(),
       next: continuation,
     );
   }

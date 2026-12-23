@@ -207,7 +207,7 @@ class NativeNotificationPlatform
         return NotificationDelivery.unsupported;
       }
       final result = await postDesktopMessageAlert(deliveryKey, content.target,
-          createdAt: content.createdAt);
+          body: content.body, createdAt: content.createdAt);
       return generation != _routeGeneration ||
               result == MessageAlertPost.rejected
           ? NotificationDelivery.failed
@@ -243,7 +243,12 @@ class NativeNotificationPlatform
             ? options.androidIcon
             : null,
         title: content.title,
-        body: content.body,
+        // Awesome Notifications treats angle brackets as markup, even for
+        // an already formatted preview. Keep literal tags visible as text.
+        body: content.body.replaceAllMapped(
+          RegExp(r'<[^>]*>'),
+          (match) => match[0]!.replaceAll('<', '‹').replaceAll('>', '›'),
+        ),
         payload: content is RoutedNotificationContent
             ? content.target.toMap()
             : {'data': '$id'},

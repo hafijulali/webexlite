@@ -56,7 +56,7 @@ Future<void> rememberVisibleAppleMessageAlert(String key) async {
   }
 }
 
-Future<void> runAppleMessageAlertWorker() async {
+Future<void> runAppleMessageAlertWorker({HttpClientAdapter? adapter}) async {
   WidgetsFlutterBinding.ensureInitialized();
   final authority = CancelToken();
   _worker.setMethodCallHandler((call) async {
@@ -75,6 +75,7 @@ Future<void> runAppleMessageAlertWorker() async {
       authority: authority,
       timeLimit: remaining,
       scanBudget: remaining,
+      adapter: adapter,
       activity: (result) => _worker.invokeMethod<void>('activity', result),
     );
   } finally {
@@ -139,10 +140,12 @@ class _ApplePort implements MessageAlertPort {
   Future<void> defer(int until) => _worker.invokeMethod<void>('defer', until);
 
   @override
-  Future<MessageAlertPost> post(String key, NotificationTapPayload tap) async {
+  Future<MessageAlertPost> post(
+      String key, NotificationTapPayload tap, String body) async {
     final result = await _worker.invokeMethod<String>('post', {
       'key': key,
       'tap': tap.toMap(),
+      'body': body,
     });
     return switch (result) {
       'posted' => MessageAlertPost.posted,

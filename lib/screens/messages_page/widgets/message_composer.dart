@@ -44,6 +44,7 @@ class _MessageComposerState extends State<MessageComposer> {
       (previous, next) => _sending ? previous : next);
   bool _sending = false;
   bool _failed = false;
+  bool _traceDraftAfterClear = false;
   int _roomGeneration = 0;
   int _targetGeneration = 0;
   WebexApis? _api;
@@ -108,8 +109,18 @@ class _MessageComposerState extends State<MessageComposer> {
           _accountGeneration != currentAccountGeneration ||
           stored?.revision == _draftRevision) return;
       setState(() => _applyStoredDraft(stored));
+      _traceDraftReturn(AppDebugEvent.messageDraftWatchAfterClear);
     });
     _applyStoredDraft(lease.read(_draftTarget));
+    if (_controller.text.isNotEmpty) {
+      logAppDebug(AppDebugEvent.messageDraftHydrate, AppDebugOutcome.complete);
+    }
+  }
+
+  void _traceDraftReturn(AppDebugEvent source) {
+    if (!_traceDraftAfterClear || _controller.text.isEmpty) return;
+    _traceDraftAfterClear = false;
+    logAppDebug(source, AppDebugOutcome.complete);
   }
 
   void _applyStoredDraft(StoredMessageDraft? stored) {
@@ -125,6 +136,7 @@ class _MessageComposerState extends State<MessageComposer> {
 
   void _resetDraft() {
     _roomGeneration++;
+    _traceDraftAfterClear = false;
     _draftChanges?.cancel();
     _draftChanges = null;
     _draftLease = null;
@@ -297,6 +309,7 @@ class _MessageComposerState extends State<MessageComposer> {
       _restoreTargetDraft();
     } else if (oldWidget.parentId != widget.parentId) {
       _targetGeneration++;
+      _traceDraftAfterClear = false;
       if (_draftLease != null) {
         _resetDraft();
         _restoreTargetDraft();
@@ -309,12 +322,14 @@ class _MessageComposerState extends State<MessageComposer> {
   Future<void> _send() async {
     final draft = _controller.text;
     if (_accountGeneration != currentAccountGeneration) {
+      logAppDebug(AppDebugEvent.messageSendAccount, AppDebugOutcome.stale);
       _accountGeneration = currentAccountGeneration;
       setState(_resetDraft);
       return;
     }
     if (_sending || draft.trim().isEmpty || widget.roomId.isEmpty) return;
     final generation = _roomGeneration;
+    final accountGeneration = _accountGeneration;
     final onSent = widget.onSent;
     final targetGeneration = _targetGeneration;
     final sentLease = _draftLease;
@@ -324,36 +339,79 @@ class _MessageComposerState extends State<MessageComposer> {
       _sending = true;
       _failed = false;
     });
+    _traceDraftAfterClear = false;
     final readOnlyFrame = WidgetsBinding.instance.endOfFrame;
     bool isSameSession() =>
         mounted &&
         generation == _roomGeneration &&
         _accountGeneration == currentAccountGeneration;
     final clock = appDebugLoggingEnabled ? (Stopwatch()..start()) : null;
+    void trace(AppDebugEvent event, AppDebugOutcome outcome) {
+      if (clock != null) logAppDebug(event, outcome);
+    }
+
+    trace(AppDebugEvent.messageSend, AppDebugOutcome.started);
     var outcome = AppDebugOutcome.failed;
     try {
       final sentMessage = _controller.message(
           roomId: sentTarget.roomId, parentId: sentTarget.parentId);
       final result = await _api!.postMessage(sentMessage);
+      final confirmed = result['id'] != null;
+      trace(AppDebugEvent.messageSendConfirmation,
+          confirmed ? AppDebugOutcome.complete : AppDebugOutcome.unavailable);
       // Never discard a draft until the server confirms a created message.
-      if (result['id'] == null) throw StateError('Message was not confirmed');
+      if (!confirmed) throw StateError('Message was not confirmed');
       clock?.stop();
       outcome = AppDebugOutcome.complete;
       final sameSession = isSameSession();
-      final clearDraft = sameSession &&
-          _targetGeneration == targetGeneration &&
+      final sameTarget = mounted &&
+          generation == _roomGeneration &&
+          _targetGeneration == targetGeneration;
+      final comparePayload = sameSession && sameTarget;
+      final clearDraft = comparePayload &&
           mapEquals(
               sentMessage,
               _controller.message(
                   roomId: sentTarget.roomId, parentId: sentTarget.parentId));
+      trace(
+          AppDebugEvent.messageSendAccount,
+          accountGeneration == currentAccountGeneration
+              ? AppDebugOutcome.matched
+              : AppDebugOutcome.stale);
+      trace(AppDebugEvent.messageSendTarget,
+          sameTarget ? AppDebugOutcome.matched : AppDebugOutcome.stale);
+      trace(
+          AppDebugEvent.messageSendPayload,
+          clearDraft
+              ? AppDebugOutcome.matched
+              : comparePayload
+                  ? AppDebugOutcome.different
+                  : AppDebugOutcome.skipped);
       // The editor can return to the submitted content after an IME update.
       // If the composer moved on, only its original revision can be cleared.
       final revision = clearDraft ? _draftRevision : sentRevision;
-      if (revision != null) {
-        sentLease?.clearIfRevision(sentTarget, revision);
+      final cleared = revision == null
+          ? null
+          : sentLease?.clearIfRevision(sentTarget, revision);
+      trace(
+          AppDebugEvent.messageSendStoredClear,
+          cleared == null
+              ? AppDebugOutcome.skipped
+              : cleared
+                  ? AppDebugOutcome.complete
+                  : AppDebugOutcome.stale);
+      if (!clearDraft) {
+        trace(AppDebugEvent.messageSendFieldClear, AppDebugOutcome.skipped);
       }
       if (!sameSession) return;
-      if (clearDraft) _applyStoredDraft(null);
+      if (clearDraft) {
+        trace(AppDebugEvent.messageSendFieldClear, AppDebugOutcome.started);
+        _applyStoredDraft(null);
+        final empty = _controller.text.isEmpty;
+        trace(AppDebugEvent.messageSendFieldClear,
+            empty ? AppDebugOutcome.complete : AppDebugOutcome.failed);
+        _traceDraftAfterClear = clock != null && empty;
+      }
       // A fast confirmation must still retire the old keyboard connection.
       await readOnlyFrame;
       if (!isSameSession()) return;
@@ -472,6 +530,8 @@ class _MessageComposerState extends State<MessageComposer> {
                   focusNode: _focus,
                   controller: _controller,
                   inputFormatters: [_sendInputFormatter],
+                  onChanged: (_) => _traceDraftReturn(
+                      AppDebugEvent.messageDraftInputAfterClear),
                   readOnly: _sending,
                   minLines: 1,
                   maxLines: 6,

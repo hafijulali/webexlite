@@ -293,7 +293,7 @@ void main() {
               'permission' => permission,
               'initialTap' => null,
               'post' => (() {
-                  expect(call.arguments, {'key': _key, 'tap': tap.toMap()});
+                  expect(call.arguments, {'key': _key, 'tap': tap.toMap(), 'body': 'Fixture'});
                   return ++posted == 1 ? 'posted' : 'handled';
                 })(),
               _ => fail('Unexpected foreground method'),
@@ -389,6 +389,7 @@ void main() {
         }
         expect(arguments, {
           'key': '$_uid/2/${fixture.roomUuid}/${fixture.messageUuid}',
+          if (visibility == 'hidden') 'body': 'Message content unavailable',
           if (expected != null) 'createdAt': expected,
         });
       });

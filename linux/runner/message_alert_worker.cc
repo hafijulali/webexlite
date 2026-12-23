@@ -210,7 +210,8 @@ FlValue* Post(Worker& worker, AlertState& state, FlValue* args) {
   if (reservation != AlertReservation::kReserved) return fl_value_new_string("rejected");
   g_autoptr(GVariant) lease = worker.Authority(state.Read());
   if (!lease) return fl_value_new_string("rejected");
-  const auto result = SubmitMessageAlert(worker.portal, reference.c_str(), worker.cancel);
+  const auto result = SubmitMessageAlert(worker.portal, reference.c_str(),
+                                         String(args, "body"), worker.cancel);
   if (result == AlertSubmission::kAcknowledged) {
     g_autoptr(GVariant) current = worker.Authority(state.Read());
     if (!current) {

@@ -29,6 +29,42 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [33])
 class MessageAlertWorkTest {
     @Test
+    fun postsPreviewWithoutPuttingItInTapIntentOrDeliveryLedger() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = context.getSharedPreferences("preview-test", Context.MODE_PRIVATE)
+        val fixtures = listOf(
+            "Synthetic message" to "Synthetic message",
+            "Review & plan" to "Review & plan",
+            "New attachment" to "New attachment",
+            null to "Message content unavailable"
+        )
+        fixtures.forEachIndexed { index, (preview, expected) ->
+            val fields = mutableMapOf(
+                "delivery" to "synthetic-delivery-$index",
+                "version" to "1",
+                "roomId" to "synthetic-room",
+                "accountUid" to "synthetic-account",
+                "notificationEpoch" to "2",
+                "eventId" to "synthetic-event-$index"
+            )
+            if (preview != null) fields["body"] = preview
+            val result = MessageAlertWork.post(context, store, fields, "basic_channel",
+                notify = { _, _, notification ->
+                    assertEquals(expected, notification.extras.getCharSequence(
+                        android.app.Notification.EXTRA_TEXT).toString())
+                    assertEquals(android.app.Notification.VISIBILITY_PRIVATE, notification.visibility)
+                    val tap = org.robolectric.Shadows.shadowOf(notification.contentIntent).savedIntent
+                    assertEquals(fields["roomId"], tap.getStringExtra("roomId"))
+                    assertNull(tap.getStringExtra("body"))
+                })
+            assertEquals("posted", result)
+            assertEquals("seen", MessageAlertWork.post(context, store, fields, "basic_channel",
+                notify = { _, _, _ -> error("Duplicate notification") }))
+            assertTrue(store.all.values.none { it.toString().contains(expected) })
+        }
+    }
+
+    @Test
     fun scheduleKeepsOneNetworkConstrainedPeriodicJobAndRetriesFailures() {
         val context = RuntimeEnvironment.getApplication()
         var invocations = 0

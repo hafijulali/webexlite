@@ -38,9 +38,10 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     esac
 
     case "$remote_ref" in
-        refs/tags/v*)
+        refs/tags/*)
             tag=${remote_ref#refs/tags/}
-            is_release_tag "$tag" || continue
+            is_release_tag "$tag" ||
+                fail "$remote_ref: tags must use vX.Y.Z or vX.Y.Z-prerelease."
             ;;
         refs/heads/next)
             tag=

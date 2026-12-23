@@ -352,6 +352,32 @@ void main() {
     await notifications.handleEvent(event(verb: 'share'));
     expect(platform.shown.single.body, 'New attachment');
   });
+  for (final (fields, body) in [
+    ({'markdown': '**Release** [notes](https://example.invalid/private)'},
+      'Release notes'),
+    ({'html': '<div>Plan &amp; review</div><script>ignore()</script><p>Next</p>'},
+      'Plan & review Next'),
+    ({
+      'attachments': [
+        {'contentType': 'application/vnd.microsoft.card.adaptive'}
+      ]
+    }, 'New card'),
+    ({'isVoiceClip': true}, 'New voice message'),
+    ({'text': '  ', 'html': '<style>ignore</style>'},
+      'Message content unavailable'),
+    ({'text': '${'x' * 238}👨‍👩‍👧!'}, '${'x' * 238}…'),
+  ]) {
+    test('verified message produces preview: $body', () async {
+      api.messageOverride = {
+        'id': messageId,
+        'roomId': roomId,
+        'personId': otherId,
+        ...fields,
+      };
+      await notifications.handleEvent(event());
+      expect(platform.shown.single.body, body);
+    });
+  }
   test('self messages never notify', () async {
     api.sender = meId;
     await notifications.handleEvent(event());

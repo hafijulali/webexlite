@@ -94,7 +94,9 @@ void Method(GDBusConnection*, const gchar*, const gchar*, const gchar* iface,
     g_assert_true(g_uuid_string_is_valid(id));
     if (g_str_equal(method, "AddNotification")) {
       g_autoptr(GVariant) payload = g_variant_get_child_value(args, 1);
-      const char *action, *target;
+      const char *action, *target, *body;
+      g_assert_true(g_variant_lookup(payload, "body", "&s", &body));
+      g_assert_cmpstr(body, ==, "Synthetic foreground preview");
       g_assert_true(g_variant_lookup(payload, "default-action", "&s", &action));
       g_assert_true(g_variant_lookup(payload, "default-action-target", "&s", &target));
       g_assert_cmpstr(action, ==, webexlite::kAlertAction);
@@ -179,6 +181,7 @@ int Client(bool revoke) {
   g_assert_true(Bool(native, "publish", lease));
   g_autoptr(FlValue) post = fl_value_new_map();
   Set(post, "key", kKey);
+  Set(post, "body", "Synthetic foreground preview");
   FlValue* tap = fl_value_new_map();
   Set(tap, "accountUid", kUid);
   Set(tap, "notificationEpoch", "2");

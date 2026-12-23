@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:uuid/uuid.dart';
 
 import '../accounts/account_model.dart' show validateAccountUid;
+import 'message_notification_preview.dart';
 import 'notification_tap_payload.dart';
 import 'important_updates_interval.dart';
 import 'polling_strategy.dart';
@@ -43,7 +44,8 @@ abstract interface class MessageAlertPort {
   Future<MessageAlertLease?> readLease(MessageAlertStart start);
   Future<bool> valid();
   Future<bool> checkpoint({required int since, required String? cursor});
-  Future<MessageAlertPost> post(String key, NotificationTapPayload tap);
+  Future<MessageAlertPost> post(
+      String key, NotificationTapPayload tap, String body);
   Future<void> defer(int until);
   Future<void> finish(MessageAlertResult result);
 }
@@ -347,6 +349,7 @@ Future<bool> scanMessageAlerts(
           final outcome = await port.post(
             '${lease.uid}/${lease.epoch}/$roomKey/$message',
             tap,
+            messageNotificationPreview(row),
           );
           if (outcome == MessageAlertPost.rejected) return false;
           if (outcome == MessageAlertPost.posted && ++posted >= 12) {
