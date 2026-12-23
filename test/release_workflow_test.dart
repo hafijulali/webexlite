@@ -271,17 +271,76 @@ printf 'allowed=%s\nrequired=%s\n' "${FLUTTER_XCODE_CODE_SIGNING_ALLOWED:-}" "${
     expect(github.indexOf('public_build_config.py audit-android dist/*'),
         lessThan(github.indexOf('Upload executable packages')));
     expect(github, isNot(contains("needs.setup.outputs.app_version !=")));
-    final gitlab = File('.gitlab-ci.yml').readAsStringSync();
-    expect(gitlab, isNot(contains(r'$ENV')));
     expect(github, contains("branches: [next]\n    tags: ['v*']"));
-    expect(gitlab, contains(r'$CI_COMMIT_BRANCH == "next"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.10"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.12"'));
-    expect(gitlab, contains(r'$CI_COMMIT_TAG == "v0.2.13"'));
-    expect(gitlab, contains('flutter test --no-pub'));
+  });
+
+  test('GitLab Pages normalizes ENV and audits the public bundle', () async {
+    final gitlab = File('.gitlab-ci.yml').readAsStringSync();
     expect(
         gitlab,
-        isNot(matches(RegExp(r'^\s*(pages|artifacts|release|include|trigger):',
+        contains(
+            r'$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "next"'));
+    expect(
+        gitlab,
+        contains(
+            r"""if: &version_tag_push '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'"""));
+    expect(gitlab, contains('flutter test --no-pub'));
+    final pages = gitlab.split('\npublish-pages:\n').last;
+    expect(
+        pages,
+        contains('stage: deploy\n  rules:\n    - if: *version_tag_push\n'
+            '    - if: *pages_release_rebuild\n  pages: true'));
+    expect(
+        gitlab,
+        contains(
+            r'$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "next" && $PAGES_RELEASE == "v0.2.13"'));
+    expect(pages, contains(r'git archive "$release_commit"'));
+    final setup = pages
+        .split('    - |\n')[1]
+        .split('\n    - flutter pub get')[0]
+        .split('\n')
+        .map((line) => line.replaceFirst(RegExp(r'^ {6}'), ''))
+        .join('\n');
+    put('tool/public_build_config.py',
+        File('tool/public_build_config.py').readAsStringSync());
+    Future<ProcessResult> pagesConfig(String input, String afterSetup) =>
+        Process.run('bash', ['-e', '-c', '$setup\n$afterSetup'],
+            workingDirectory: fixture.path,
+            environment: {
+              'CI_PIPELINE_SOURCE': 'push',
+              'CI_PROJECT_DIR': fixture.path,
+              'ENV': input,
+            });
+
+    const privateFields = 'CLIENT_SECRET=private-marker\nOTHER=extra-marker\n';
+    const publicConfig = 'CLIENT_ID=fixture-id\nCLIENT_SECRET=\n';
+    final config = File('${fixture.path}/.env');
+    final audit = pages.trimRight().split('\n').last.substring(6);
+    for (final quotedId in ['"fixture-id"', "'fixture-id'"]) {
+      final result = await pagesConfig('CLIENT_ID=$quotedId\n$privateFields',
+          'mkdir -p public/assets\ncp .env public/assets/.env\n$audit');
+      expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+      expect(config.readAsStringSync(), publicConfig);
+      expect('${result.stdout}${result.stderr}', isNot(contains('-marker')));
+    }
+    final rejected = await pagesConfig(
+        'CLIENT_ID="fixture-id"\n$privateFields',
+        'printf "%s" "private-marker" >> public/assets/.env\n$audit');
+    expect(rejected.exitCode, isNot(0));
+    expect(rejected.stderr, contains('approved public configuration'));
+    expect(rejected.stderr, isNot(contains('private-marker')));
+    expect(pages, contains('flutter pub get --enforce-lockfile'));
+    expect(
+        pages,
+        contains(
+            r'flutter build web --no-pub --wasm -O4 --release --base-href "/${CI_PROJECT_NAME}/" --output "$CI_PROJECT_DIR/public"'));
+    expect(
+        pages,
+        endsWith(r'    - python3 "$config_tool" audit "$CI_PROJECT_DIR/public"'
+            '\n'));
+    expect(
+        gitlab,
+        isNot(matches(RegExp(r'^\s*(artifacts|release|include|trigger):',
             multiLine: true))));
   });
 

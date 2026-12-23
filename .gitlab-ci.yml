@@ -1,11 +1,13 @@
 workflow:
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "next" || $CI_COMMIT_TAG == "v0.2.10" || $CI_COMMIT_TAG == "v0.2.12" || $CI_COMMIT_TAG == "v0.2.13")'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "next"'
+    - if: &version_tag_push '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+    - if: &pages_release_rebuild '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "next" && $PAGES_RELEASE == "v0.2.13"'
     - when: never
 
-verify-source:
+.flutter:
   image: ghcr.io/cirruslabs/flutter@sha256:217a3d81b124f3fab82b24633bf66b256cc74528b894e7f17103f70150232077
-  script:
+  before_script:
     - |
       sdk_dir=$(mktemp -d)
       sdk_archive="$sdk_dir/flutter.tar.xz"
@@ -13,6 +15,61 @@ verify-source:
       printf '%s  %s\n' 4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678 "$sdk_archive" | sha256sum -c -
       tar --no-same-owner -xJf "$sdk_archive" -C "$sdk_dir"
       export PATH="$sdk_dir/flutter/bin:$PATH"
+
+verify-source:
+  extends: .flutter
+  script:
     - cp .env.example .env
     - flutter pub get --enforce-lockfile
     - flutter test --no-pub
+
+publish-pages:
+  extends: .flutter
+  stage: deploy
+  rules:
+    - if: *version_tag_push
+    - if: *pages_release_rebuild
+  pages: true
+  script:
+    - |
+      config_tool="$CI_PROJECT_DIR/tool/public_build_config.py"
+      release_commit="$CI_COMMIT_SHA"
+      if [ "$CI_PIPELINE_SOURCE" = api ]; then
+        git fetch --no-tags origin refs/tags/v0.2.13
+        release_commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+        if [ "$release_commit" != 94fc54d48c91f0f9bb242f8788a021fa56a267c6 ]; then
+          echo 'Unexpected commit for v0.2.13.'
+          exit 1
+        fi
+        source_dir=$(mktemp -d)
+        git archive "$release_commit" | tar -xf - -C "$source_dir"
+        cd "$source_dir"
+      fi
+      printf 'Pages source commit %s\n' "$release_commit"
+      set +x
+      WEBEXLITE_PUBLIC_CLIENT_ID=$(
+        python3 - <<'PY'
+      import os
+      import re
+
+      assignments = []
+      for line in os.environ.get("ENV", "").splitlines():
+          key, separator, value = line.partition("=")
+          if separator and key.strip() == "CLIENT_ID":
+              assignments.append(value.strip())
+      if len(assignments) != 1:
+          raise SystemExit("Pages ENV must contain exactly one CLIENT_ID.")
+      client_id = assignments[0]
+      if len(client_id) >= 2 and client_id[0] in {"'", '"'} and client_id[-1] == client_id[0]:
+          client_id = client_id[1:-1]
+      if not re.fullmatch(r"[A-Za-z0-9_-]+", client_id):
+          raise SystemExit("Invalid public client ID.")
+      print(client_id)
+      PY
+      )
+      unset ENV
+      export WEBEXLITE_PUBLIC_CLIENT_ID
+      python3 "$config_tool" write .env
+    - flutter pub get --enforce-lockfile
+    - flutter build web --no-pub --wasm -O4 --release --base-href "/${CI_PROJECT_NAME}/" --output "$CI_PROJECT_DIR/public"
+    - python3 "$config_tool" audit "$CI_PROJECT_DIR/public"
