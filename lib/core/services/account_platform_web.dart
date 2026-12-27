@@ -59,3 +59,6 @@ Future<Box<dynamic>> openAccountCatalog() {
   if (_holding == null) throw StateError('Storage ownership is required.');
   return Hive.openBox<dynamic>('accounts', crashRecovery: false);
 }
+
+Future<String> nativeStorageRoot() =>
+    throw UnsupportedError('The web has no native storage directory.');

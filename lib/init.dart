@@ -11,7 +11,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:hive_ce_flutter/adapters.dart';
 
-import 'package:path_provider/path_provider.dart';
 import 'package:timezone/data/latest_all.dart' as tz_latest;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:webexapis/core/apicontract.dart';
@@ -703,9 +702,7 @@ Future<void> _initDatabase() async {
     if (kIsWeb) {
       await Hive.initFlutter(Constants().appName);
     } else {
-      directory = kReleaseMode
-          ? (await getApplicationDocumentsDirectory()).path
-          : (await getTemporaryDirectory()).path;
+      directory = await nativeStorageRoot();
       androidStorageBudget = await androidBudgetFor(directory!);
       directory = await resolveRecoveryProfile(directory!);
       Hive.init(directory);

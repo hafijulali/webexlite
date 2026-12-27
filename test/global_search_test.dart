@@ -206,6 +206,66 @@ void main() {
         ['card-0', 'card-1', 'card-2']);
   });
 
+  test(
+      'message search decodes Adaptive Cards on initial and continuation pages',
+      () async {
+    await app.roomsDatabase!.put('rooms', [
+      {'id': 'fixture-room', 'title': 'Elsewhere', 'type': 'group'},
+    ]);
+    final card = {
+      'contentType': 'application/vnd.microsoft.card.adaptive',
+      'content': {
+        'type': 'AdaptiveCard',
+        'version': '1.2',
+        'body': [
+          {'type': 'TextBlock', 'text': 'Synthetic card body'},
+        ],
+      },
+    };
+    Map<String, Object> message(String id, Object attachments) => {
+          'id': id,
+          'roomId': 'fixture-room',
+          'text': 'Needle $id',
+          'attachments': attachments,
+        };
+    String next(String cursor) =>
+        'https://webexapis.com/v1/messages?roomId=fixture-room&cursor=$cursor';
+
+    client.response = (path, parameters) async {
+      if (path != '/messages') return page([]);
+      return switch (parameters['cursor']) {
+        'second' => page([
+            message('first', [card]),
+            message('second', [card]),
+          ], next: next('malformed')),
+        'malformed' => page([
+            // A different attachment shape must still fail SDK validation.
+            message('bad', 'not an attachment list'),
+          ]),
+        _ => page([
+            message('first', [card]),
+          ], next: next('second')),
+      };
+    };
+
+    expect((await search('Needle')).results, isEmpty);
+    final first = await more();
+    expect(first.incomplete, isFalse);
+    expect(first.results.map((result) => result.data['id']), ['first']);
+
+    final second = await more();
+    expect(second.incomplete, isFalse);
+    expect(
+        second.results.map((result) => result.data['id']), ['first', 'second']);
+
+    final malformed = await more();
+    expect(malformed.incomplete, isTrue);
+    expect(malformed.results.map((result) => result.data['id']),
+        ['first', 'second']);
+    expect(client.calls.where((call) => call.startsWith('/messages')),
+        hasLength(3));
+  });
+
   test('first ten local matches appear before debounce or any API completion',
       () async {
     await app.roomsDatabase!.put(

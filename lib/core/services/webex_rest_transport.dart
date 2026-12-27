@@ -103,6 +103,7 @@ class _OwnedRestApi extends WebexApis
       _labels.notificationRoom(id, cancelToken: cancelToken);
 
   static const _noRedirectRequest = 'webexlite.noRedirectRequest';
+  static const _messageSearchRequest = 'webexlite.messageSearchRequest';
   static final _linkTarget = RegExp(r'[ \t,]*<([^>]*)>');
   static final _linkParameter = RegExp(
     r'[ \t]*;[ \t]*([^\s=;,"]+)'
@@ -135,8 +136,41 @@ class _OwnedRestApi extends WebexApis
         }
         handler.next(request);
       },
+      onResponse: (response, handler) {
+        final data = response.data;
+        if (response.statusCode == 200 &&
+            response.requestOptions.extra[_messageSearchRequest] == true &&
+            data is Map &&
+            data['items'] is List) {
+          response.data = {
+            ...data,
+            'items': (data['items'] as List).map(_withoutSearchCards).toList(),
+          };
+        }
+        handler.next(response);
+      },
       onError: (error, handler) => handler.next(_redactRefreshError(error)),
     ));
+  }
+
+  static Object? _withoutSearchCards(Object? row) {
+    if (row is! Map || row['attachments'] is! List) return row;
+
+    // Global search uses text fields. The generated attachment model expects a
+    // File in content, so an Adaptive Card can otherwise reject the whole page.
+    final attachments = row['attachments'] as List;
+    final remaining = attachments.where((attachment) {
+      if (attachment is! Map ||
+          attachment['contentType'] !=
+              'application/vnd.microsoft.card.adaptive') {
+        return true;
+      }
+      final content = attachment['content'];
+      return content is! Map || content['type'] != 'AdaptiveCard';
+    }).toList();
+    return remaining.length == attachments.length
+        ? row
+        : {...row, 'attachments': remaining};
   }
 
   @override
@@ -466,12 +500,15 @@ class _WebexCollectionReader
             uri.queryParametersAll[directoryFilter]?.singleOrNull == query) &&
         (resource != 'messages' ||
             uri.queryParametersAll['roomId']?.singleOrNull == roomId);
-    const extra = {_OwnedRestApi._noRedirectRequest: true};
+    final extra = {
+      _OwnedRestApi._noRedirectRequest: true,
+      if (resource == 'messages') _OwnedRestApi._messageSearchRequest: true,
+    };
     final response = next != null
         ? await (() {
             if (!valid(next)) throw const FormatException('Invalid next page');
             return _rest.getUri<Object>(next,
-                options: Options(followRedirects: false),
+                options: Options(followRedirects: false, extra: extra),
                 cancelToken: cancelToken);
           })()
         : await (switch (resource) {
