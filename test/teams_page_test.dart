@@ -102,7 +102,11 @@ void main() {
     expect(api.requests, isEmpty);
 
     await openTeams(tester);
-    expect(find.bySemanticsLabel('Refreshing teams'), findsOneWidget);
+    expect(
+        find.byWidgetPredicate((widget) =>
+            widget is LinearProgressIndicator &&
+            widget.semanticsLabel == 'Refreshing teams'),
+        findsOneWidget);
     api.requests.single.complete([
       _team('engineering', 'Engineering', description: 'Builds tools'),
     ]);

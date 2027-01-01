@@ -106,6 +106,9 @@ class _Adapter implements HttpClientAdapter {
         data = {
           'id': detailsPerson,
           if (presence != null) 'status': presence,
+          'phoneNumbers': [
+            {'type': 'work', 'value': '+1 202 555 0101'},
+          ],
         };
         if (hold != null) await hold.future;
       default:
@@ -180,6 +183,8 @@ void main() {
     await tester.pumpWidget(_page(_bind(fixture)));
     await tester.pumpAndSettle();
     expect(find.text('In a meeting'), findsOneWidget);
+    expect(find.text('Phone (work)'), findsOneWidget);
+    expect(find.text('+1 202 555 0101'), findsOneWidget);
     expect(fixture.requests.map((request) => request.uri.path),
         ['/v1/rooms/demo', '/v1/memberships', '/v1/people/peer']);
   });

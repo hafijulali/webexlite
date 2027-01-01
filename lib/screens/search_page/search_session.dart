@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:dio/dio.dart';
+import 'package:webexlite/core/services/app_logging.dart';
 import 'package:webexlite/core/services/webex_rest_transport.dart';
 import 'package:webexlite/init.dart' show logger;
 
@@ -47,6 +48,13 @@ class SearchSession {
   final _peoplePage = _Page('/people');
   final _errors = <String>{};
   final _loggedFailures = <String>{};
+
+  void logDebug(String diagnostic) {
+    if (!appDebugLoggingEnabled) return;
+    unawaited(logger
+        ?.debug('Search $diagnostic', source: 'search')
+        .catchError((Object _) {}));
+  }
 
   void _logFailure(String step, String source, Object error) {
     final transport = error is DioException
@@ -251,6 +259,30 @@ class SearchSession {
     _results[key] = SearchResult(type: type, data: data);
   }
 
+  bool isExactRoom(SearchResult result) {
+    final title = result.data['title'];
+    return result.type == 'room' &&
+        title is String &&
+        title.trim().toLowerCase() == query.toLowerCase();
+  }
+
+  Future<void> findExactRoom(
+      bool Function(SearchResult) isVisible, void Function() changed) async {
+    if (_reader == null) return;
+    bool found() => _results.values
+        .any((result) => isExactRoom(result) && isVisible(result));
+    while (isCurrent() &&
+        !_roomPage.done &&
+        !_errors.contains('room:') &&
+        !found()) {
+      await _fetch(_roomPage, 'room', changed);
+    }
+    if (isCurrent()) {
+      logDebug('phase=exactRoomComplete found=${found()} '
+          'hasNext=${!_roomPage.done} incomplete=${_errors.contains('room:')}');
+    }
+  }
+
   /// At most one rooms page, one people page, and two room-message pages.
   Future<void> refresh(void Function() changed) async {
     if (loading || !isCurrent() || _reader == null) return;
@@ -298,6 +330,8 @@ class SearchSession {
   Future<void> _fetch(_Page page, String type, void Function() changed) async {
     if (page.done || !isCurrent()) return;
     final errorKey = '$type:${page.roomId ?? ''}';
+    final timer = Stopwatch()..start();
+    final continuation = page.next != null;
     try {
       final response = await _reader!.searchPage(page.path.substring(1), query,
           roomId: page.roomId, next: page.next, cancelToken: _cancel);
@@ -307,6 +341,7 @@ class SearchSession {
               page.visited.contains(response.next))) {
         throw const FormatException('Repeated search continuation');
       }
+      final matchesBefore = _results.length;
       for (final row in response.rows) {
         if (type == 'room') _rememberRoom(row);
         if (page.roomId != null && row['roomId'] != page.roomId) continue;
@@ -316,6 +351,9 @@ class SearchSession {
       page.next = response.next;
       page.done = response.next == null;
       _errors.remove(errorKey);
+      logDebug('phase=webexPage source=$type continuation=$continuation '
+          'rows=${response.rows.length} newResults=${_results.length - matchesBefore} '
+          'hasNext=${!page.done} elapsedMs=${timer.elapsedMilliseconds}');
     } catch (error) {
       if (!isCurrent() ||
           (error is DioException && CancelToken.isCancel(error))) {

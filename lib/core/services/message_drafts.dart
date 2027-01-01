@@ -41,6 +41,9 @@ class MessageDrafts {
     return _lease = DraftLease._(this, accountUid, box);
   }
 
+  Set<String> get roomIds => _lease?.roomIds ?? {};
+  Stream<void>? get changes => _lease?._box.watch().map((_) {});
+
   DraftLease? leaseFor(String accountUid, Box<dynamic> box) =>
       _lease?.accountUid == accountUid && identical(_lease?._box, box)
           ? _lease
@@ -82,6 +85,26 @@ class DraftLease {
   final _cleared = StreamController<String>.broadcast();
   final _pendingMutations = <String, _DraftMutation>{};
   bool get isCurrent => identical(_owner._lease, this) && _box.isOpen;
+
+  Set<String> get roomIds {
+    if (!isCurrent) return {};
+    final rooms = <String>{};
+    for (final key
+        in {..._box.keys, ..._pendingMutations.keys}.whereType<String>()) {
+      try {
+        final target = jsonDecode(key);
+        if (target case [final String room, final String? parent]) {
+          final draft = read(DraftTarget(room, parentId: parent));
+          if ((draft?.snapshot['text'] as String?)?.trim().isNotEmpty == true) {
+            rooms.add(room);
+          }
+        }
+      } on FormatException {
+        continue;
+      }
+    }
+    return rooms;
+  }
 
   Stream<StoredMessageDraft?> watch(DraftTarget target) => _cleared.stream
       .where((key) => key == target.key)

@@ -272,7 +272,7 @@ void _backgroundSyncTests() {
     await storage();
     app.accountPreferencesDatabase = await Hive.openBox<dynamic>('preferences');
     final sections = ChatSections.capture();
-    final section = await sections.create('Saved');
+    final section = await sections.create('Research');
     await sections.setRoom(section,
         Room.fromJson({...unreadRoom(1).toJson(), 'id': 'custom-only'}),
         included: true);
@@ -341,17 +341,17 @@ void _backgroundSyncTests() {
     app.databaseRestoreInProgress.value = true;
     final saved = Map<String, dynamic>.from(
         app.accountPreferencesDatabase!.get(ChatSections.storageKey) as Map);
-    final section = Map<String, dynamic>.from(saved['saved'] as Map);
+    final section = Map<String, dynamic>.from(saved['research'] as Map);
     section['rooms'] = {
       'during-restore': {...unreadRoom(1).toJson(), 'id': 'during-restore'}
     };
-    saved['saved'] = section;
+    saved['research'] = section;
     await app.accountPreferencesDatabase!.put(ChatSections.storageKey, saved);
     await Future<void>.delayed(const Duration(milliseconds: 10));
     expect(api.roomRequests['during-restore'], isNull);
     app.databaseRestoreInProgress.value = false;
     final current = ChatSections.capture();
-    await current.setRoom('saved',
+    await current.setRoom('research',
         Room.fromJson({...unreadRoom(1).toJson(), 'id': 'after-restore'}),
         included: true);
     await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -359,7 +359,7 @@ void _backgroundSyncTests() {
     expect(api.roomRequests['after-restore'], 1);
     app.currentAccountGeneration++;
     final replacement = ChatSections.capture();
-    await replacement.setRoom('saved',
+    await replacement.setRoom('research',
         Room.fromJson({...unreadRoom(1).toJson(), 'id': 'other-account'}),
         included: true);
     await Future<void>.delayed(const Duration(milliseconds: 10));

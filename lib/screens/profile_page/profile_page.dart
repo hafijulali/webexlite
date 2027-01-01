@@ -41,6 +41,7 @@ class _ProfilePageState extends State<ProfilePage> {
   int _request = 0;
   CancelToken? _statusRequest;
   String? _roomStatus;
+  List<({String label, String number})> _phoneNumbers = const [];
   bool Function()? _ownsRoomStatus;
 
   @override
@@ -62,6 +63,7 @@ class _ProfilePageState extends State<ProfilePage> {
     _statusRequest = cancelToken;
     try {
       final String? status;
+      final phones = <({String label, String number})>[];
       if (type == 'group') {
         status =
             switch (await reader.readAnnouncementMode(roomId, cancelToken)) {
@@ -70,8 +72,23 @@ class _ProfilePageState extends State<ProfilePage> {
           null => null,
         };
       } else if (type == 'direct') {
-        final presence = await reader.readDirectPresence(
-            roomId, selfId, cancelToken, ownsStatus);
+        final profile = reader is WebexDirectProfileReader
+            ? await (reader as WebexDirectProfileReader)
+                .readDirectProfile(roomId, selfId, cancelToken, ownsStatus)
+            : null;
+        final presence = reader is WebexDirectProfileReader
+            ? profile?.status
+            : await reader.readDirectPresence(
+                roomId, selfId, cancelToken, ownsStatus);
+        for (final phone in profile?.phoneNumbers?.toList() ?? const []) {
+          final number = phone.value?.trim();
+          if (number == null || number.isEmpty) continue;
+          final type = phone.type?.name.replaceAll('_', ' ');
+          phones.add((
+            label: type == null ? 'Phone' : 'Phone ($type)',
+            number: number
+          ));
+        }
         status = switch (presence) {
           PersonStatus.active => 'Active',
           PersonStatus.inactive => 'Inactive',
@@ -87,7 +104,10 @@ class _ProfilePageState extends State<ProfilePage> {
         return;
       }
       if (ownsStatus() && !cancelToken.isCancelled) {
-        setState(() => _roomStatus = status);
+        setState(() {
+          _roomStatus = status;
+          _phoneNumbers = phones;
+        });
       }
     } catch (_) {
       // The rest of Room Details remains usable without status.
@@ -100,6 +120,7 @@ class _ProfilePageState extends State<ProfilePage> {
     final request = ++_request;
     _statusRequest?.cancel();
     _roomStatus = null;
+    _phoneNumbers = const [];
     _ownsRoomStatus = null;
     final generation = currentAccountGeneration;
     final userDatabase = currentUserDatabase;
@@ -414,7 +435,11 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Widget _buildInfoCard() {
-    final items = <Widget>[];
+    final items = <Widget>[
+      if (_profileData?['type'] == 'direct' && _ownsRoomStatus?.call() == true)
+        for (final phone in _phoneNumbers)
+          _buildInfoRow(phone.label, phone.number, Icons.phone_outlined),
+    ];
 
     // Fields for person
     if (_profileData!['displayName'] != null) {

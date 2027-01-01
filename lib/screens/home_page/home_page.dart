@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import '../../custom/widgets/workspace_list.dart';
 import '../../core/services/teams_cache.dart';
 import '../../core/services/history_snapshot_pages.dart';
 import '../../core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:webexapis/core/apiexception.dart';
 import 'package:webexapis/routes/rooms/model.dart';
@@ -14,6 +18,7 @@ import '../../core/constants/constants.dart';
 import '../../core/services/app_logging.dart';
 import '../../core/services/message_notifications.dart';
 import '../../core/services/chat_sections.dart';
+import '../../core/services/focused_chats.dart';
 import '../../core/services/webex_rest_transport.dart';
 import '../../init.dart';
 import '../ai_page/ai_page.dart';
@@ -32,6 +37,8 @@ import '../rooms_page/rooms_page.dart';
 import '../search_page/bloc/search_bloc.dart';
 import '../search_page/bloc/search_event.dart';
 import '../search_page/bloc/search_state.dart';
+import '../search_page/search_filters.dart';
+import 'quick_switcher.dart';
 import '../teams_page/teams_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -58,12 +65,244 @@ class _HomePageState extends State<HomePage> {
   bool _favoritesOnly = true;
   bool _unreadOnly = false;
   String? _sectionId;
+  String? _activitySection;
+  final _selectedSectionKey = GlobalKey();
+
+  String get _selectedSectionId =>
+      _activitySection ??
+      switch ((
+        _sectionId,
+        _unreadOnly,
+        _focusedOnly,
+        _favoritesOnly,
+        _savedOnly,
+        _remindersOnly
+      )) {
+        (final id?, _, _, _, _, _) => 'custom:$id',
+        (_, true, _, _, _, _) => 'builtin:Unread',
+        (_, _, true, _, _, _) => 'builtin:Focused',
+        (_, _, _, true, _, _) => 'builtin:Favorites',
+        (_, _, _, _, true, _) => 'builtin:Saved',
+        (_, _, _, _, _, true) => 'builtin:Reminders',
+        _ => 'builtin:All',
+      };
+
+  void _revealSelectedSection() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final chipContext = _selectedSectionKey.currentContext;
+      if (!mounted || chipContext == null) return;
+      final target = chipContext.findRenderObject();
+      final scrollable = Scrollable.maybeOf(chipContext, axis: Axis.horizontal);
+      if (target == null ||
+          scrollable == null ||
+          !scrollable.position.hasContentDimensions) {
+        return;
+      }
+      final viewport = RenderAbstractViewport.maybeOf(target);
+      if (viewport == null) return;
+      final position = scrollable.position;
+      final start = viewport.getOffsetToReveal(target, 0).offset;
+      final end = viewport.getOffsetToReveal(target, 1).offset;
+      final offset = position.pixels < end
+          ? end
+          : position.pixels > start
+              ? start
+              : position.pixels;
+      final destination =
+          offset.clamp(position.minScrollExtent, position.maxScrollExtent);
+      if ((destination - position.pixels).abs() < 1) return;
+      unawaited(position.animateTo(destination,
+          duration: const Duration(milliseconds: 180), curve: Curves.easeOut));
+    });
+  }
+
+  bool _focusedOnly = false;
+  bool _savedOnly = false;
+  bool _remindersOnly = false;
+  Set<String> _savedMessageIds = const {};
   int _sectionGeneration = currentAccountGeneration;
   Object? _sectionStore = accountPreferencesDatabase;
   bool _mobileConversation = false;
   int _selectionGeneration = 0;
   late MessageNotifications _notifications;
   Listenable? _blockedRooms;
+  bool _quickSwitcherOpen = false;
+
+  Future<void> _showSearchFilters() async {
+    final bloc = context.read<SearchBloc>();
+    final current = bloc.state;
+    var filters =
+        current is SearchLoaded ? current.filters : const SearchFilters();
+    var calendarOpen = false;
+    DateTime? rangeStart;
+    _searchMenuController.close();
+    final result = await showDialog<SearchFilters>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) {
+          final dates = MaterialLocalizations.of(context);
+          return AlertDialog(
+            title: const Text('Search filters'),
+            scrollable: true,
+            titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
+            contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(spacing: 8, children: [
+                    for (final entry in const {
+                      'room': 'Spaces',
+                      'person': 'People',
+                      'message': 'Messages',
+                    }.entries)
+                      FilterChip(
+                        label: Text(entry.value),
+                        selected: filters.types.contains(entry.key),
+                        onSelected: (selected) => update(() {
+                          final types = {...filters.types};
+                          if (selected) {
+                            types.add(entry.key);
+                          } else {
+                            types.remove(entry.key);
+                          }
+                          filters = SearchFilters(
+                              types: types,
+                              from: filters.from,
+                              through: filters.through);
+                        }),
+                      ),
+                  ]),
+                ),
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsetsDirectional.only(end: 12),
+                    alignment: AlignmentDirectional.centerStart,
+                  ),
+                  icon: const Icon(Icons.date_range_outlined),
+                  label: Text(filters.from == null || filters.through == null
+                      ? 'Date range'
+                      : '${dates.formatCompactDate(filters.from!)} – '
+                          '${dates.formatCompactDate(filters.through!)}'),
+                  onPressed: () => update(() {
+                    calendarOpen = !calendarOpen;
+                    rangeStart = null;
+                  }),
+                ),
+                if (calendarOpen) ...[
+                  const SizedBox(height: 12),
+                  Text(rangeStart != null
+                      ? 'Select end date'
+                      : 'Select start date'),
+                  SizedBox(
+                    width: 320,
+                    child: CalendarDatePicker(
+                      key: ValueKey(rangeStart),
+                      initialDate: rangeStart ?? filters.from ?? DateTime.now(),
+                      firstDate: rangeStart ?? DateTime(2000),
+                      lastDate: DateTime.now(),
+                      onDateChanged: (date) => update(() {
+                        if (rangeStart == null) {
+                          rangeStart = date;
+                          return;
+                        }
+                        filters = SearchFilters(
+                          types: filters.types,
+                          from: rangeStart,
+                          through: DateTime(date.year, date.month, date.day + 1)
+                              .subtract(const Duration(microseconds: 1)),
+                        );
+                        calendarOpen = false;
+                        rangeStart = null;
+                      }),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: filters.isDefault
+                    ? null
+                    : () => update(() {
+                          filters = const SearchFilters();
+                          calendarOpen = false;
+                          rangeStart = null;
+                        }),
+                child: const Text('Clear'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: rangeStart != null
+                    ? null
+                    : () => Navigator.pop(dialogContext, filters),
+                child: const Text('Apply'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!mounted || result == null || bloc.isClosed) return;
+    _searchFocusNode.requestFocus();
+    bloc.add(UpdateSearchFilters(result));
+  }
+
+  Future<void> _showQuickSwitcher() async {
+    final api = context.read<WebexApis?>();
+    if (_quickSwitcherOpen || api == null) return;
+    setState(() => _quickSwitcherOpen = true);
+    final sections = ChatSections.capture();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => BlocProvider(
+          create: (_) => SearchBloc(webexApis: api),
+          child: QuickSwitcherDialog(
+            sections: sections.sections,
+            onOpen: (result) => _openSearchResult(result),
+            onOpenSection: _openSection,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _quickSwitcherOpen = false);
+    }
+  }
+
+  void _openSection(String id) {
+    setState(() {
+      _activitySection = null;
+      _sectionId = id;
+      _favoritesOnly = false;
+      _unreadOnly = false;
+      _focusedOnly = false;
+      _savedOnly = false;
+      _remindersOnly = false;
+    });
+    _navigate(0);
+    _revealSelectedSection();
+  }
+
+  KeyEventResult _handleWorkspaceKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || _quickSwitcherOpen) {
+      return KeyEventResult.ignored;
+    }
+    final shortcut = HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isControlPressed;
+    if (shortcut && event.logicalKey == LogicalKeyboardKey.keyK) {
+      _showQuickSwitcher();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   void _onBlockedRoomsChanged() {
     final room = _selectedRoom;
@@ -184,7 +423,7 @@ class _HomePageState extends State<HomePage> {
     final api = context.read<WebexApis?>()!;
     return BlocProvider<MessagesBloc>(
       key: ValueKey(
-          '${room.id}:${_initialMessage?.id ?? ''}:$_messageSelection'),
+          '${room.id}:${_initialMessage?.id ?? ''}:$_messageSelection:${_savedMessageIds.isNotEmpty}'),
       create: (_) => MessagesBloc(webexApis: api),
       child: MessagesPage(
         key: ValueKey('messages-${room.id}'),
@@ -193,6 +432,7 @@ class _HomePageState extends State<HomePage> {
         roomTitle: room.title,
         roomType: room.type,
         initialMessage: _initialMessage,
+        savedMessageIds: _savedMessageIds.isEmpty ? null : _savedMessageIds,
         embedded: embedded,
         isActive: active,
         notifications: _notifications,
@@ -206,17 +446,21 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _selectedRoom = null;
       _initialMessage = null;
+      _savedMessageIds = const {};
       _mobileConversation = false;
     });
   }
 
-  void _openRoom(Room room, {Message? initialMessage}) {
+  void _openRoom(Room room,
+      {Message? initialMessage, Set<String> savedMessageIds = const {}}) {
     if (isRoomBlocked(room.id)) return;
+    unawaited(recordFocusedChat(room.id).catchError((Object _) {}));
     ++_selectionGeneration;
     FocusScope.of(context).unfocus();
     setState(() {
       _selectedRoom = room;
       _initialMessage = initialMessage;
+      _savedMessageIds = savedMessageIds;
       if (initialMessage != null) ++_messageSelection;
       _mobileConversation = true;
     });
@@ -228,7 +472,167 @@ class _HomePageState extends State<HomePage> {
     context.read<SearchBloc>().add(const PerformSearch(''));
   }
 
-  Future<void> _createSection() async {
+  static const _builtInSections = {
+    'All': 'All',
+    'Unread': 'Unread',
+    'Focused': 'Focused',
+    'Favorites': 'Favorites',
+    'Saved': 'Saved',
+    'Reminders': 'Reminders',
+    'Drafts': 'Drafts',
+    'Mentions': 'Mentions',
+  };
+
+  Map<String, String> _sectionLabels(ChatSections store) => {
+        for (final entry in _builtInSections.entries)
+          'builtin:${entry.key}': entry.value,
+        for (final section in store.sections)
+          'custom:${section.id}': section.name,
+      };
+
+  void _selectChatSection(String id) {
+    setState(() {
+      _activitySection = switch (id) {
+        'builtin:Drafts' || 'builtin:Mentions' => id,
+        _ => null,
+      };
+      _sectionId = id.startsWith('custom:') ? id.substring(7) : null;
+      _unreadOnly = id == 'builtin:Unread';
+      _focusedOnly = id == 'builtin:Focused';
+      _favoritesOnly = id == 'builtin:Favorites';
+      _savedOnly = id == 'builtin:Saved';
+      _remindersOnly = id == 'builtin:Reminders';
+    });
+    _revealSelectedSection();
+  }
+
+  Future<void> _manageSections() async {
+    final store = ChatSections.capture();
+    if (!store.isCurrent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Section storage is unavailable.')));
+      return;
+    }
+    var order = store.order(_sectionLabels(store).keys);
+    final pinned = store.pinned;
+    String? selected;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(builder: (context, update) {
+        final labels = _sectionLabels(store);
+        final custom = {
+          for (final section in store.sections) 'custom:${section.id}': section
+        };
+        return AlertDialog(
+          title: const Text('Manage sections'),
+          content: SizedBox(
+            width: 380,
+            height: 340,
+            child: ReorderableListView.builder(
+              itemCount: order.length,
+              buildDefaultDragHandles: false,
+              onReorderItem: (from, to) => update(() {
+                order.insert(to, order.removeAt(from));
+              }),
+              itemBuilder: (context, index) {
+                final id = order[index];
+                final section = custom[id];
+                return ListTile(
+                  key: ValueKey(id),
+                  leading: ReorderableDragStartListener(
+                      index: index, child: const Icon(Icons.drag_handle)),
+                  title: Text(labels[id] ?? id),
+                  onTap: () => update(() => selected = id),
+                  selected: selected == id,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (section != null)
+                        IconButton(
+                          tooltip: 'Rename section',
+                          icon: const Icon(Icons.edit_outlined),
+                          onPressed: () async {
+                            await _createSection(section: section);
+                            if (context.mounted) update(() {});
+                          },
+                        ),
+                      if (section != null)
+                        IconButton(
+                          tooltip: 'Delete section',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () => _confirmDeleteSection(
+                            section,
+                            store,
+                            onDeleted: () {
+                              if (!dialogContext.mounted) return;
+                              update(() {
+                                order.remove(id);
+                                pinned.remove(id);
+                                if (selected == id) selected = null;
+                              });
+                            },
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: pinned.contains(id)
+                            ? 'Unpin section'
+                            : 'Pin section',
+                        icon: Icon(pinned.contains(id)
+                            ? Icons.push_pin
+                            : Icons.push_pin_outlined),
+                        onPressed: () => update(() {
+                          if (!pinned.remove(id)) pinned.add(id);
+                        }),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+                icon: const Icon(Icons.add),
+                label: const Text('Add section'),
+                onPressed: () async {
+                  await _createSection(select: false);
+                  if (context.mounted) {
+                    update(() {
+                      order =
+                          {...order, ..._sectionLabels(store).keys}.toList();
+                    });
+                  }
+                }),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  await store.saveLayout(order, pinned);
+                  if (mounted && store.isCurrent && selected != null) {
+                    _selectChatSection(selected!);
+                  }
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                } catch (_) {
+                  if (dialogContext.mounted) {
+                    ScaffoldMessenger.of(dialogContext).showSnackBar(
+                        const SnackBar(
+                            content: Text('Could not save section order.')));
+                  }
+                }
+              },
+              child: const Text('Done'),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+
+  Future<void> _createSection(
+      {ChatSection? section, bool select = true}) async {
     final store = ChatSections.capture();
     if (!store.isCurrent) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -236,7 +640,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final api = context.read<WebexApis?>();
-    var name = '';
+    var name = section?.name ?? '';
     String? error;
     bool saving = false;
     final id = await showDialog<String>(
@@ -255,7 +659,13 @@ class _HomePageState extends State<HomePage> {
           }
           update(() => saving = true);
           try {
-            final id = await store.create(name);
+            final String id;
+            if (section == null) {
+              id = await store.create(name);
+            } else {
+              await store.rename(section, name);
+              id = section.id;
+            }
             if (dialogContext.mounted &&
                 ModalRoute.of(dialogContext)?.isCurrent == true) {
               Navigator.pop(dialogContext, store.isCurrent ? id : null);
@@ -275,34 +685,43 @@ class _HomePageState extends State<HomePage> {
         }
 
         return AlertDialog(
-          title: const Text('Create section'),
-          content: TextField(
+          title: Text(section == null ? 'Create section' : 'Rename section'),
+          content: TextFormField(
+            initialValue: name,
             key: const ValueKey('section-name'),
             onChanged: (value) => name = value,
             autofocus: true,
             maxLength: 60,
-            decoration:
-                InputDecoration(labelText: 'Section name', errorText: error),
-            onSubmitted: (_) => submit(),
+            decoration: InputDecoration(
+                labelText: 'Section name', errorText: error, errorMaxLines: 4),
+            onFieldSubmitted: (_) => submit(),
           ),
           actions: [
             TextButton(
                 onPressed: saving ? null : () => Navigator.pop(dialogContext),
                 child: const Text('Cancel')),
             FilledButton(
-                onPressed: saving ? null : submit, child: const Text('Create')),
+                onPressed: saving ? null : submit,
+                child: Text(section == null ? 'Create' : 'Save')),
           ],
         );
       }),
     );
-    if (mounted &&
+    if (select &&
+        section == null &&
+        mounted &&
         id != null &&
+        store.pinned.contains('custom:$id') &&
         store.isCurrent &&
         identical(api, context.read<WebexApis?>())) {
       setState(() {
+        _activitySection = null;
         _sectionId = id;
         _favoritesOnly = false;
         _unreadOnly = false;
+        _focusedOnly = false;
+        _savedOnly = false;
+        _remindersOnly = false;
       });
     }
   }
@@ -336,6 +755,17 @@ class _HomePageState extends State<HomePage> {
       ],
     );
     if (!mounted || action != true || !isCurrent()) return;
+    await _confirmDeleteSection(section, store);
+  }
+
+  Future<void> _confirmDeleteSection(ChatSection section, ChatSections store,
+      {VoidCallback? onDeleted}) async {
+    final api = context.read<WebexApis?>();
+    bool isCurrent() =>
+        mounted &&
+        store.isCurrent &&
+        identical(api, context.read<WebexApis?>());
+    if (!isCurrent()) return;
     var saving = false;
     String? error;
     await showDialog<void>(
@@ -358,6 +788,7 @@ class _HomePageState extends State<HomePage> {
                       _unreadOnly = false;
                     }
                   });
+                  onDeleted?.call();
                   if (dialogContext.mounted &&
                       ModalRoute.of(dialogContext)?.isCurrent == true) {
                     Navigator.pop(dialogContext);
@@ -500,6 +931,7 @@ class _HomePageState extends State<HomePage> {
   Widget _inbox() {
     if (_sectionGeneration != currentAccountGeneration ||
         !identical(_sectionStore, accountPreferencesDatabase)) {
+      _activitySection = null;
       _sectionGeneration = currentAccountGeneration;
       _sectionStore = accountPreferencesDatabase;
       _sectionId = null;
@@ -745,46 +1177,63 @@ class _HomePageState extends State<HomePage> {
                       );
                     }),
                 ],
-                child: SizedBox(
-                  height: 50,
-                  child: TextField(
-                    controller: _searchController,
-                    focusNode: _searchFocusNode,
-                    textAlign: TextAlign.start,
-                    textAlignVertical: TextAlignVertical.center,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                    onChanged: (value) {
-                      _searchMenuController.close();
-                      context.read<SearchBloc>().add(PerformSearch(value,
-                          beforeRequest: afterHistoryFrame));
-                      setState(() => _unreadOnly = false);
-                    },
-                    onEditingComplete: () {
-                      final query = _searchController.text.trim();
-                      if (query.isNotEmpty) {
-                        context.read<SearchBloc>().add(PerformSearch(query,
-                            beforeRequest: afterHistoryFrame));
-                      }
-                    },
-                    decoration: InputDecoration(
-                      hintText: 'Find a space or person',
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      suffixIcon: _searchController.text.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Clear search',
-                              icon: const Icon(Icons.clear, size: 18),
-                              onPressed: _clearSearch,
-                            ),
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 14),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: scheme.outlineVariant),
+                child: Row(
+                  children: [
+                    Expanded(
+                        child: SizedBox(
+                      height: 50,
+                      child: TextField(
+                        controller: _searchController,
+                        focusNode: _searchFocusNode,
+                        textAlign: TextAlign.start,
+                        textAlignVertical: TextAlignVertical.center,
+                        style: Theme.of(context).textTheme.bodyMedium,
+                        onChanged: (value) {
+                          _searchMenuController.close();
+                          context.read<SearchBloc>().add(PerformSearch(value,
+                              beforeRequest: afterHistoryFrame));
+                          setState(() => _unreadOnly = false);
+                        },
+                        onEditingComplete: () {
+                          final query = _searchController.text.trim();
+                          if (query.isNotEmpty) {
+                            context.read<SearchBloc>().add(PerformSearch(query,
+                                beforeRequest: afterHistoryFrame,
+                                findExactRoom: true));
+                          }
+                        },
+                        decoration: InputDecoration(
+                          hintText: 'Find a space or person',
+                          prefixIcon: const Icon(Icons.search, size: 20),
+                          suffixIcon: _searchController.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  tooltip: 'Clear search',
+                                  icon: const Icon(Icons.clear, size: 18),
+                                  onPressed: _clearSearch,
+                                ),
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 14),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide:
+                                BorderSide(color: scheme.outlineVariant),
+                          ),
+                        ),
                       ),
+                    )),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: 'Search filters',
+                      isSelected:
+                          state is SearchLoaded && !state.filters.isDefault,
+                      icon: const Icon(Icons.filter_list),
+                      selectedIcon:
+                          Icon(Icons.filter_list, color: scheme.primary),
+                      onPressed: _showSearchFilters,
                     ),
-                  ),
+                  ],
                 ),
               ),
             ),
@@ -793,66 +1242,116 @@ class _HomePageState extends State<HomePage> {
         ListenableBuilder(
             listenable: accountPreferencesDatabase?.listenable() ??
                 const AlwaysStoppedAnimation(0),
-            builder: (context, _) => Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                  child: SingleChildScrollView(
+            builder: (context, _) {
+              final store = ChatSections.capture();
+              final pinned = store.pinned;
+              final chips = <String, Widget>{
+                'builtin:All': ChoiceChip(
+                    label: const Text('All'),
+                    showCheckmark: false,
+                    selected: !_favoritesOnly &&
+                        !_unreadOnly &&
+                        !_focusedOnly &&
+                        !_savedOnly &&
+                        !_remindersOnly &&
+                        _sectionId == null &&
+                        _activitySection == null,
+                    onSelected: (_) => _selectChatSection('builtin:All')),
+                'builtin:Unread': ChoiceChip(
+                    label: const Text('Unread'),
+                    showCheckmark: false,
+                    selected: _unreadOnly,
+                    onSelected: (_) => _selectChatSection('builtin:Unread')),
+                'builtin:Focused': ChoiceChip(
+                    label: const Text('Focused'),
+                    showCheckmark: false,
+                    selected: _focusedOnly,
+                    onSelected: (_) => _selectChatSection('builtin:Focused')),
+                'builtin:Favorites': ChoiceChip(
+                    label: const Text('Favorites'),
+                    showCheckmark: false,
+                    selected: _favoritesOnly,
+                    onSelected: (_) => _selectChatSection('builtin:Favorites')),
+                'builtin:Saved': ChoiceChip(
+                    label: const Text('Saved'),
+                    showCheckmark: false,
+                    selected: _savedOnly,
+                    onSelected: (_) => _selectChatSection('builtin:Saved')),
+                'builtin:Reminders': ChoiceChip(
+                    label: const Text('Reminders'),
+                    showCheckmark: false,
+                    selected: _remindersOnly,
+                    onSelected: (_) => _selectChatSection('builtin:Reminders')),
+                for (final name in ['Drafts', 'Mentions'])
+                  'builtin:$name': ChoiceChip(
+                    label: Text(name),
+                    showCheckmark: false,
+                    selected: _activitySection == 'builtin:$name',
+                    onSelected: (_) => _selectChatSection('builtin:$name'),
+                  ),
+                for (final section in store.sections)
+                  'custom:${section.id}': GestureDetector(
+                      onLongPressStart: (details) =>
+                          _sectionMenu(section, details.globalPosition),
+                      onSecondaryTapUp: (details) =>
+                          _sectionMenu(section, details.globalPosition),
+                      child: ChoiceChip(
+                          showCheckmark: false,
+                          label: Text(
+                              section.name.trim().toLowerCase() == 'unread'
+                                  ? '${section.name} (custom)'
+                                  : section.name),
+                          selected: _sectionId == section.id,
+                          onSelected: (_) =>
+                              _selectChatSection('custom:${section.id}'))),
+              };
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: Row(children: [
+                  Expanded(
+                    child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(spacing: 8, children: [
-                        ChoiceChip(
-                            label: const Text('All'),
-                            showCheckmark: false,
-                            selected: !_favoritesOnly &&
-                                !_unreadOnly &&
-                                _sectionId == null,
-                            onSelected: (_) => setState(() {
-                                  _favoritesOnly = false;
-                                  _unreadOnly = false;
-                                  _sectionId = null;
-                                })),
-                        ChoiceChip(
-                            label: const Text('Unread'),
-                            showCheckmark: false,
-                            selected: _unreadOnly,
-                            onSelected: (_) => setState(() {
-                                  _unreadOnly = true;
-                                  _favoritesOnly = false;
-                                  _sectionId = null;
-                                })),
-                        ChoiceChip(
-                            label: const Text('Favorites'),
-                            showCheckmark: false,
-                            selected: _favoritesOnly,
-                            onSelected: (_) => setState(() {
-                                  _favoritesOnly = true;
-                                  _unreadOnly = false;
-                                  _sectionId = null;
-                                })),
-                        for (final section in ChatSections.capture().sections)
-                          GestureDetector(
-                              onLongPressStart: (details) =>
-                                  _sectionMenu(section, details.globalPosition),
-                              onSecondaryTapUp: (details) =>
-                                  _sectionMenu(section, details.globalPosition),
-                              child: ChoiceChip(
-                                  showCheckmark: false,
-                                  label: Text(
-                                      section.name.trim().toLowerCase() ==
-                                              'unread'
-                                          ? '${section.name} (custom)'
-                                          : section.name),
-                                  selected: _sectionId == section.id,
-                                  onSelected: (_) => setState(() {
-                                        _sectionId = section.id;
-                                        _favoritesOnly = false;
-                                        _unreadOnly = false;
-                                      }))),
+                        for (final id in store.order(chips.keys))
+                          if (pinned.contains(id))
+                            KeyedSubtree(
+                              key: id == _selectedSectionId
+                                  ? _selectedSectionKey
+                                  : ValueKey(id),
+                              child: chips[id]!,
+                            ),
                         Tooltip(
-                            message: 'Create section',
-                            child: ActionChip(
-                                label: const Icon(Icons.add, size: 18),
-                                onPressed: _createSection)),
-                      ])),
-                )),
+                          message: 'Create section',
+                          child: ActionChip(
+                            label: const Icon(Icons.add, size: 18),
+                            onPressed: _createSection,
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Manage sections',
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        const Icon(Icons.list_alt_outlined),
+                        PositionedDirectional(
+                          end: -3,
+                          bottom: -2,
+                          child: ColoredBox(
+                            color: scheme.surface,
+                            child:
+                                const Icon(Icons.settings_outlined, size: 13),
+                          ),
+                        ),
+                      ],
+                    ),
+                    onPressed: _manageSections,
+                  ),
+                ]),
+              );
+            }),
         Expanded(
             child: RoomsPage(
           key: const PageStorageKey('workspace-inbox'),
@@ -860,7 +1359,12 @@ class _HomePageState extends State<HomePage> {
           favoritesOnly: _favoritesOnly,
           unreadOnly: _unreadOnly,
           sectionId: _sectionId,
-          onRoomSelected: _openRoom,
+          focusedOnly: _focusedOnly,
+          savedOnly: _savedOnly,
+          remindersOnly: _remindersOnly,
+          draftsOnly: _activitySection == "builtin:Drafts",
+          mentionsOnly: _activitySection == "builtin:Mentions",
+          onRoomOpened: _openRoom,
         )),
       ]),
     );
@@ -944,149 +1448,153 @@ class _HomePageState extends State<HomePage> {
         final split = constraints.maxWidth >= 700;
         final scheme = Theme.of(context).colorScheme;
         final mobileChat = !split && _mobileConversation && _index == 0;
-        return PopScope(
-            canPop: !mobileChat,
-            onPopInvokedWithResult: (didPop, result) {
-              if (!didPop && mobileChat) {
-                _closeConversation();
-              }
-            },
-            child: Scaffold(
-              body: SafeArea(
-                  child: Row(children: [
-                if (desktop) ...[
-                  NavigationRail(
-                    selectedIndex: _index,
-                    onDestinationSelected: _navigate,
-                    minWidth: 88,
-                    labelType: NavigationRailLabelType.all,
-                    leading: Padding(
-                        padding: const EdgeInsets.only(top: 12, bottom: 24),
-                        child: Semantics(
-                            label: 'WebexLite',
-                            child: Container(
-                              width: 38,
-                              height: 38,
-                              decoration: BoxDecoration(
-                                  color: scheme.primary,
-                                  borderRadius: BorderRadius.circular(13)),
-                              alignment: Alignment.center,
-                              child: Text('w',
-                                  style: TextStyle(
-                                      color: scheme.onPrimary,
-                                      fontSize: 26,
-                                      fontWeight: FontWeight.w700)),
-                            ))),
-                    trailing: Expanded(
-                        child: Align(
-                            alignment: Alignment.bottomCenter,
-                            child: Padding(
-                                padding: const EdgeInsets.only(bottom: 20),
-                                child: IconButton(
-                                    tooltip: 'Settings',
-                                    onPressed: () => _openWorkspaceRoute(
-                                        Constants().settingsPageRoute),
-                                    icon:
-                                        const Icon(Icons.settings_outlined))))),
-                    destinations: const [
-                      NavigationRailDestination(
-                          icon: Icon(Icons.chat_bubble_outline_rounded),
-                          selectedIcon: Icon(Icons.chat_bubble_rounded),
-                          label: Text('Messages')),
-                      NavigationRailDestination(
-                          icon: Icon(Icons.call_outlined),
-                          selectedIcon: Icon(Icons.call),
-                          label: Text('Calls')),
-                      NavigationRailDestination(
-                          icon: Icon(Icons.calendar_month_outlined),
-                          selectedIcon: Icon(Icons.calendar_month),
-                          label: Text('Meetings')),
-                      NavigationRailDestination(
-                          icon: Icon(Icons.groups_outlined),
-                          selectedIcon: Icon(Icons.groups),
-                          label: Text('Teams')),
-                      NavigationRailDestination(
-                          icon: Icon(Icons.smart_toy_outlined),
-                          label: Text('AI')),
+        return Focus(
+            autofocus: true,
+            onKeyEvent: _handleWorkspaceKey,
+            child: PopScope(
+                canPop: !mobileChat,
+                onPopInvokedWithResult: (didPop, result) {
+                  if (!didPop && mobileChat) {
+                    _closeConversation();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                      child: Row(children: [
+                    if (desktop) ...[
+                      NavigationRail(
+                        selectedIndex: _index,
+                        onDestinationSelected: _navigate,
+                        minWidth: 88,
+                        labelType: NavigationRailLabelType.all,
+                        leading: Padding(
+                            padding: const EdgeInsets.only(top: 12, bottom: 24),
+                            child: Semantics(
+                                label: 'WebexLite',
+                                child: Container(
+                                  width: 38,
+                                  height: 38,
+                                  decoration: BoxDecoration(
+                                      color: scheme.primary,
+                                      borderRadius: BorderRadius.circular(13)),
+                                  alignment: Alignment.center,
+                                  child: Text('w',
+                                      style: TextStyle(
+                                          color: scheme.onPrimary,
+                                          fontSize: 26,
+                                          fontWeight: FontWeight.w700)),
+                                ))),
+                        trailing: Expanded(
+                            child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Padding(
+                                    padding: const EdgeInsets.only(bottom: 20),
+                                    child: IconButton(
+                                        tooltip: 'Settings',
+                                        onPressed: () => _openWorkspaceRoute(
+                                            Constants().settingsPageRoute),
+                                        icon: const Icon(
+                                            Icons.settings_outlined))))),
+                        destinations: const [
+                          NavigationRailDestination(
+                              icon: Icon(Icons.chat_bubble_outline_rounded),
+                              selectedIcon: Icon(Icons.chat_bubble_rounded),
+                              label: Text('Messages')),
+                          NavigationRailDestination(
+                              icon: Icon(Icons.call_outlined),
+                              selectedIcon: Icon(Icons.call),
+                              label: Text('Calls')),
+                          NavigationRailDestination(
+                              icon: Icon(Icons.calendar_month_outlined),
+                              selectedIcon: Icon(Icons.calendar_month),
+                              label: Text('Meetings')),
+                          NavigationRailDestination(
+                              icon: Icon(Icons.groups_outlined),
+                              selectedIcon: Icon(Icons.groups),
+                              label: Text('Teams')),
+                          NavigationRailDestination(
+                              icon: Icon(Icons.smart_toy_outlined),
+                              label: Text('AI')),
+                        ],
+                      ),
+                      const VerticalDivider(width: 1),
                     ],
-                  ),
-                  const VerticalDivider(width: 1),
-                ],
-                Expanded(
-                    key: const ValueKey('workspace'),
-                    child: PageStorage(
-                      bucket: _pageStorage,
-                      child: IndexedStack(index: _index, children: [
-                        if (_visited.contains(0))
-                          _messages(split)
-                        else
-                          const SizedBox.shrink(),
-                        if (_visited.contains(1))
-                          _secondary(
-                              'Calls',
-                              CallsPage(
-                                  visible: _index == 1,
-                                  beforeRequest: () => _afterPagePaint(1),
-                                  onGoToFirstPage: () => _navigate(0)))
-                        else
-                          const SizedBox.shrink(),
-                        if (_visited.contains(2))
-                          ColoredBox(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .surfaceContainerLow,
-                            child: Column(children: [
-                              WorkspaceListHeader(
-                                  title: 'Meetings',
-                                  refreshLabel: 'Refresh meetings',
-                                  onRefresh: _refresh),
-                              Expanded(
-                                  child: MeetingsPage(
-                                      visible: _index == 2,
-                                      beforeRequest: () => _afterPagePaint(2),
-                                      onGoToFirstPage: () => _navigate(0))),
-                            ]),
-                          )
-                        else
-                          const SizedBox.shrink(),
-                        if (_visited.contains(3))
-                          _teamsTab(context)
-                        else
-                          const SizedBox.shrink(),
-                        AiPage(wide: desktop),
-                      ]),
-                    )),
-              ])),
-              bottomNavigationBar: desktop || mobileChat
-                  ? null
-                  : NavigationBar(
-                      selectedIndex: _index,
-                      onDestinationSelected: _navigate,
-                      destinations: [
-                        const NavigationDestination(
-                            icon: Icon(Icons.chat_bubble_outline_rounded),
-                            selectedIcon: Icon(Icons.chat_bubble_rounded),
-                            label: 'Messages'),
-                        const NavigationDestination(
-                            icon: Icon(Icons.call_outlined),
-                            selectedIcon: Icon(Icons.call),
-                            label: 'Calls'),
-                        const NavigationDestination(
-                            icon: Icon(Icons.calendar_month_outlined),
-                            selectedIcon: Icon(Icons.calendar_month),
-                            label: 'Meetings'),
-                        const NavigationDestination(
-                            icon: Icon(Icons.groups_outlined),
-                            selectedIcon: Icon(Icons.groups),
-                            label: 'Teams'),
-                        NavigationDestination(
-                            icon: const Icon(Icons.smart_toy_outlined),
-                            selectedIcon: Icon(Icons.smart_toy_outlined,
-                                color: scheme.primary),
-                            label: 'AI'),
-                      ],
-                    ),
-            ));
+                    Expanded(
+                        key: const ValueKey('workspace'),
+                        child: PageStorage(
+                          bucket: _pageStorage,
+                          child: IndexedStack(index: _index, children: [
+                            if (_visited.contains(0))
+                              _messages(split)
+                            else
+                              const SizedBox.shrink(),
+                            if (_visited.contains(1))
+                              _secondary(
+                                  'Calls',
+                                  CallsPage(
+                                      visible: _index == 1,
+                                      beforeRequest: () => _afterPagePaint(1),
+                                      onGoToFirstPage: () => _navigate(0)))
+                            else
+                              const SizedBox.shrink(),
+                            if (_visited.contains(2))
+                              ColoredBox(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerLow,
+                                child: Column(children: [
+                                  WorkspaceListHeader(
+                                      title: 'Meetings',
+                                      refreshLabel: 'Refresh meetings',
+                                      onRefresh: _refresh),
+                                  Expanded(
+                                      child: MeetingsPage(
+                                          visible: _index == 2,
+                                          beforeRequest: () =>
+                                              _afterPagePaint(2),
+                                          onGoToFirstPage: () => _navigate(0))),
+                                ]),
+                              )
+                            else
+                              const SizedBox.shrink(),
+                            if (_visited.contains(3))
+                              _teamsTab(context)
+                            else
+                              const SizedBox.shrink(),
+                            AiPage(wide: desktop),
+                          ]),
+                        )),
+                  ])),
+                  bottomNavigationBar: desktop || mobileChat
+                      ? null
+                      : NavigationBar(
+                          selectedIndex: _index,
+                          onDestinationSelected: _navigate,
+                          destinations: [
+                            const NavigationDestination(
+                                icon: Icon(Icons.chat_bubble_outline_rounded),
+                                selectedIcon: Icon(Icons.chat_bubble_rounded),
+                                label: 'Messages'),
+                            const NavigationDestination(
+                                icon: Icon(Icons.call_outlined),
+                                selectedIcon: Icon(Icons.call),
+                                label: 'Calls'),
+                            const NavigationDestination(
+                                icon: Icon(Icons.calendar_month_outlined),
+                                selectedIcon: Icon(Icons.calendar_month),
+                                label: 'Meetings'),
+                            const NavigationDestination(
+                                icon: Icon(Icons.groups_outlined),
+                                selectedIcon: Icon(Icons.groups),
+                                label: 'Teams'),
+                            NavigationDestination(
+                                icon: const Icon(Icons.smart_toy_outlined),
+                                selectedIcon: Icon(Icons.smart_toy_outlined,
+                                    color: scheme.primary),
+                                label: 'AI'),
+                          ],
+                        ),
+                )));
       });
 
   Widget _teamsTab(BuildContext context) {

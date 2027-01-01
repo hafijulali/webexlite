@@ -30,11 +30,14 @@ import 'core/services/legacy_account_migration.dart';
 import 'core/services/legacy_database_policy.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
+import 'core/services/preferences_sync.dart';
+import 'package:packer/widgets/scaffold_key.dart';
 import 'core/services/webex_rest_diagnostics.dart';
 import 'core/services/important_updates_interval.dart';
 import 'core/services/message_notifications.dart';
 import 'core/services/meeting_notifications.dart';
 import 'core/services/message_drafts.dart';
+import 'core/services/saved_messages.dart';
 import 'core/services/notification_platform.dart';
 import 'core/services/app_logging.dart';
 import 'core/services/startup_failure.dart';
@@ -166,6 +169,40 @@ Future<void> _applyStartupChatCacheRequest() async {
 }
 
 Box<dynamic>? accountPreferencesDatabase;
+SavedMessages? _boundSavedMessages;
+SavedMessages? get savedMessages {
+  final account = accountCoordinator?.currentContext;
+  final preferences = accountPreferencesDatabase;
+  if (account == null ||
+      preferences == null ||
+      !preferences.isOpen ||
+      account.uid != accountCoordinator?.activeUid) {
+    return null;
+  }
+  final current = _boundSavedMessages;
+  if (current != null && current.accountId == account.uid) return current;
+  final bound = SavedMessages(
+    accountId: account.uid,
+    store: SavedMessagesStorePort(
+      read: (key) => identical(preferences, accountPreferencesDatabase) &&
+              preferences.isOpen
+          ? preferences.get(key)
+          : null,
+      write: (key, value) async {
+        if (!identical(preferences, accountPreferencesDatabase) ||
+            !preferences.isOpen ||
+            databaseRestoreInProgress.value ||
+            databaseRestoreNeedsRecovery ||
+            account.uid != accountCoordinator?.activeUid) {
+          throw StateError('Saved message storage is unavailable.');
+        }
+        await preferences.put(key, value);
+      },
+    ),
+  );
+  _boundSavedMessages = bound;
+  return bound;
+}
 Future<void> Function()? cancelPendingAccountOAuth;
 final legacyDatabaseBoxes = <String, Box<dynamic>>{};
 Future<Box<dynamic>> Function(String)? _legacyBoxLoader;
@@ -584,6 +621,7 @@ Future<void> stopServicesForStartupExit() async {
   currentRoomTitle = null;
   currentRoomType = null;
   accountPreferencesDatabase = null;
+  _boundSavedMessages = null;
   messageNotifications.discardPendingIntents();
   messageNotifications.endSession();
   final coordinator = accountCoordinator;
@@ -598,6 +636,7 @@ Future<void> pauseServicesForDatabaseRestore(
   unawaited(meetingNotifications.bind(null, null));
   messageDrafts.detach();
   accountPreferencesDatabase = null;
+  _boundSavedMessages = null;
   currentUserEmail = null;
   messageNotifications.endSession();
   activeWebexApi.value = null;
@@ -1169,6 +1208,7 @@ void _publishAccountContext(AccountContext? context) {
   accessToken = token?.accessToken;
   currentUserEmail = context?.account.userEmail;
   accountPreferencesDatabase = context?.storage.preferences;
+  _boundSavedMessages = null;
   unawaited(_blockAlertSubscription?.cancel());
   unawaited(_favoriteAlertSubscription?.cancel());
   unawaited(_favoriteIntervalSubscription?.cancel());
@@ -1216,9 +1256,41 @@ void _publishAccountContext(AccountContext? context) {
       _messageAlertObserversAttached &&
       !identical(activeWebexApi.value, api);
   activeWebexApi.value = api;
+  if (context != null) unawaited(_checkPreferenceSyncSpaces(context));
   if (!observerWillPublish) {
     syncMessageAlerts(restoring: !android && context == null);
   }
+}
+
+Future<void> _checkPreferenceSyncSpaces(AccountContext context) async {
+  final generation = currentAccountGeneration;
+  final api = context.api;
+  final failed = <String>[];
+  try {
+    final stores = parsePreferenceStores(config?['webexlite_stores']);
+    for (final entry in stores.entries) {
+      if (generation != currentAccountGeneration) return;
+      try {
+        if (api is WebexPreferenceSpaceValidator &&
+            await (api as WebexPreferenceSpaceValidator)
+                .validatePreferenceSpace(entry.value, context.account.userId)) {
+          continue;
+        }
+      } catch (_) {
+        // A sync configuration or network failure must leave local data usable.
+      }
+      failed.add(entry.key.name);
+    }
+  } on FormatException {
+    failed.add('store configuration');
+  }
+  if (failed.isEmpty || generation != currentAccountGeneration) return;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (generation != currentAccountGeneration) return;
+    rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
+        content: Text('Preference sync failed: ${failed.join(', ')}.')));
+  });
+  WidgetsBinding.instance.ensureVisualUpdate();
 }
 
 bool get _canonicalAccounts => accountCoordinator != null;

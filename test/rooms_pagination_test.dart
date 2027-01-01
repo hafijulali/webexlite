@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:webexlite/core/services/webex_rest_transport.dart';
 
 import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter/gestures.dart';
@@ -65,6 +67,39 @@ class _Api extends WebexApis {
   Future<Map<String, dynamic>> getRoomsFromLink(String nextLink) {
     cursors.add(nextLink);
     return nextPage(nextLink);
+  }
+}
+
+class _MentionsApi extends _Api
+    implements WebexMentionReader, WebexSearchReader {
+  final pages = <Uri?>[];
+  final requests = <String>[];
+
+  @override
+  Future<WebexSearchPage> searchPage(String resource, String query,
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken}) async {
+    pages.add(next);
+    return (
+      rows: next == null ? List.generate(12, room) : [room(99)],
+      next: next == null
+          ? Uri.parse('https://webexapis.com/v1/rooms?cursor=2')
+          : null,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>?> latestMention(
+      String roomId, CancelToken cancelToken) async {
+    requests.add(roomId);
+    return {
+      'id': 'mention-$roomId',
+      'roomId': roomId,
+      'roomType': 'group',
+      'created': '2026-11-28T06:00:00Z'
+    };
   }
 }
 
@@ -144,6 +179,7 @@ void main() {
   Future<void> mount(WidgetTester tester,
       {bool favorites = false,
       bool unreadOnly = false,
+      bool mentionsOnly = false,
       ValueChanged<Room>? onRoomSelected}) async {
     bloc = RoomsBloc(webexApis: api)..add(const LoadRooms());
     await tester.pumpWidget(Provider<WebexApis?>.value(
@@ -160,6 +196,7 @@ void main() {
                 child: RoomsPage(
                     favoritesOnly: favorites,
                     unreadOnly: unreadOnly,
+                    mentionsOnly: mentionsOnly,
                     onRoomSelected: onRoomSelected),
               ),
             ),
@@ -179,6 +216,20 @@ void main() {
     await tester.pump();
     await tester.pump();
   }
+
+  testWidgets('mentions fetches only one page until the list nears the end',
+      (tester) async {
+    final webex = _MentionsApi();
+    api = webex;
+    await mount(tester, mentionsOnly: true);
+    expect(webex.pages, [null]);
+    expect(webex.requests, hasLength(12));
+
+    await nearBottom(tester);
+    await tester.pumpAndSettle();
+    expect(webex.pages, hasLength(2));
+    expect(webex.requests.last, 'room-99');
+  });
 
   testWidgets('offline room models materialize on viewport and scroll demand',
       (tester) async {
@@ -356,7 +407,7 @@ void main() {
         await app.favoritesDatabase!.put('room-90', room(90));
         await app.favoritesDatabase!.put('room-0', room(0));
         final sections = ChatSections.capture();
-        final section = await sections.create('Saved');
+        final section = await sections.create('Projects');
         await sections.setRoom(section, Room.fromJson(room(91)),
             included: true);
         await sections.setRoom(section, Room.fromJson(room(90)),

@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 import os
+import plistlib
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -44,12 +46,76 @@ class DesktopInstallerTest(unittest.TestCase):
         first_program = self.selected("linux")
         installer.install(self.root, second, "linux")
         self.assertEqual(installer.launch(self.root, "linux"), 29)
+        self.assertEqual(self.selected("linux"), first_program)
         self.assertTrue(first_program.exists())
         installer.uninstall(self.root)
         installer.uninstall(self.root)
         self.assertEqual(list((self.root / "bundles").iterdir()), [])
         self.assertFalse((self.root / "current").exists())
         self.assertEqual(unrelated.read_text(), "keep")
+
+    def test_failed_launch_rolls_back_windows_managed_selection(self):
+        old_program = self.work / "old.exe"
+        new_program = self.work / "new.exe"
+        old_program.write_text("old")
+        new_program.write_text("new")
+        old_id = "a" * 32
+        new_id = "b" * 32
+        installer._open_install(self.root, create=True)
+        for generation, program in ((old_id, old_program), (new_id, new_program)):
+            destination = self.root / "bundles" / generation
+            destination.mkdir(parents=True)
+            (destination / "webexlite.exe").write_text(program.read_text())
+        installer._publish_selection(self.root, new_id, previous=old_id)
+        started = []
+
+        class FailedProcess:
+            returncode = 23
+
+            def wait(self):
+                return self.returncode
+
+        with patch.object(installer, "_validate_bundle",
+                          side_effect=lambda bundle, platform: bundle / "webexlite.exe"), \
+             patch.object(installer.subprocess, "Popen",
+                          side_effect=lambda args, cwd: started.append(args[0]) or FailedProcess()):
+            self.assertEqual(installer.launch(self.root, "win32"), 23)
+        self.assertEqual(started, [str(self.root / "bundles" / new_id / "webexlite.exe")])
+        self.assertEqual(installer._selected(self.root), old_id)
+
+    def test_failed_launch_rolls_back_macos_managed_selection(self):
+        old_id = "c" * 32
+        new_id = "d" * 32
+        installer._open_install(self.root, create=True)
+        for generation in (old_id, new_id):
+            executable = self.root / "bundles" / generation / "WebexLite.app" / "Contents" / "MacOS" / "webexlite"
+            executable.parent.mkdir(parents=True)
+            executable.write_text(generation)
+        installer._publish_selection(self.root, new_id, previous=old_id)
+        starts = []
+
+        class FailedProcess:
+            returncode = 9
+
+            def wait(self):
+                return self.returncode
+
+        with patch.object(installer, "_validate_bundle",
+                          side_effect=lambda bundle, platform: bundle / "WebexLite.app" / "Contents" / "MacOS" / "webexlite"), \
+             patch.object(installer.subprocess, "Popen",
+                          side_effect=lambda args, cwd: starts.append(args[0]) or FailedProcess()):
+            self.assertEqual(installer.launch(self.root, "darwin"), 9)
+        self.assertEqual(starts, [str(self.root / "bundles" / new_id / "WebexLite.app" / "Contents" / "MacOS" / "webexlite")])
+        self.assertEqual(installer._selected(self.root), old_id)
+
+    def test_clean_exit_keeps_the_new_bundle_selected(self):
+        first = self.bundle("first", "linux", "#!/bin/sh\nexit 0\n")
+        second = self.bundle("second", "linux", "#!/bin/sh\nexit 0\n")
+        installer.install(self.root, first, "linux")
+        installer.install(self.root, second, "linux")
+        current = self.selected("linux")
+        self.assertEqual(installer.launch(self.root, "linux"), 0)
+        self.assertEqual(self.selected("linux"), current)
 
     def test_windows_bundle_layout_and_selector_on_test_host(self):
         first = self.bundle("extracted first", "win32", "fixture-one")
@@ -60,6 +126,57 @@ class DesktopInstallerTest(unittest.TestCase):
         self.assertEqual(self.selected("win32").read_text(), "fixture-two")
         installer.uninstall(self.root)
         self.assertFalse((self.root / "current").exists())
+
+    def test_rollback_keeps_old_bundle_and_revalidates_before_switch(self):
+        first = self.bundle("first", "linux", "#!/bin/sh\nexit 17\n")
+        second = self.bundle("second", "linux", "#!/bin/sh\nexit 29\n")
+        installer.install(self.root, first, "linux")
+        prior = self.selected("linux")
+        with self.assertRaisesRegex(ValueError, "No previous bundle"):
+            installer.rollback(self.root, "linux")
+        installer.install(self.root, second, "linux")
+        current = self.selected("linux")
+        prior.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "execute permission"):
+            installer.rollback(self.root, "linux")
+        self.assertEqual(self.selected("linux"), current)
+        prior.chmod(0o700)
+        installer.rollback(self.root, "linux")
+        self.assertEqual(self.selected("linux"), prior)
+        self.assertEqual(installer.launch(self.root, "linux"), 17)
+
+    def test_macos_verifies_source_and_stage_and_preserves_framework_links(self):
+        bundle = app = self.work / "webexlite.app"
+        contents = app / "Contents"
+        executable = contents / "MacOS" / "webexlite"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"fixture")
+        executable.chmod(0o700)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "dev.hafijul.webexlite",
+            "CFBundleExecutable": "webexlite",
+        }))
+        link = contents / "Framework"
+        link.symlink_to("MacOS", target_is_directory=True)
+        calls = []
+
+        def run(command, *, check):
+            calls.append(command)
+            if command[0] == "/usr/bin/ditto":
+                shutil.copytree(command[1], command[2], symlinks=True)
+
+        with patch.object(installer.subprocess, "run", side_effect=run):
+            installer.install(self.root, bundle, "darwin")
+            current = installer._selected(self.root)
+            link.unlink()
+            link.symlink_to(self.work)
+            with self.assertRaisesRegex(ValueError, "outside itself"):
+                installer.install(self.root, bundle, "darwin")
+        self.assertEqual(installer._selected(self.root), current)
+        staged_link = self.root / "bundles" / current / "WebexLite.app" / "Contents" / "Framework"
+        self.assertEqual(staged_link.readlink(), Path("MacOS"))
+        self.assertEqual([call[0] for call in calls],
+                         ["/usr/bin/codesign", "/usr/bin/ditto", "/usr/bin/codesign"])
 
     def test_copy_rejects_links_and_preserves_current(self):
         first = self.bundle("first", "linux", "#!/bin/sh\nexit 0\n")

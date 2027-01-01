@@ -1,5 +1,6 @@
 import 'package:equatable/equatable.dart';
 import 'package:webexapis/routes/search/model.dart';
+import '../search_filters.dart';
 
 abstract class SearchState extends Equatable {
   const SearchState();
@@ -27,6 +28,8 @@ class SearchLoaded extends SearchState {
   final bool hasMore;
   final bool hasLocalOverflow;
   final bool hasWebexResults;
+  final SearchFilters filters;
+  final List<SearchResult> unfilteredResults;
 
   const SearchLoaded(
       {this.results = const [],
@@ -37,7 +40,9 @@ class SearchLoaded extends SearchState {
       this.isLoadingMore = false,
       this.hasMore = false,
       this.hasLocalOverflow = false,
-      this.hasWebexResults = false});
+      this.hasWebexResults = false,
+      this.filters = const SearchFilters(),
+      this.unfilteredResults = const []});
 
   @override
   List<Object> get props => [
@@ -50,6 +55,8 @@ class SearchLoaded extends SearchState {
         hasMore,
         hasLocalOverflow,
         hasWebexResults,
+        filters,
+        unfilteredResults,
       ];
 }
 

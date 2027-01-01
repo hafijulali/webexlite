@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/core/apicontract.dart';
+import 'package:webexlite/core/services/app_logging.dart';
 import 'package:webexlite/core/services/webex_rest_transport.dart';
 import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexapis/webexapis.dart';
@@ -80,10 +81,11 @@ void main() {
     await temp.delete(recursive: true);
   });
 
-  Future<SearchLoaded> search(String query) async {
+  Future<SearchLoaded> search(String query,
+      {bool findExactRoom = false}) async {
     final loaded = bloc.stream.firstWhere(
         (s) => s is SearchLoaded && s.query == query && !s.isRefreshing);
-    bloc.add(PerformSearch(query));
+    bloc.add(PerformSearch(query, findExactRoom: findExactRoom));
     return await loaded.timeout(const Duration(seconds: 3)) as SearchLoaded;
   }
 
@@ -94,19 +96,109 @@ void main() {
     return await settled.timeout(const Duration(seconds: 3)) as SearchLoaded;
   }
 
+  test(
+      'mentions request filters on the signed-in user and returns the jump target',
+      () async {
+    client.response = (path, params) async {
+      expect(path, '/messages');
+      expect(params['roomId'], 'uncached');
+      expect(params['mentionedPeople'], 'me');
+      expect(params['max'], '1');
+      return page([
+        {
+          'id': 'mention',
+          'roomId': 'uncached',
+          'created': '2026-12-20T10:00:00Z'
+        }
+      ]);
+    };
+    final reader = _fixtureApi(client) as WebexMentionReader;
+    expect((await reader.latestMention('uncached', CancelToken()))?['id'],
+        'mention');
+  });
+
+  test(
+      'submitted search finds and prioritizes an exact team room on a later page',
+      () async {
+    await app.roomsDatabase!.put('rooms', [
+      for (var i = 0; i < 12; i++)
+        {'id': 'partial-$i', 'title': 'Data $i', 'type': 'group'},
+    ]);
+    client.response = (path, params) async => params['cursor'] == 'later'
+        ? page([
+            {'id': 'exact', 'title': 'DATA', 'type': 'group', 'teamId': 'team'}
+          ], next: 'https://webexapis.com/v1/rooms?cursor=unused')
+        : page([], next: 'https://webexapis.com/v1/rooms?cursor=later');
+
+    final result = await search('Data', findExactRoom: true);
+    expect(result.results.first.data['id'], 'exact');
+    expect(client.calls.length, 2);
+    expect(client.calls.every((call) => call.startsWith('/rooms ')), isTrue);
+    expect(result.hasMore, isTrue);
+  });
+
+  test('debug trace records a cache miss and a match on a later Webex page',
+      () async {
+    var debugEnabled = true;
+    final logger = await createAppLogger(debugEnabled: () => debugEnabled);
+    app.logger = logger;
+    try {
+      const query = 'private-fixture-room';
+      const id = 'private-fixture-id';
+      client.response = (path, params) async {
+        if (path != '/rooms') return page([]);
+        return params['cursor'] == 'later'
+            ? page([
+                {'id': id, 'title': query, 'type': 'group'}
+              ])
+            : page([], next: 'https://webexapis.com/v1/rooms?cursor=later');
+      };
+
+      expect((await search(query)).results, isEmpty);
+      expect(client.calls, isEmpty);
+      expect((await more()).results, isEmpty);
+      expect((await more()).results.map((row) => row.data['id']), contains(id));
+      await logger.log('Search test finished');
+      final log = await logger.logFile.readAsString();
+      expect(log, contains('roomMatches=0 exactRoomMatch=false'));
+      expect(log, contains('webexAvailable=true'));
+      expect(log, contains('source=room continuation=false rows=0'));
+      expect(
+          log, contains('source=room continuation=true rows=1 newResults=1'));
+      expect(log, isNot(contains(query)));
+      expect(log, isNot(contains(id)));
+    } finally {
+      debugEnabled = false;
+      app.logger = null;
+      logger.dispose();
+    }
+  });
+
   test('blocking hides cached and API search results and unblock restores them',
       () async {
     final room = {'id': 'blocked', 'title': 'Needle room', 'type': 'group'};
-    final cached = {'id': 'cached', 'roomId': 'blocked', 'text': 'Needle cached'};
-    final remote = {'id': 'remote', 'roomId': 'blocked', 'text': 'Needle remote'};
+    final cached = {
+      'id': 'cached',
+      'roomId': 'blocked',
+      'text': 'Needle cached'
+    };
+    final remote = {
+      'id': 'remote',
+      'roomId': 'blocked',
+      'text': 'Needle remote'
+    };
     await app.roomsDatabase!.put('rooms', [room]);
     await app.messagesDatabase!.put('blocked', [cached]);
-    client.response = (path, params) async =>
-        page(path == '/rooms' ? [room] : path == '/messages' ? [remote] : []);
+    client.response = (path, params) async => page(path == '/rooms'
+        ? [room]
+        : path == '/messages'
+            ? [remote]
+            : []);
 
-    Future<SearchLoaded> changed() async =>
-        await bloc.stream.where((state) => state is SearchLoaded).first
-            .timeout(const Duration(seconds: 3)) as SearchLoaded;
+    Future<SearchLoaded> changed() async => await bloc.stream
+        .where((state) => state is SearchLoaded)
+        .first
+        .timeout(const Duration(seconds: 3)) as SearchLoaded;
 
     expect((await search('Needle')).results.map((r) => r.data['id']),
         containsAll(['blocked', 'cached']));

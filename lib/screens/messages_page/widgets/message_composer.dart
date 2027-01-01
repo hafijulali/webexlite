@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 import '../../../core/services/app_logging.dart';
+import '../../../core/services/focused_chats.dart';
 import '../../../core/services/room_participants.dart';
 import '../../../core/services/message_drafts.dart';
 import '../../../init.dart'
@@ -368,6 +369,10 @@ class _MessageComposerState extends State<MessageComposer> {
       clock?.stop();
       outcome = AppDebugOutcome.complete;
       final sameSession = isSameSession();
+      if (sameSession) {
+        unawaited(recordFocusedChat(sentTarget.roomId, sent: true)
+            .catchError((Object _) {}));
+      }
       final sameTarget = mounted &&
           generation == _roomGeneration &&
           _targetGeneration == targetGeneration;

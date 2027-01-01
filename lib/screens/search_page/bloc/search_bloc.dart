@@ -15,6 +15,7 @@ import 'package:webexlite/core/services/room_inbox_cache.dart';
 import 'package:webexlite/core/services/room_participants.dart';
 
 import '../search_session.dart';
+import '../search_filters.dart';
 import 'search_event.dart';
 import 'search_state.dart';
 
@@ -44,6 +45,8 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   SearchSession? _session;
   _LocalSearch? _local;
   bool _paging = false;
+  bool _prioritizeExactRoom = false;
+  SearchFilters _filters = const SearchFilters();
 
   List<String> _recent = const [];
 
@@ -97,6 +100,36 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
   }
 
   SearchBloc({required this.webexApis}) : super(SearchInitial()) {
+    on<UpdateSearchFilters>((event, emit) {
+      if (!_active) return;
+      _filters = event.filters;
+      if (state is! SearchLoaded) {
+        emit(SearchLoaded(filters: _filters));
+        return;
+      }
+      final session = _session;
+      if (session != null) {
+        final current = state as SearchLoaded;
+        _publish(session, emit,
+            refreshing: current.isRefreshing,
+            loadingMore: current.isLoadingMore);
+      } else {
+        final current = state as SearchLoaded;
+        emit(SearchLoaded(
+          query: current.query,
+          recentSearches: current.recentSearches,
+          incomplete: current.incomplete,
+          isRefreshing: current.isRefreshing,
+          isLoadingMore: current.isLoadingMore,
+          hasMore: current.hasMore,
+          hasLocalOverflow: current.hasLocalOverflow,
+          hasWebexResults: current.hasWebexResults,
+          filters: _filters,
+          unfilteredResults: current.unfilteredResults,
+          results: _filters.apply(current.unfilteredResults),
+        ));
+      }
+    });
     on<_BlockedRoomsChanged>((event, emit) {
       final session = _session;
       final current = state;
@@ -121,16 +154,20 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       _paging = false;
       _cancelLocal();
       final query = event.query.trim();
+      _prioritizeExactRoom = event.findExactRoom;
       bool current() => _active && generation == _generation;
       if (query.isEmpty) {
         if (_deferredSearch != null) await _loadRecentSearches(current);
         if (!current() || emit.isDone) return;
-        emit(SearchLoaded(recentSearches: _recentSearches()));
+        emit(
+            SearchLoaded(recentSearches: _recentSearches(), filters: _filters));
         return;
       }
       _limit = 10;
       final session = SearchSession(webexApis, query, isCurrent: current);
       _session = session;
+      final timer = Stopwatch()..start();
+      session.logDebug('phase=localStart generation=$generation');
       void publish() {
         if (current() && !emit.isDone) {
           _publish(session, emit, refreshing: true);
@@ -170,7 +207,21 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       if (!current() || emit.isDone) return;
       if (searches != null) await _loadRecentSearches(current);
       if (!current() || emit.isDone) return;
-      _publish(session, emit);
+      _publish(session, emit,
+          refreshing: event.findExactRoom && session.hasMore);
+      final loaded = state as SearchLoaded;
+      final roomMatches = session.results.where((row) => row.type == 'room');
+      final exactRoomMatch = roomMatches.any(session.isExactRoom);
+      session.logDebug('phase=localComplete generation=$generation '
+          'roomMatches=${roomMatches.length} exactRoomMatch=$exactRoomMatch '
+          'totalMatches=${session.results.length} visible=${loaded.results.length} '
+          'webexAvailable=${session.hasMore} elapsedMs=${timer.elapsedMilliseconds}');
+      if (event.findExactRoom && session.hasMore) {
+        await session.findExactRoom(
+            (result) => !isRoomBlocked(result.data['id'] as String), publish);
+        if (!current() || emit.isDone) return;
+        _publish(session, emit);
+      }
       await _cache(session, current);
     });
     on<RevealMoreLocalSearchResults>((event, emit) {
@@ -198,6 +249,7 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       final generation = _generation;
       bool current() => _active && generation == _generation && !emit.isDone;
       _paging = true;
+      session.logDebug('phase=webexStart generation=$generation');
       _limit = previous.results.length + 10;
       _publish(session, emit, loadingMore: true);
       try {
@@ -208,6 +260,9 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
         if (current()) {
           _paging = false;
           _publish(session, emit);
+          session.logDebug('phase=webexComplete generation=$generation '
+              'totalMatches=${session.results.length} incomplete=${session.incomplete} '
+              'hasMore=${session.hasMore}');
           await _cache(session, current);
         }
       }
@@ -219,7 +274,8 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
       if (!current()) return;
       if (_deferredSearch != null) await _loadRecentSearches(current);
       if (current() && !emit.isDone) {
-        emit(SearchLoaded(recentSearches: _recentSearches()));
+        emit(
+            SearchLoaded(recentSearches: _recentSearches(), filters: _filters));
       }
     });
     on<ClearRecentSearches>((event, emit) async {
@@ -359,24 +415,33 @@ class SearchBloc extends Bloc<SearchEvent, SearchState> {
 
   void _publish(SearchSession session, Emitter<SearchState> emit,
       {bool refreshing = false, bool loadingMore = false}) {
-    final results = session.results.where((result) {
+    final unfilteredResults = session.results.where((result) {
       final roomId = switch (result.type) {
         'room' => result.data['id'],
         'message' => result.data['roomId'],
         _ => null,
       };
       return roomId is! String || !isRoomBlocked(roomId);
-    }).take(_limit + 1).toList();
+    }).toList();
+    final filteredResults = _filters.apply(unfilteredResults);
+    final orderedResults = _prioritizeExactRoom
+        ? [
+            ...filteredResults.where(session.isExactRoom),
+            ...filteredResults.where((result) => !session.isExactRoom(result)),
+          ]
+        : filteredResults;
     emit(SearchLoaded(
         query: session.query,
-        results: results.take(_limit).toList(),
+        results: orderedResults.take(_limit).toList(),
         recentSearches: _recentSearches(),
         incomplete: session.incomplete,
         isRefreshing: refreshing,
         isLoadingMore: loadingMore,
         hasMore: session.hasMore,
-        hasLocalOverflow: results.length > _limit,
-        hasWebexResults: session.hasWebexResults));
+        hasLocalOverflow: filteredResults.length > _limit,
+        hasWebexResults: session.hasWebexResults,
+        filters: _filters,
+        unfilteredResults: unfilteredResults));
   }
 
   Future<void> _cache(SearchSession session, bool Function() current) async {

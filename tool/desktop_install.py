@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import os
+import plistlib
 from pathlib import Path
 import re
 import shutil
@@ -85,6 +86,38 @@ def _copy_bundle(source, target):
 
 def _validate_bundle(bundle, platform):
     _require_kind(bundle, directory=True)
+    if platform == "darwin":
+        app = bundle if bundle.suffix == ".app" else bundle / "WebexLite.app"
+        _require_kind(app, directory=True)
+        contents = app / "Contents"
+        _require_kind(contents, directory=True)
+        _require_kind(contents / "MacOS", directory=True)
+        info = contents / "Info.plist"
+        _require_kind(info)
+        with info.open("rb") as raw:
+            metadata = plistlib.load(raw)
+        if (
+            metadata.get("CFBundleIdentifier") != "dev.hafijul.webexlite"
+            or metadata.get("CFBundleExecutable") != "webexlite"
+        ):
+            raise ValueError("The bundle is not WebexLite for macOS")
+        executable = contents / "MacOS" / "webexlite"
+        _require_kind(executable)
+        if not os.access(executable, os.X_OK):
+            raise ValueError("The macOS bundle executable is missing execute permission")
+        for directory, children, files in os.walk(app):
+            for name in children + files:
+                entry = Path(directory) / name
+                if _is_link(entry) and not entry.resolve(strict=True).is_relative_to(
+                    app.resolve()
+                ):
+                    raise ValueError("The macOS bundle links outside itself")
+        subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "--deep",
+             "--all-architectures", str(app)],
+            check=True,
+        )
+        return executable
     program = bundle / _program(platform)
     _require_kind(program)
     _require_kind(bundle / "data" / "flutter_assets", directory=True)
@@ -94,7 +127,7 @@ def _validate_bundle(bundle, platform):
 
 
 def install(root, bundle, platform):
-    _validate_bundle(bundle, platform)
+    executable = _validate_bundle(bundle, platform)
     if bundle.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(
         bundle.resolve()
     ):
@@ -103,47 +136,92 @@ def install(root, bundle, platform):
     with _locked(root):
         if (root / "alerts").exists():
             raise ValueError("Remove the existing Linux background enrollment before upgrading")
-        _selected(root)
+        previous, _ = _selection(root)
         generation = uuid.uuid4().hex
         staged = root / "bundles" / generation
-        pending = root / (".current-" + generation)
         try:
-            _copy_bundle(bundle, staged)
+            if platform == "darwin":
+                staged.mkdir(mode=0o700)
+                subprocess.run(
+                    ["/usr/bin/ditto", str(executable.parents[2]),
+                     str(staged / "WebexLite.app")],
+                    check=True,
+                )
+            else:
+                _copy_bundle(bundle, staged)
             _validate_bundle(staged, platform)
-            with pending.open("x", encoding="ascii") as selector:
-                selector.write(generation + "\n")
-                selector.flush()
-                os.fsync(selector.fileno())
-            os.replace(pending, root / "current")
+            _publish_selection(root, generation, previous=previous)
         finally:
-            pending.unlink(missing_ok=True)
             if staged.exists() and _selected(root) != generation:
                 shutil.rmtree(staged)
 
 
-def _selected(root):
+def _publish_selection(root, generation, previous=None):
+    pending = root / (".current-" + uuid.uuid4().hex)
+    try:
+        with pending.open("x", encoding="ascii") as selector:
+            selector.write(generation + "\n")
+            if previous is not None:
+                selector.write(previous + "\n")
+            selector.flush()
+            os.fsync(selector.fileno())
+        os.replace(pending, root / "current")
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _selection(root):
     current = root / "current"
     try:
         _require_kind(current)
     except FileNotFoundError:
-        return None
-    generation = current.read_text(encoding="ascii").strip()
-    if not GENERATION.fullmatch(generation):
+        return None, None
+    entries = current.read_text(encoding="ascii").splitlines()
+    if not 1 <= len(entries) <= 2 or not all(
+        GENERATION.fullmatch(item) for item in entries
+    ):
         raise ValueError("Invalid installed bundle selection")
-    return generation
+    if len(entries) == 2 and entries[0] == entries[1]:
+        raise ValueError("Invalid installed bundle selection")
+    return entries[0], entries[1] if len(entries) == 2 else None
+
+
+def _selected(root):
+    return _selection(root)[0]
+
+
+def rollback(root, platform):
+    _open_install(root)
+    with _locked(root):
+        if (root / "alerts").exists():
+            raise ValueError("Remove the existing Linux background enrollment before rolling back")
+        _, previous = _selection(root)
+        if previous is None:
+            raise ValueError("No previous bundle is available")
+        _validate_bundle(root / "bundles" / previous, platform)
+        _publish_selection(root, previous)
 
 
 def launch(root, platform):
     _open_install(root)
     with _locked(root):
-        generation = _selected(root)
+        generation, previous = _selection(root)
         if generation is None:
             raise ValueError("No installed bundle is selected")
         executable = _validate_bundle(root / "bundles" / generation, platform)
-        if platform == "win32":
-            return subprocess.call([str(executable)], cwd=executable.parent)
+        # Launch the actual binary on macOS as well so a crash is visible
+        # to the launcher instead of being masked by Launch Services.
         process = subprocess.Popen([str(executable)], cwd=executable.parent)
-    return process.wait()
+    status = process.wait()
+    if status != 0 and previous is not None:
+        with _locked(root):
+            # A concurrent update or rollback owns the selector now.
+            if _selection(root) == (generation, previous) and not (
+                root / "alerts"
+            ).exists():
+                _validate_bundle(root / "bundles" / previous, platform)
+                _publish_selection(root, previous)
+    return status
 
 
 def _launch_linux_candidate(root, worker):
@@ -497,6 +575,8 @@ def uninstall(root, platform=sys.platform):
 def default_root(platform):
     if platform == "win32":
         base = Path(os.environ["LOCALAPPDATA"])
+    elif platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     if not base.is_absolute():
@@ -510,6 +590,7 @@ def main():
     installer = commands.add_parser("install")
     installer.add_argument("bundle", type=Path)
     installer.add_argument("--enable-background", action="store_true")
+    commands.add_parser("rollback", help="Restore the previous verified bundle")
     commands.add_parser("launch")
     commands.add_parser("uninstall")
     commands.add_parser("enroll-background", help="Opt in for a qualified Linux bundle")
@@ -519,8 +600,8 @@ def main():
     commands.add_parser("stage-linux-activation", help=argparse.SUPPRESS)
     options = parser.parse_args()
     platform = sys.platform
-    if platform != "win32" and not platform.startswith("linux"):
-        parser.error("Supported install targets are Windows and Linux")
+    if platform not in {"win32", "darwin"} and not platform.startswith("linux"):
+        parser.error("Supported install targets are macOS, Windows and Linux")
     if options.command == "install" and options.enable_background:
         parser.error("Background polling is unavailable in this build")
     if platform == "win32":
@@ -535,6 +616,8 @@ def main():
         root = default_root(platform)
         if options.command == "install":
             install(root, options.bundle.absolute(), platform)
+        elif options.command == "rollback":
+            rollback(root, platform)
         elif options.command == "launch":
             return launch(root, platform)
         elif options.command in {"worker", "activate"}:

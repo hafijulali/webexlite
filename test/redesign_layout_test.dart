@@ -43,16 +43,23 @@ class _FixtureApi extends WebexApis implements WebexSearchReader {
             logger: _QuietFixtureLogger(),
             customApiClient: _FixtureApiClient());
 
-  Future<Map<String, dynamic>>? _searchPage;
+  final _searchPages = <String, Future<Map<String, dynamic>>>{};
   @override
   Future<WebexSearchPage> searchPage(String resource, String query,
-      {String? roomId, Uri? next, DateTime? before, required CancelToken cancelToken}) async {
-    if (resource == 'people') _searchPage = search(query: query);
+      {String? roomId,
+      Uri? next,
+      DateTime? before,
+      required CancelToken cancelToken}) async {
     if (resource == 'messages') {
       return (rows: <Map<String, dynamic>>[], next: null);
     }
-    await Future<void>.value();
-    final response = await _searchPage!;
+    // Room-only submit and combined pagination share the fixture response
+    // for this query. A newer query owns a different pending response.
+    if (resource == 'rooms') {
+      _searchPages[query] = search(query: query);
+    }
+    final response =
+        await _searchPages.putIfAbsent(query, () => search(query: query));
     final type = resource == 'rooms' ? 'room' : 'person';
     return (
       rows: (response['items'] as List)
@@ -367,6 +374,24 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> pinCustomSections() async {
+    final store = ChatSections.capture();
+    final customIds = store.sections.map((section) => 'custom:${section.id}');
+    await store.saveLayout(
+        store.order([
+          'builtin:All',
+          'builtin:Unread',
+          'builtin:Focused',
+          'builtin:Favorites',
+          ...customIds,
+          'builtin:Saved',
+          'builtin:Reminders',
+          'builtin:Drafts',
+          'builtin:Mentions',
+        ]),
+        {...store.pinned, ...customIds});
+  }
+
   for (final width in [390.0, 1129.0]) {
     testWidgets('static AI destination and tab navigation at width $width',
         (tester) async {
@@ -484,8 +509,8 @@ void main() {
       await mount(tester, width);
       final chips =
           tester.widgetList<ChoiceChip>(find.byType(ChoiceChip)).toList();
-      expect(chips.map((chip) => (chip.label as Text).data).take(3),
-          ['All', 'Unread', 'Favorites']);
+      expect(chips.map((chip) => (chip.label as Text).data).take(4),
+          ['All', 'Unread', 'Focused', 'Favorites']);
       final unread = find.widgetWithText(ChoiceChip, 'Unread');
       await tester.tap(unread);
       await tester.pumpAndSettle();
@@ -529,17 +554,48 @@ void main() {
         await app.accountPreferencesDatabase!.flush();
       });
       await tester.pumpAndSettle();
+      expect(find.widgetWithText(ChoiceChip, 'Tech'), findsNothing);
+      final created = ChatSections.capture().sections.single;
+      expect(created.name, 'Tech');
+      expect(ChatSections.capture().pinned,
+          isNot(contains('custom:${created.id}')));
+      await tester.tap(find.byTooltip('Manage sections'));
+      await tester.pumpAndSettle();
+      expect(find.text('Manage sections'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.widgetWithText(ListTile, 'Tech'),
+        80,
+        scrollable: find.descendant(
+          of: find.byType(ReorderableListView),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      expect(find.widgetWithText(ListTile, 'Tech'), findsOneWidget);
+      final pin = find.descendant(
+        of: find.widgetWithText(ListTile, 'Tech'),
+        matching: find.byTooltip('Pin section'),
+      );
+      await tester.ensureVisible(pin);
+      await tester.pumpAndSettle();
+      await tester.tap(pin);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Done'));
+        await app.accountPreferencesDatabase!.flush();
+      });
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
       expect(find.widgetWithText(ChoiceChip, 'Tech'), findsOneWidget);
       final customChip =
           tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Tech'));
-      expect(customChip.selected, isTrue);
+      expect(customChip.selected, isFalse);
       expect(customChip.showCheckmark, isFalse);
       expect(
           tester.getCenter(find.byTooltip('Create section')).dx,
           greaterThan(
               tester.getCenter(find.widgetWithText(ChoiceChip, 'Tech')).dx),
           reason: 'The add-section chip stays after custom sections.');
-      expect(find.text('No chats in this section'), findsOneWidget);
+      expect(find.text('No chats in this section'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.ensureVisible(find.byTooltip('Create section'));
       await tester.tap(find.byTooltip('Create section'));
@@ -614,6 +670,22 @@ void main() {
     };
     await tester.runAsync(() =>
         app.accountPreferencesDatabase!.put(ChatSections.storageKey, saved));
+    await tester.runAsync(() async {
+      final store = ChatSections.capture();
+      await store.saveLayout(
+          store.order([
+            'builtin:All',
+            'builtin:Unread',
+            'builtin:Focused',
+            'builtin:Favorites',
+            'custom:unread',
+            'builtin:Saved',
+            'builtin:Reminders',
+            'builtin:Drafts',
+            'builtin:Mentions',
+          ]),
+          {...store.pinned, 'custom:unread'});
+    });
     await mount(tester, 1200);
     final custom = find.widgetWithText(ChoiceChip, 'Unread (custom)');
     expect(find.widgetWithText(ChoiceChip, 'Unread'), findsOneWidget);
@@ -651,6 +723,19 @@ void main() {
               creatorId: 'p',
               created: '2026-11-29T00:00:00Z'),
           included: true);
+      await store.saveLayout(
+          store.order([
+            'builtin:All',
+            'builtin:Unread',
+            'builtin:Focused',
+            'builtin:Favorites',
+            'custom:$id',
+            'builtin:Saved',
+            'builtin:Reminders',
+            'builtin:Drafts',
+            'builtin:Mentions',
+          ]),
+          {...store.pinned, 'custom:$id'});
     });
     await mount(tester, 390);
     await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
@@ -672,6 +757,7 @@ void main() {
       await tester.runAsync(() async {
         await ChatSections.capture().create('Tech');
         await ChatSections.capture().create('Work');
+        await pinCustomSections();
       });
       await mount(tester, width);
       final tech = find.widgetWithText(ChoiceChip, 'Tech');
@@ -716,6 +802,7 @@ void main() {
     await tester.runAsync(() async {
       await ChatSections.capture().create('Tech');
       await ChatSections.capture().create('Work');
+      await pinCustomSections();
     });
     await mount(tester, 1200);
     final work = find.widgetWithText(ChoiceChip, 'Work');
@@ -749,7 +836,10 @@ void main() {
         app.currentAccountGeneration = generation;
         app.databaseRestoreInProgress.value = false;
       });
-      await tester.runAsync(() => ChatSections.capture().create('Tech'));
+      await tester.runAsync(() async {
+        await ChatSections.capture().create('Tech');
+        await pinCustomSections();
+      });
       await mount(tester, 390);
       await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Tech'));
       await tester.longPress(find.widgetWithText(ChoiceChip, 'Tech'));
@@ -766,6 +856,7 @@ void main() {
           final store = ChatSections.capture();
           await store.delete(store.sections.single);
           await store.create('Tech');
+          await pinCustomSections();
         });
       }
       await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
@@ -861,7 +952,10 @@ void main() {
           app.currentAccountGeneration = generation;
           app.databaseRestoreInProgress.value = false;
         });
-        await tester.runAsync(() => ChatSections.capture().create('Tech'));
+        await tester.runAsync(() async {
+          await ChatSections.capture().create('Tech');
+          await pinCustomSections();
+        });
         await mount(tester, 390);
         await showAllRooms(tester);
         await tester.longPress(find.byKey(const ValueKey('room-room-a')));
@@ -1011,9 +1105,6 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Search');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(api.searchedQueries, isEmpty);
-    await tester.tap(find.text('Load more'));
-    await tester.pumpAndSettle();
     expect(api.searchedQueries, ['Search']);
     await tester.tap(find.text('Search result space'));
     await tester.pumpAndSettle();
@@ -1107,7 +1198,6 @@ void main() {
       expect(find.text('Try a different search.'), findsOneWidget);
       await capture('empty');
       await tester.enterText(field, 'maya');
-      await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(api.searchedQueries, isEmpty);
       expect(find.text('Maya Chen'), findsOneWidget);
@@ -1381,9 +1471,6 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(api.searchedQueries, isEmpty);
-    await tester.tap(find.text('Load more'));
-    await tester.pumpAndSettle();
     expect(find.text('Try again'), findsOneWidget);
     expect(find.textContaining('internal-detail'), findsNothing);
     expect(tester.takeException(), isNull);
@@ -1398,9 +1485,8 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'old');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Load more'));
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(api.searchedQueries, ['old']);
     await tester.enterText(find.byType(TextField).first, 'Codex');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();

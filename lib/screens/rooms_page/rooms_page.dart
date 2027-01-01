@@ -1,10 +1,13 @@
+import '../../core/services/focused_chats.dart';
 import 'dart:async';
+import 'package:dio/dio.dart';
 
 import '../../core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/routes/rooms/model.dart';
+import 'package:webexapis/routes/messages/model.dart';
 import 'package:webexapis/webexapis.dart';
 
 import '../../init.dart';
@@ -12,11 +15,21 @@ import '../../custom/widgets/room_favorite_menu_item.dart';
 import '../../core/services/local_unread.dart';
 import '../../core/services/chat_notification_preferences.dart';
 import '../../core/services/chat_sections.dart';
+import '../../core/services/saved_messages.dart';
+import '../../core/services/message_drafts.dart';
+import '../../core/services/message_history_pages.dart';
+import '../../core/services/webex_rest_transport.dart';
 import '../messages_page/bloc/messages_bloc.dart';
 import '../messages_page/messages_page.dart';
 import 'bloc/rooms_bloc.dart';
 import 'bloc/rooms_event.dart';
 import 'bloc/rooms_state.dart';
+
+typedef _Mentions = ({
+  Map<String, Message> messages,
+  List<InboxRoomRow> rooms,
+  bool incomplete,
+});
 
 class RoomsPage extends StatefulWidget {
   const RoomsPage(
@@ -26,6 +39,12 @@ class RoomsPage extends StatefulWidget {
       this.notificationPreferences,
       this.accountId,
       this.sectionId,
+      this.focusedOnly = false,
+      this.savedOnly = false,
+      this.remindersOnly = false,
+      this.draftsOnly = false,
+      this.mentionsOnly = false,
+      this.onRoomOpened,
       this.unreadOnly = false,
       this.favoritesOnly = false});
 
@@ -34,12 +53,21 @@ class RoomsPage extends StatefulWidget {
   final bool favoritesOnly;
   final bool unreadOnly;
   final String? sectionId;
+  final bool focusedOnly;
+  final bool savedOnly;
+  final bool remindersOnly;
+  final bool draftsOnly;
+  final bool mentionsOnly;
+  final RoomSelectionCallback? onRoomOpened;
   final ChatNotificationPreferences? notificationPreferences;
   final String? accountId;
 
   @override
   State<RoomsPage> createState() => _RoomsPageState();
 }
+
+typedef RoomSelectionCallback = void Function(Room room,
+    {Message? initialMessage, Set<String> savedMessageIds});
 
 class _RoomsPageState extends State<RoomsPage> {
   StreamSubscription<RoomsState>? _states;
@@ -115,7 +143,12 @@ class _RoomsPageState extends State<RoomsPage> {
         widget.sectionId != null ||
         _bloc.isClosed ||
         !_scrollController.hasClients ||
+        !_scrollController.position.hasContentDimensions ||
         _scrollController.position.extentAfter > 240) {
+      return;
+    }
+    if (widget.mentionsOnly) {
+      if (!_mentionIncomplete) unawaited(_loadMentionPage());
       return;
     }
     final state = _bloc.state;
@@ -133,7 +166,7 @@ class _RoomsPageState extends State<RoomsPage> {
     _paginationScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _paginationScheduled = false;
-      _loadMoreIfNeeded();
+      if (!widget.mentionsOnly) _loadMoreIfNeeded();
     });
   }
 
@@ -141,26 +174,216 @@ class _RoomsPageState extends State<RoomsPage> {
   void dispose() {
     _identityGeneration++;
     _states?.cancel();
+    _mentionCancel?.cancel();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  CancelToken? _mentionCancel;
+  int? _mentionGeneration;
+  final _mentionMessages = <String, Message>{};
+  final _mentionRooms = <String, InboxRoomRow>{};
+  final _visitedMentionPages = <Uri>{};
+  Uri? _nextMentionPage;
+  bool _mentionHasMore = true;
+  bool _mentionLoading = false;
+  bool _mentionIncomplete = false;
+
+  void _resetMentions() {
+    _mentionCancel?.cancel();
+    _mentionCancel = CancelToken();
+    _mentionGeneration = currentAccountGeneration;
+    _mentionMessages.clear();
+    _mentionRooms.clear();
+    _visitedMentionPages.clear();
+    _nextMentionPage = null;
+    _mentionHasMore = true;
+    _mentionLoading = false;
+    _mentionIncomplete = false;
+  }
+
+  bool _currentMentions(CancelToken cancel) =>
+      mounted &&
+      widget.mentionsOnly &&
+      identical(cancel, _mentionCancel) &&
+      !cancel.isCancelled &&
+      _mentionGeneration == currentAccountGeneration;
+
+  void _addMention(Message message) {
+    final previous = _mentionMessages[message.roomId];
+    if (previous == null ||
+        (message.created?.millisecondsSinceEpoch ?? 0) >
+            (previous.created?.millisecondsSinceEpoch ?? 0)) {
+      _mentionMessages[message.roomId] = message;
+    }
+  }
+
+  Future<void> _readCachedMentions(CancelToken cancel) async {
+    final owner = accountCoordinator?.currentContext?.account.userId;
+    if (owner == null) return;
+    try {
+      await for (final page in MessageHistoryPages(messagesHistory)
+          .searchValues(limit: 120, eagerLegacy: messagesDatabase != null)) {
+        if (!_currentMentions(cancel)) return;
+        var changed = false;
+        for (final row in page) {
+          if (row is! Map ||
+              row['mentionedPeople'] is! List ||
+              !(row['mentionedPeople'] as List).contains(owner)) {
+            continue;
+          }
+          try {
+            _addMention(Message.fromJson(Map<String, dynamic>.from(row)));
+            changed = true;
+          } catch (_) {
+            // Ignore malformed cached messages.
+          }
+        }
+        if (changed) setState(() {});
+      }
+    } catch (_) {
+      // Remote paging remains available if local history cannot be read.
+    }
+  }
+
+  Future<void> _loadMentionPage() async {
+    final cancel = _mentionCancel;
+    if (cancel == null ||
+        !_currentMentions(cancel) ||
+        _mentionLoading ||
+        !_mentionHasMore) {
+      return;
+    }
+    setState(() {
+      _mentionLoading = true;
+      _mentionIncomplete = false;
+    });
+    try {
+      final result = await _readMentionPage(cancel);
+      if (!_currentMentions(cancel)) return;
+      setState(() {
+        for (final message in result.messages.values) {
+          _addMention(message);
+        }
+        for (final room in result.rooms) {
+          _mentionRooms[room.id] = room;
+        }
+        _mentionIncomplete = result.incomplete;
+      });
+    } catch (_) {
+      if (_currentMentions(cancel)) setState(() => _mentionIncomplete = true);
+    } finally {
+      if (_currentMentions(cancel)) setState(() => _mentionLoading = false);
+    }
+  }
+
+  Future<_Mentions> _readMentionPage(CancelToken cancel) async {
+    final api = context.read<WebexApis?>();
+    if (api is! WebexSearchReader || api is! WebexMentionReader) {
+      throw StateError('Webex mentions are unavailable for this session.');
+    }
+    final roomsReader = api as WebexSearchReader;
+    final mentionsReader = api as WebexMentionReader;
+    final seen = <String>{};
+    final matches = <String, Message>{};
+    final rooms = <InboxRoomRow>[];
+    var incomplete = false;
+    {
+      final page = await roomsReader.searchPage('rooms', '',
+          next: _nextMentionPage, cancelToken: cancel);
+      final candidates = page.rows
+          .where((row) =>
+              row['id'] is String &&
+              !isRoomBlocked(row['id'] as String) &&
+              seen.add(row['id'] as String))
+          .toList();
+      for (var offset = 0; offset < candidates.length; offset += 6) {
+        if (cancel.isCancelled) {
+          return (messages: matches, rooms: rooms, incomplete: true);
+        }
+        await Future.wait(candidates.skip(offset).take(6).map((row) async {
+          final id = row['id'] as String;
+          try {
+            final mention = await mentionsReader.latestMention(id, cancel);
+            if (mention == null || cancel.isCancelled) return;
+            final room = Room.fromJson(row);
+            matches[id] = Message.fromJson({
+              ...mention,
+              'roomType': mention['roomType'] ?? room.type,
+            });
+            rooms.add(InboxRoomRow.live(room));
+          } catch (_) {
+            incomplete = true;
+          }
+        }));
+      }
+      if (_currentMentions(cancel) && !incomplete) {
+        final next = page.next;
+        if (next != null && !_visitedMentionPages.add(next)) {
+          incomplete = true;
+          _mentionHasMore = false;
+        } else {
+          _nextMentionPage = next;
+          _mentionHasMore = next != null;
+        }
+      }
+    }
+    rooms.sort((a, b) => (matches[b.id]?.created?.millisecondsSinceEpoch ?? 0)
+        .compareTo(matches[a.id]?.created?.millisecondsSinceEpoch ?? 0));
+    return (messages: matches, rooms: rooms, incomplete: incomplete);
+  }
+
+  void _refreshMentions() {
+    unawaited(_loadMentionPage());
   }
 
   @override
   Widget build(BuildContext context) {
     _schedulePagination();
+    if (!widget.mentionsOnly) {
+      _mentionCancel?.cancel();
+      _mentionCancel = null;
+    } else if (_mentionCancel == null ||
+        _mentionGeneration != currentAccountGeneration) {
+      _resetMentions();
+      final cancel = _mentionCancel!;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_currentMentions(cancel)) return;
+        unawaited(_readCachedMentions(cancel));
+        unawaited(_loadMentionPage());
+      });
+    }
     return NotificationListener<ScrollMetricsNotification>(
       onNotification: (_) {
         _schedulePagination();
         return false;
       },
       child: RefreshIndicator(
-        onRefresh: _bloc.refresh,
+        onRefresh: widget.mentionsOnly
+            ? () async {
+                setState(_resetMentions);
+                final cancel = _mentionCancel!;
+                await Future.wait(
+                    [_readCachedMentions(cancel), _loadMentionPage()]);
+              }
+            : _bloc.refresh,
         child: _RoomsList(
           onRoomSelected: widget.onRoomSelected,
+          onRoomOpened: widget.onRoomOpened,
           selectedRoomId: widget.selectedRoomId,
           favoritesOnly: widget.favoritesOnly,
           unreadOnly: widget.unreadOnly,
           sectionId: widget.sectionId,
+          focusedOnly: widget.focusedOnly,
+          savedOnly: widget.savedOnly,
+          remindersOnly: widget.remindersOnly,
+          draftsOnly: widget.draftsOnly,
+          mentions: widget.mentionsOnly ? Map.of(_mentionMessages) : null,
+          remoteMentionRooms: _mentionRooms.values.toList(),
+          mentionLoading: _mentionLoading,
+          mentionHasMore: _mentionHasMore,
+          mentionIncomplete: _mentionIncomplete,
+          retryMentions: _refreshMentions,
           scrollController: _scrollController,
           notificationPreferences: _notificationPreferences,
           notificationAccountId: _notificationAccountId,
@@ -174,10 +397,21 @@ class _RoomsPageState extends State<RoomsPage> {
 class _RoomsList extends StatelessWidget {
   const _RoomsList(
       {this.onRoomSelected,
+      this.onRoomOpened,
       this.selectedRoomId,
       required this.favoritesOnly,
       required this.unreadOnly,
       required this.sectionId,
+      required this.focusedOnly,
+      required this.savedOnly,
+      required this.remindersOnly,
+      required this.draftsOnly,
+      required this.mentions,
+      required this.remoteMentionRooms,
+      required this.mentionLoading,
+      required this.mentionHasMore,
+      required this.mentionIncomplete,
+      required this.retryMentions,
       required this.notificationPreferences,
       required this.notificationAccountId,
       required this.isCurrentNotificationAccount,
@@ -187,10 +421,21 @@ class _RoomsList extends StatelessWidget {
   final bool Function(String) isCurrentNotificationAccount;
   final ScrollController scrollController;
   final ValueChanged<Room>? onRoomSelected;
+  final RoomSelectionCallback? onRoomOpened;
   final String? selectedRoomId;
   final bool favoritesOnly;
   final bool unreadOnly;
   final String? sectionId;
+  final bool focusedOnly;
+  final bool savedOnly;
+  final bool remindersOnly;
+  final bool draftsOnly;
+  final Map<String, Message>? mentions;
+  final List<InboxRoomRow> remoteMentionRooms;
+  final bool mentionLoading;
+  final bool mentionHasMore;
+  final bool mentionIncomplete;
+  final VoidCallback retryMentions;
 
   Future<void> _chooseSection(
       BuildContext context, Room room, ChatSections store) async {
@@ -250,6 +495,16 @@ class _RoomsList extends StatelessWidget {
   }
 
   void _openRoom(BuildContext context, Room room) {
+    _openRoomTarget(context, room);
+  }
+
+  void _openRoomTarget(BuildContext context, Room room,
+      {Message? initialMessage, Set<String> savedMessageIds = const {}}) {
+    if (onRoomOpened != null) {
+      onRoomOpened!(room,
+          initialMessage: initialMessage, savedMessageIds: savedMessageIds);
+      return;
+    }
     if (onRoomSelected != null) {
       onRoomSelected!(room);
       return;
@@ -271,7 +526,10 @@ class _RoomsList extends StatelessWidget {
                     room: room,
                     roomId: room.id,
                     roomTitle: room.title,
-                    roomType: room.type),
+                    roomType: room.type,
+                    initialMessage: initialMessage,
+                    savedMessageIds:
+                        savedMessageIds.isEmpty ? null : savedMessageIds),
               ),
             ),
           ),
@@ -440,7 +698,24 @@ class _RoomsList extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => BlocBuilder<RoomsBloc, RoomsState>(
+  Widget build(BuildContext context) {
+    if (draftsOnly) {
+      return StreamBuilder<void>(
+        stream: messageDrafts.changes,
+        builder: (context, _) =>
+            _buildRooms(context, messageDrafts.roomIds, const {}),
+      );
+    }
+    final matches = mentions;
+    if (matches == null) return _buildRooms(context, null, const {});
+    return _buildRooms(context, matches.keys.toSet(), matches,
+        mentionRooms: remoteMentionRooms);
+  }
+
+  Widget _buildRooms(BuildContext context, Set<String>? activityIds,
+          Map<String, Message> mentions,
+          {List<InboxRoomRow>? mentionRooms}) =>
+      BlocBuilder<RoomsBloc, RoomsState>(
         builder: (context, state) {
           if (state is RoomsInitial || state is RoomsLoading) {
             return const Center(
@@ -479,24 +754,66 @@ class _RoomsList extends StatelessWidget {
               final selected = sections
                   .where((section) => section.id == sectionId)
                   .firstOrNull;
+              final saved = savedMessages;
+              final savedRefs = <String, List<SavedMessageReference>>{};
+              final reminderRefs = <String, List<FollowUpReminder>>{};
+              if (savedOnly && saved != null) {
+                for (final reference in saved.savedMessages) {
+                  savedRefs
+                      .putIfAbsent(reference.roomId, () => [])
+                      .add(reference);
+                }
+              }
+              if (remindersOnly && saved != null) {
+                for (final reminder in saved.reminders
+                    .where((item) => item.completedAt == null)) {
+                  reminderRefs
+                      .putIfAbsent(reminder.roomId, () => [])
+                      .add(reminder);
+                }
+              }
+              final specialRoomIds = activityIds ??
+                  (savedOnly
+                      ? savedRefs.keys
+                      : remindersOnly
+                          ? reminderRefs.keys
+                          : const <String>{});
               bool currentSection() =>
                   sectionStore.isCurrent && !databaseRestoreNeedsRecovery;
-              final source = sectionId != null
-                  ? _savedRows(selected?.roomValues ?? const [], currentSection)
-                  : favoritesOnly
-                      ? _favoriteRows()
-                      : [
-                          ...state.roomRows,
-                          if (unreadOnly) ...[
-                            ..._favoriteRows(),
-                            ..._savedRows(
-                                sections
-                                    .expand((section) => section.roomValues),
-                                currentSection),
-                          ],
-                        ];
-              final hasMore =
-                  sectionId == null && !favoritesOnly && state.hasMore;
+              final source = mentionRooms != null
+                  ? [
+                      ...mentionRooms,
+                      ...state.roomRows
+                          .where((row) => mentions.containsKey(row.id))
+                    ]
+                  : (activityIds != null || savedOnly || remindersOnly
+                      ? <InboxRoomRow>[
+                          for (final id in specialRoomIds)
+                            for (final row in state.roomRows)
+                              if (row.id == id) row,
+                        ]
+                      : sectionId != null
+                          ? _savedRows(
+                              selected?.roomValues ?? const [], currentSection)
+                          : favoritesOnly
+                              ? _favoriteRows()
+                              : [
+                                  ...state.roomRows,
+                                  if (unreadOnly) ...[
+                                    ..._favoriteRows(),
+                                    ..._savedRows(
+                                        sections.expand(
+                                            (section) => section.roomValues),
+                                        currentSection),
+                                  ],
+                                ]);
+              final hasMore = activityIds == null &&
+                  !focusedOnly &&
+                  !savedOnly &&
+                  !remindersOnly &&
+                  sectionId == null &&
+                  !favoritesOnly &&
+                  state.hasMore;
               final candidates = <String, List<InboxRoomRow>>{};
               for (final row in source) {
                 final existing = candidates[row.id];
@@ -508,8 +825,26 @@ class _RoomsList extends StatelessWidget {
                   candidates[row.id] = [row];
                 }
               }
-              final rooms = candidates.values.toList(growable: false);
-              if (rooms.isEmpty && !hasMore) {
+              final List<List<InboxRoomRow>> rooms;
+              if (focusedOnly) {
+                final scores = focusedChatScores();
+                final ranked = candidates.keys
+                    .where(scores.containsKey)
+                    .toList()
+                  ..sort((first, second) {
+                    final order = scores[second]!.compareTo(scores[first]!);
+                    if (order != 0) return order;
+                    return (candidates[second]!.first.lastActivity ?? '')
+                        .compareTo(candidates[first]!.first.lastActivity ?? '');
+                  });
+                rooms = [for (final id in ranked.take(10)) candidates[id]!];
+              } else {
+                rooms = candidates.values.toList(growable: false);
+              }
+              if (rooms.isEmpty &&
+                  !hasMore &&
+                  !(this.mentions != null &&
+                      (mentionHasMore || mentionIncomplete))) {
                 return _empty(
                     context,
                     unreadOnly
@@ -523,14 +858,26 @@ class _RoomsList extends StatelessWidget {
                             ? 'No unread chats'
                             : favoritesOnly
                                 ? 'No favorites yet'
-                                : 'No spaces yet',
+                                : focusedOnly
+                                    ? 'No focused chats yet'
+                                    : draftsOnly
+                                        ? 'No drafts'
+                                        : this.mentions != null
+                                            ? 'No mentions'
+                                            : 'No spaces yet',
                     sectionId != null
                         ? 'Right-click or long-press a chat in All to add it to a section.'
                         : unreadOnly
                             ? 'Chats with new incoming messages will appear here.'
                             : favoritesOnly
                                 ? 'Right-click or long-press a space to add it to favorites.'
-                                : 'Your Webex conversations will appear here.');
+                                : focusedOnly
+                                    ? 'Chats you use will appear here.'
+                                    : draftsOnly
+                                        ? 'Chats with unsent messages will appear here.'
+                                        : this.mentions != null
+                                            ? 'Chats where someone mentions you will appear here.'
+                                            : 'Your Webex conversations will appear here.');
               }
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),
@@ -538,8 +885,26 @@ class _RoomsList extends StatelessWidget {
                 controller: scrollController,
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
-                itemCount: rooms.length + (hasMore ? 1 : 0),
+                itemCount: rooms.length +
+                    (hasMore ||
+                            (this.mentions != null &&
+                                (mentionHasMore || mentionIncomplete))
+                        ? 1
+                        : 0),
                 itemBuilder: (context, index) {
+                  if (index == rooms.length && this.mentions != null) {
+                    return Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Center(
+                          child: mentionLoading
+                              ? const CircularProgressIndicator(strokeWidth: 2)
+                              : TextButton(
+                                  onPressed: retryMentions,
+                                  child: Text(mentionIncomplete
+                                      ? 'Could not load more mentions. Retry'
+                                      : 'Load more mentions'))),
+                    );
+                  }
                   if (index == rooms.length) {
                     return Padding(
                         padding: const EdgeInsets.all(12),
@@ -567,6 +932,7 @@ class _RoomsList extends StatelessWidget {
                               ));
                   }
                   return _buildCandidate(context, rooms[index], 0, (room, row) {
+                    final references = savedRefs[room.id] ?? const [];
                     final hasUnread = unread?.hasUnread(room.id) ?? false;
                     final unreadWarning = unread?.persistenceWarning(room.id);
                     final scheme = Theme.of(context).colorScheme;
@@ -581,8 +947,35 @@ class _RoomsList extends StatelessWidget {
                         child: InkWell(
                           key: ValueKey('room-${room.id}'),
                           borderRadius: BorderRadius.circular(11),
-                          onTap: () => _withFullRoom(context, row, room,
-                              (full) => _openRoom(context, full)),
+                          onTap: () =>
+                              _withFullRoom(context, row, room, (full) {
+                            final references = savedRefs[full.id] ?? const [];
+                            if (savedOnly) {
+                              _openRoomTarget(context, full, savedMessageIds: {
+                                for (final reference in references)
+                                  reference.messageId
+                              });
+                            } else if (mentions[full.id] case final mention?) {
+                              _openRoomTarget(context, full,
+                                  initialMessage: mention);
+                            } else if (remindersOnly) {
+                              final reminders =
+                                  reminderRefs[full.id] ?? const [];
+                              if (reminders.isEmpty) return;
+                              final target = reminders.first;
+                              _openRoomTarget(
+                                context,
+                                full,
+                                initialMessage: Message(
+                                  id: target.messageId,
+                                  roomId: full.id,
+                                  roomType: full.type,
+                                ),
+                              );
+                            } else {
+                              _openRoom(context, full);
+                            }
+                          }),
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onLongPressStart: (details) => _withFullRoom(
@@ -707,6 +1100,26 @@ class _RoomsList extends StatelessWidget {
                                             }
                                             unread.markRoomRead(room.id);
                                           },
+                                        ),
+                                      ),
+                                    if (savedOnly && references.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(left: 8),
+                                        child: Text(
+                                          '${references.length}',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium,
+                                        ),
+                                      ),
+                                    if (remindersOnly)
+                                      Padding(
+                                        padding: const EdgeInsets.only(left: 8),
+                                        child: Text(
+                                          '${reminderRefs[room.id]?.length ?? 0}',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium,
                                         ),
                                       ),
                                   ])),

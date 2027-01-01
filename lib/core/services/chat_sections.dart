@@ -55,6 +55,53 @@ class ChatSections {
         _restore = _currentRestoreEpoch;
 
   static const storageKey = 'chat_sections_v1';
+  static const _orderKey = 'chat_section_order_v1';
+  static const _pinsKey = 'chat_section_pins_v1';
+
+  Set<String> get pinned {
+    final stored = isCurrent ? box!.get(_pinsKey) : null;
+    return stored is List
+        ? stored.whereType<String>().toSet()
+        : {
+            'builtin:All',
+            'builtin:Unread',
+            'builtin:Focused',
+            'builtin:Favorites'
+          };
+  }
+
+  Future<void> saveLayout(List<String> ids, Set<String> pinned) async {
+    if (!isCurrent) throw StateError('Section storage is unavailable.');
+    await box!.putAll({_orderKey: ids, _pinsKey: pinned.toList()});
+  }
+
+  List<String> order(Iterable<String> ids) {
+    final remaining = ids.toSet();
+    final stored = isCurrent ? box!.get(_orderKey) : null;
+    return [
+      if (stored is List)
+        for (final id in stored.whereType<String>())
+          if (remaining.remove(id)) id,
+      ...remaining,
+    ];
+  }
+
+  Future<void> rename(ChatSection section, String name) async {
+    final data = _snapshot();
+    final current = data[section.id];
+    if (current is! Map || current['incarnation'] != section._incarnation) {
+      throw StateError('Section is no longer available.');
+    }
+    final trimmed = _validatedName(name);
+    if (sections.any((other) =>
+        other.id != section.id &&
+        other.name.toLowerCase() == trimmed.toLowerCase())) {
+      throw const FormatException('A section with this name already exists.');
+    }
+    data[section.id] = {...current, 'name': trimmed};
+    await _save(data);
+  }
+
   final Box<dynamic>? box;
   final int _generation;
   final int _restore;
@@ -90,21 +137,29 @@ class ChatSections {
     return result;
   }
 
-  Future<String> create(String name) async {
+  static String _validatedName(String name) {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw const FormatException('Enter a section name.');
-    final id = trimmed.toLowerCase();
-    if (_isBuiltIn(id)) {
+    if (_isBuiltIn(trimmed)) {
       throw const FormatException(
-          'Choose a name other than All, Favorites or Unread.');
+          'Choose a name other than a built-in section.');
     }
     if (trimmed.length > 60) {
       throw const FormatException('Use 60 characters or fewer.');
     }
-    final data = _snapshot();
-    if (data.containsKey(id)) {
+    return trimmed;
+  }
+
+  Future<String> create(String name) async {
+    final trimmed = _validatedName(name);
+    final key = trimmed.toLowerCase();
+    if (sections.any((section) => section.name.toLowerCase() == key)) {
       throw const FormatException('A section with this name already exists.');
     }
+    final data = _snapshot();
+    final id = data.containsKey(key)
+        ? 'section:${DateTime.now().microsecondsSinceEpoch}-${_nextSectionIncarnation++}'
+        : key;
     data[id] = {
       'name': trimmed,
       'rooms': <String, dynamic>{},
@@ -131,8 +186,17 @@ class ChatSections {
     await _save(data);
   }
 
-  static bool _isBuiltIn(String id) =>
-      const ['all', 'favorites', 'unread', '+'].contains(id.toLowerCase());
+  static bool _isBuiltIn(String id) => const [
+        'all',
+        'favorites',
+        'unread',
+        'focused',
+        'saved',
+        'reminders',
+        'drafts',
+        'mentions',
+        '+'
+      ].contains(id.toLowerCase());
 
   Future<void> delete(ChatSection section) async {
     if (!isCurrent) throw StateError('Section storage is unavailable.');

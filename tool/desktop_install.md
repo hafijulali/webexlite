@@ -5,10 +5,22 @@ Requires Python 3.10 or later, a standard user and a WebexLite bundle built for 
 ```sh
 python3 desktop_install.py install bundle
 python3 desktop_install.py launch
+python3 desktop_install.py rollback
 python3 desktop_install.py uninstall
 ```
 
 Close the app before installing another version or uninstalling. Install switches to the new bundle only after it is copied and validated. Uninstall removes all installed versions, leaving the empty managed directory and installer lock. Existing app profile data is separate. Use a normal user terminal.
+
+On macOS, pass a locally verified `.app` to `install`. The installer checks
+the bundle ID and signature before selecting the staged copy. It keeps the
+previous selected version. If the update fails to start, close it, run
+`rollback`, then run `launch` again. Rollback changes the selected executable
+and leaves the existing app profile in place.
+
+If an updated app exits with an error while launched through this installer,
+the next launch uses the previous validated bundle. A successful exit keeps the
+update selected. A startup failure that leaves the app open requires manual
+`rollback`. This applies to managed installs on macOS, Windows, and Linux.
 
 The ZIP and tarball from the normal release workflow are separate. Normal release bundles and optional installs are foreground-only.
 

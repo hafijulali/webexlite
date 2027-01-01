@@ -4,5 +4,16 @@
   },
   "production": {
     "redirect_uri": "https://hafijulali.gitlab.io/webexlite/"
-  }
+  },
+  "webexlite_stores": [
+    {
+      "favorites": ""
+    },
+    {
+      "sections": ""
+    },
+    {
+      "settings": ""
+    }
+  ]
 }

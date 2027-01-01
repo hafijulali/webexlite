@@ -13,6 +13,7 @@ import 'package:webexapis/webexapis.dart';
 import '../../core/constants/constants.dart';
 import '../../core/services/mercury_events.dart';
 import '../../core/services/local_unread.dart';
+import '../../core/services/saved_messages.dart' show FollowUpReminder;
 import '../../core/services/person_cache.dart';
 import '../../core/services/message_notifications.dart';
 import '../../custom/widgets/overlay.dart';
@@ -56,6 +57,7 @@ class MessagesPage extends StatefulWidget {
   final VoidCallback? onBack;
   final MessageNotifications? notifications;
   final Message? initialMessage;
+  final Set<String>? savedMessageIds;
   const MessagesPage(
       {required this.roomId,
       required this.roomTitle,
@@ -66,6 +68,7 @@ class MessagesPage extends StatefulWidget {
       this.onBack,
       this.notifications,
       this.initialMessage,
+      this.savedMessageIds,
       super.key});
   @override
   State<MessagesPage> createState() => _MessagesPageState();
@@ -73,6 +76,7 @@ class MessagesPage extends StatefulWidget {
 
 class _MessagesPageState extends State<MessagesPage>
     with WidgetsBindingObserver {
+  bool _savedMessagesLoading = false;
   final _searchController = TextEditingController();
   final _scrollController = ScrollController();
   final _contextScrollController = ScrollController();
@@ -142,10 +146,15 @@ class _MessagesPageState extends State<MessagesPage>
       }
     });
     _loadRoom();
+    if (widget.savedMessageIds != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_showSavedMessages());
+      });
+    }
     final initial = widget.initialMessage;
     if (initial != null && initial.roomId == widget.roomId) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _jumpToUnread(initial);
+        if (mounted) _jumpToMessage(initial);
       });
     }
   }
@@ -597,7 +606,7 @@ class _MessagesPageState extends State<MessagesPage>
         widget.initialMessage?.id != oldWidget.initialMessage?.id &&
         widget.initialMessage!.roomId == widget.roomId) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _jumpToUnread(widget.initialMessage!);
+        if (mounted) _jumpToMessage(widget.initialMessage!);
       });
     }
     _scheduleRead();
@@ -626,7 +635,28 @@ class _MessagesPageState extends State<MessagesPage>
 
   void _messageMenu(Message message, LongPressStartDetails details) {
     final colors = Theme.of(context).colorScheme;
+    final store = savedMessages;
+    final isSaved = store?.savedForRoom(widget.roomId)
+            .any((item) => item.messageId == message.id) ==
+        true;
     showAnchoredContextMenu(context, details: details, items: [
+      if (store != null)
+        ContextMenuItem(
+            icon: isSaved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined,
+            label: isSaved ? 'Remove from Saved' : 'Save message',
+            onTap: () => _toggleSavedMessage(message, isSaved)),
+      if (store != null)
+        ContextMenuItem(
+            icon: Icons.notifications_active_outlined,
+            label: 'Remind Me',
+            onTap: () => _createReminder(message)),
+      for (final reminder in (store?.activeRemindersForRoom(widget.roomId) ??
+              const <FollowUpReminder>[])
+          .where((item) => item.messageId == message.id))
+        ContextMenuItem(
+            icon: Icons.check_circle_outline,
+            label: 'Complete reminder',
+            onTap: () => _completeReminder(reminder.id)),
       ContextMenuItem(
           icon: Icons.copy,
           label: 'Copy',
@@ -652,6 +682,71 @@ class _MessagesPageState extends State<MessagesPage>
                 .read<MessagesBloc>()
                 .add(DeleteMessage(message.id, message: message))),
     ]);
+  }
+
+  Future<void> _toggleSavedMessage(Message message, bool isSaved) async {
+    final store = savedMessages;
+    if (store == null) return;
+    try {
+      if (isSaved) {
+        await store.removeSavedMessage(widget.roomId, message.id);
+      } else {
+        await store.saveMessage(widget.roomId, message.id);
+      }
+      if (mounted) {
+        setState(() {});
+        showSnackbar(isSaved ? 'Removed from Saved' : 'Saved message');
+      }
+    } catch (_) {
+      if (mounted) showSnackbar('Could not save this message.');
+    }
+  }
+
+  Future<void> _createReminder(Message message) async {
+    final store = savedMessages;
+    if (store == null) return;
+    final now = DateTime.now();
+    final date = await showDatePicker(
+      context: context,
+      initialDate: now.add(const Duration(days: 1)),
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(now.add(const Duration(days: 1))),
+    );
+    if (time == null || !mounted) return;
+    final dueAt = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    if (!dueAt.isAfter(DateTime.now())) {
+      showSnackbar('Choose a future reminder time.');
+      return;
+    }
+    try {
+      await store.setReminder(
+          roomId: widget.roomId, messageId: message.id, dueAt: dueAt);
+      if (mounted) {
+        setState(() {});
+        showSnackbar('Reminder added');
+      }
+    } catch (_) {
+      if (mounted) showSnackbar('Could not set reminder.');
+    }
+  }
+
+  Future<void> _completeReminder(String id) async {
+    final store = savedMessages;
+    if (store == null) return;
+    try {
+      await store.completeReminder(id);
+      if (mounted) {
+        setState(() {});
+        showSnackbar('Reminder completed');
+      }
+    } catch (_) {
+      if (mounted) showSnackbar('Could not complete reminder.');
+    }
   }
 
   void _clearTargetContext() {
@@ -850,13 +945,13 @@ class _MessagesPageState extends State<MessagesPage>
     _unreadRoute = null;
     if (!isCurrentConversation()) return;
     if (selected != null) {
-      await _jumpToUnread(selected);
+      await _jumpToMessage(selected);
     } else {
       _scheduleRead();
     }
   }
 
-  Future<void> _jumpToUnread(Message selected) async {
+  Future<void> _jumpToMessage(Message selected) async {
     final revision = ++_jumpRevision;
     final room = widget.roomId;
     final generation = currentAccountGeneration;
@@ -954,9 +1049,61 @@ class _MessagesPageState extends State<MessagesPage>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: const Text('Message unavailable. Please try again.'),
           action: SnackBarAction(
-              label: 'Retry', onPressed: () => _jumpToUnread(selected))));
+              label: 'Retry', onPressed: () => _jumpToMessage(selected))));
     }
   }
+
+  Future<void> _showSavedMessages() async {
+    final ids = widget.savedMessageIds;
+    if (ids == null || ids.isEmpty) return;
+    if (_savedMessagesLoading) return;
+    _savedMessagesLoading = true;
+    final api = context.read<WebexApis>();
+    final room = widget.roomId;
+    final generation = currentAccountGeneration;
+    try {
+      final loaded = await Future.wait(ids.map((id) async {
+        try {
+          final row = Message.fromJson(await api
+              .getMessage(id, roomId: room)
+              .timeout(const Duration(seconds: 15)));
+          return row.id == id && row.roomId == room ? row : null;
+        } catch (_) {
+          return null;
+        }
+      }));
+      if (!mounted ||
+          generation != currentAccountGeneration ||
+          !identical(api, context.read<WebexApis>()) ||
+          room != widget.roomId) {
+        return;
+      }
+      final messages = loaded.whereType<Message>().toList()
+        ..sort((a, b) => (b.created ?? DateTime(0))
+            .compareTo(a.created ?? DateTime(0)));
+      if (messages.isEmpty) {
+        showSnackbar('Saved messages are unavailable.');
+        return;
+      }
+      setState(() {
+        _contextThreads?.dispose();
+        _contextThreads = MessageThreads(api: api, roomId: room)
+          ..addListener(_threadChanged);
+        _contextMessages = messages;
+        _submittedQuery = null;
+        _restoreHistoryOnContextExit = false;
+        _searchController.clear();
+        _searching = false;
+      });
+      if (mounted) _scheduleRead();
+    } catch (_) {
+      if (mounted) showSnackbar('Could not load saved messages.');
+    } finally {
+      _savedMessagesLoading = false;
+    }
+  }
+
+  void _openSavedMessage(Message message) => _jumpToMessage(message);
 
   void _dismissConversationMenu() {
     final route = _conversationMenuRoute;
@@ -1230,6 +1377,14 @@ class _MessagesPageState extends State<MessagesPage>
                   },
                   child: const Text('Back to conversation')),
             ]),
+      if (widget.savedMessageIds != null && _contextMessages == null)
+        const Padding(
+          padding: EdgeInsets.only(left: 16, top: 8),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text('Saved messages'),
+          ),
+        ),
           Expanded(child: BlocBuilder<MessagesBloc, MessagesState>(
               builder: (context, networkState) {
             // A verified target can be displayed even if history is slow or
@@ -1396,7 +1551,7 @@ class _MessagesPageState extends State<MessagesPage>
               if (message.personEmail != null) message.personEmail!,
               if (created != null) '${_date(created)} ${_time(created)}'
             ].join(' · ')),
-            onTap: () => _jumpToUnread(message),
+            onTap: () => _jumpToMessage(message),
           );
         },
       )),
@@ -1418,7 +1573,13 @@ class _MessagesPageState extends State<MessagesPage>
 
   Widget _threadContents(MessagesLoaded state, {required bool expandThreads}) {
     final threads = _displayThreads;
-    threads.updateMessages(_contextMessages ?? state.messages,
+    final visibleMessages = widget.savedMessageIds == null ||
+            _contextMessages != null
+        ? (_contextMessages ?? state.messages)
+        : state.messages
+            .where((message) => widget.savedMessageIds!.contains(message.id))
+            .toList();
+    threads.updateMessages(visibleMessages,
         deletedIds: state.deletedMessageIds, expandThreads: expandThreads);
     final groups = threads.groups;
     if (groups.isEmpty) {
@@ -1497,7 +1658,7 @@ class _MessagesPageState extends State<MessagesPage>
     _renderedMessages[message.id] = message;
     _scheduleRead();
     final own = _isOwn(message);
-    return AnimatedContainer(
+    final bubble = AnimatedContainer(
         key: _messageAnchors.putIfAbsent(message.id, () => GlobalKey()),
         duration: const Duration(milliseconds: 200),
         decoration: BoxDecoration(
@@ -1522,6 +1683,12 @@ class _MessagesPageState extends State<MessagesPage>
                     ? Future.value(_account!['displayName'] as String)
                     : _getPersonDisplayName(message.personEmail),
                 onMenu: (details) => _messageMenu(message, details))));
+    if (widget.savedMessageIds == null) return bubble;
+    return GestureDetector(
+      key: ValueKey('open-saved-message-${message.id}'),
+      onTap: () => _openSavedMessage(message),
+      child: bubble,
+    );
   }
 
   ButtonStyle get _metadataActionStyle => TextButton.styleFrom(

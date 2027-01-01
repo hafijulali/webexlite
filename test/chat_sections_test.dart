@@ -41,6 +41,30 @@ void main() {
     expect(ChatSections.capture().sections.single.rooms, isEmpty);
   });
 
+  test('pins and order persist and renaming keeps the section identity',
+      () async {
+    final store = ChatSections.capture();
+    expect(store.pinned, {
+      'builtin:All',
+      'builtin:Unread',
+      'builtin:Focused',
+      'builtin:Favorites'
+    });
+    final id = await store.create('Project');
+    await store.setRoom(id, room, included: true);
+    final custom = 'custom:$id';
+    await store.saveLayout([custom, 'builtin:All'], {custom});
+    await store.rename(store.sections.single, 'Project work');
+
+    final reloaded = ChatSections.capture();
+    expect(reloaded.pinned, {custom});
+    expect(reloaded.order(['builtin:All', 'builtin:Unread', custom]),
+        [custom, 'builtin:All', 'builtin:Unread']);
+    expect(reloaded.sections.single.name, 'Project work');
+    expect(reloaded.sections.single.id, id);
+    expect(reloaded.sections.single.rooms.single.id, room.id);
+  });
+
   test('rejects empty, duplicate, reserved and excessively long names',
       () async {
     final store = ChatSections.capture();

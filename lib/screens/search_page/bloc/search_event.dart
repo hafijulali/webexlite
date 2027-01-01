@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import '../search_filters.dart';
 
 abstract class SearchEvent extends Equatable {
   const SearchEvent();
@@ -12,10 +13,23 @@ class PerformSearch extends SearchEvent {
 
   final Future<void> Function()? beforeRequest;
 
-  const PerformSearch(this.query, {this.beforeRequest});
+  final bool findExactRoom;
+
+  const PerformSearch(this.query,
+      {this.beforeRequest, this.findExactRoom = false});
 
   @override
-  List<Object> get props => [query];
+  List<Object> get props => [query, findExactRoom];
+}
+
+class UpdateSearchFilters extends SearchEvent {
+  const UpdateSearchFilters(this.filters);
+
+  final SearchFilters filters;
+
+  @override
+  List<Object> get props =>
+      [filters.types, filters.from ?? '', filters.through ?? ''];
 }
 
 class LoadRecentSearches extends SearchEvent {

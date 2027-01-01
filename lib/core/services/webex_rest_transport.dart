@@ -1,7 +1,9 @@
+import 'package:built_collection/built_collection.dart';
 import 'package:dio/dio.dart';
 import 'package:packer/network/apiclient.dart';
 import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
     show
+        CreateAMessageRequest,
         ListMessage,
         ListMessageCollectionResponse,
         ListRoomsSortByParameter,
@@ -16,6 +18,7 @@ import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
         TeamCollectionResponse;
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexapis/webexapis.dart';
+import 'preferences_sync.dart';
 import 'package:webexapis/realtime/mercury_client.dart';
 
 import 'webex_rest_diagnostics.dart';
@@ -71,6 +74,11 @@ abstract interface class WebexRoomStatusReader {
       CancelToken cancelToken, bool Function() isCurrent);
 }
 
+abstract interface class WebexDirectProfileReader {
+  Future<Person?> readDirectProfile(String roomId, String selfId,
+      CancelToken cancelToken, bool Function() isCurrent);
+}
+
 typedef WebexSearchPage = ({List<Map<String, dynamic>> rows, Uri? next});
 
 abstract interface class WebexSearchReader {
@@ -81,16 +89,31 @@ abstract interface class WebexSearchReader {
       required CancelToken cancelToken});
 }
 
+abstract interface class WebexMentionReader {
+  Future<Map<String, dynamic>?> latestMention(
+      String roomId, CancelToken cancelToken);
+}
+
 abstract interface class WebexNotificationLabelReader {
   Future<String?> notificationSender(String id, {CancelToken? cancelToken});
   Future<String?> notificationRoom(String id, {CancelToken? cancelToken});
+}
+
+abstract interface class WebexPreferenceSpaceValidator {
+  Future<bool> validatePreferenceSpace(String roomId, String ownerId);
+  Future<List<PreferenceSyncMessage>> readPreferenceSyncMessages(
+      String roomId, String ownerId);
+  Future<void> appendPreferenceSyncMessage(String roomId, String text);
 }
 
 class _OwnedRestApi extends WebexApis
     implements
         WebexTeamsReader,
         WebexSearchReader,
+        WebexMentionReader,
         WebexRoomStatusReader,
+        WebexDirectProfileReader,
+        WebexPreferenceSpaceValidator,
         WebexNotificationLabelReader {
   late final _labels = _WebexCollectionReader(_rest);
 
@@ -229,7 +252,98 @@ class _OwnedRestApi extends WebexApis
   }
 
   @override
+  Future<bool> validatePreferenceSpace(String roomId, String ownerId) async {
+    final response = await _roomStatusMessaging
+        .getMembershipsApi()
+        .listMemberships(
+            roomId: roomId, extra: const {_noRedirectRequest: true});
+    final members = response.data?.items;
+    return response.statusCode == 200 &&
+        !response.isRedirect &&
+        response.redirects.isEmpty &&
+        _nextLink(response.headers) == null &&
+        members != null &&
+        members.length == 1 &&
+        members.single.roomId == roomId &&
+        members.single.personId == ownerId;
+  }
+
+  @override
+  Future<Map<String, dynamic>?> latestMention(
+      String roomId, CancelToken cancelToken) async {
+    final response = await _roomStatusMessaging.getMessagesApi().listMessages(
+      roomId: roomId,
+      mentionedPeople: BuiltList<String>(['me']),
+      max: 1,
+      cancelToken: cancelToken,
+      extra: const {_noRedirectRequest: true, _messageSearchRequest: true},
+    );
+    if (response.isRedirect || response.data?.items == null) {
+      throw const FormatException('Invalid mentions response');
+    }
+    final message = response.data!.items!.firstOrNull;
+    if (message == null) return null;
+    if (message.roomId != roomId || message.id == null) {
+      throw const FormatException('Invalid mention target');
+    }
+    final decoded = _roomStatusMessaging.serializers
+        .serializeWith(ListMessage.serializer, message);
+    if (decoded is! Map) throw const FormatException('Invalid mention');
+    return Map<String, dynamic>.from(decoded);
+  }
+
+  @override
+  Future<List<PreferenceSyncMessage>> readPreferenceSyncMessages(
+      String roomId, String ownerId) async {
+    final response = await _roomStatusMessaging.getMessagesApi().listMessages(
+      roomId: roomId,
+      max: 100,
+      extra: const {_noRedirectRequest: true},
+    );
+    if (response.statusCode != 200 ||
+        response.isRedirect ||
+        response.redirects.isNotEmpty ||
+        response.data?.items == null) {
+      throw StateError('Preference sync read failed.');
+    }
+    return [
+      for (final message in response.data!.items!)
+        if (message.id != null &&
+            message.roomId == roomId &&
+            message.personId == ownerId &&
+            message.text != null)
+          PreferenceSyncMessage(
+            id: message.id!,
+            authorId: ownerId,
+            text: message.text!,
+          ),
+    ];
+  }
+
+  @override
+  Future<void> appendPreferenceSyncMessage(String roomId, String text) async {
+    final response = await _roomStatusMessaging.getMessagesApi().createAMessage(
+      createAMessageRequest: CreateAMessageRequest((builder) => builder
+        ..roomId = roomId
+        ..text = text),
+      extra: const {_noRedirectRequest: true},
+    );
+    final message = response.data;
+    if ((response.statusCode ?? 0) < 200 ||
+        (response.statusCode ?? 0) >= 300 ||
+        message?.roomId != roomId ||
+        message?.text != text) {
+      throw StateError('Preference sync write failed.');
+    }
+  }
+
+  @override
   Future<PersonStatus?> readDirectPresence(String roomId, String selfId,
+          CancelToken cancelToken, bool Function() isCurrent) async =>
+      (await readDirectProfile(roomId, selfId, cancelToken, isCurrent))?.status;
+
+  @override
+  Future<Person?> readDirectProfile(String roomId, String selfId,
       CancelToken cancelToken, bool Function() isCurrent) async {
     if (selfId.isEmpty || !isCurrent()) return null;
     final result =
@@ -270,7 +384,7 @@ class _OwnedRestApi extends WebexApis
                 !cancelToken.isCancelled &&
                 !response.isRedirect &&
                 response.data?.id == peerId
-            ? response.data?.status
+            ? response.data
             : null;
       }
       // The generated membership method has no cursor parameter.

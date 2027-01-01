@@ -14,7 +14,10 @@ import '../../init.dart'
         databaseRestoreInProgress,
         databaseRestoreNeedsRecovery,
         favoritesDatabase,
-        accountPreferencesDatabase;
+        accountPreferencesDatabase,
+        savedMessages,
+        messageNotifications,
+        accountCoordinator;
 import '../../screens/rooms_page/bloc/rooms_bloc.dart';
 import '../../screens/rooms_page/bloc/rooms_event.dart';
 import '../../screens/rooms_page/bloc/rooms_state.dart';
@@ -24,6 +27,7 @@ import 'webex_rest_transport.dart';
 import 'automatic_database_recovery.dart';
 import 'chat_sections.dart';
 import 'mercury_events.dart';
+import 'reminder_due_monitor.dart';
 
 /// Mounted once below the account-keyed providers, never below a tab.
 class BackgroundSyncScope extends StatefulWidget {
@@ -37,6 +41,7 @@ class BackgroundSyncScope extends StatefulWidget {
 class _BackgroundSyncScopeState extends State<BackgroundSyncScope>
     with WidgetsBindingObserver {
   BackgroundSync? _sync;
+  ReminderDueMonitor? _reminders;
   bool _resumed = false;
   @override
   void initState() {
@@ -55,6 +60,24 @@ class _BackgroundSyncScopeState extends State<BackgroundSyncScope>
 
   void _start() {
     final rooms = context.read<RoomsBloc>();
+    final account = accountCoordinator?.currentContext;
+    if (account != null) {
+      final generation = currentAccountGeneration;
+      _reminders = ReminderDueMonitor(
+        savedMessages: () => savedMessages!,
+        platform: messageNotifications.platform,
+        accountUid: account.uid,
+        notificationEpoch: account.account.notificationEpoch,
+        isCurrent: () =>
+            mounted &&
+            generation == currentAccountGeneration &&
+            identical(accountCoordinator?.currentContext, account),
+      );
+      if (WidgetsBinding.instance.lifecycleState == null ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        _reminders?.resume();
+      }
+    }
     _sync = BackgroundSync(
         api: context.read<WebexApis>(),
         rooms: rooms,
@@ -71,8 +94,10 @@ class _BackgroundSyncScopeState extends State<BackgroundSyncScope>
     _resumed = state == AppLifecycleState.resumed;
     if (_resumed) {
       _sync?.resume();
+      _reminders?.resume();
     } else {
       _sync?.pauseFavorites();
+      _reminders?.pause();
     }
   }
 
@@ -80,6 +105,7 @@ class _BackgroundSyncScopeState extends State<BackgroundSyncScope>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _sync?.dispose();
+    _reminders?.dispose();
     super.dispose();
   }
 
