@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/core/apicontract.dart';
 import 'package:webexlite/core/services/session_import_inbox.dart';

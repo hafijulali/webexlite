@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/webexapis.dart';
 import 'package:webexlite/core/services/message_attachments.dart';

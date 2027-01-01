@@ -59,8 +59,9 @@ class MessageDrafts {
     }
     final error = _writeError;
     _writeError = null;
-    if (error != null)
+    if (error != null) {
       throw StateError('An accepted draft could not be persisted');
+    }
   }
 
   void _track(Future<void> write) {
@@ -94,7 +95,9 @@ class DraftLease {
     if (value is! Map ||
         value['version'] != 1 ||
         value['revision'] is! String ||
-        value['snapshot'] is! Map) return null;
+        value['snapshot'] is! Map) {
+      return null;
+    }
     final snapshot = value['snapshot'] as Map;
     if (snapshot['text'] is! String) return null;
     try {
@@ -107,8 +110,9 @@ class DraftLease {
 
   String? write(DraftTarget target, Map<String, dynamic> snapshot) {
     if (!isCurrent || target.roomId.isEmpty) return null;
-    if (snapshot['text'] is! String)
+    if (snapshot['text'] is! String) {
       throw const FormatException('Invalid draft');
+    }
     final copy = jsonDecode(jsonEncode(snapshot)) as Map;
     final previous = read(target);
     // Caret/focus/composing notifications do not create new unsent content.

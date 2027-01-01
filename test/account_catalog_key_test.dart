@@ -6,6 +6,24 @@ import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/account_catalog_key.dart';
 
 void main() {
+  test('stalled vault read fails without generating or writing a key',
+      () async {
+    final pending = Completer<String?>();
+    await expectLater(
+      loadAccountCatalogKey(
+        read: () => pending.future,
+        write: (_) async => fail('Must not write'),
+        generate: () => throw StateError('Must not generate'),
+        catalogExists: false,
+        operationTimeout: const Duration(milliseconds: 10),
+      ),
+      throwsA(isA<StateError>().having((error) => error.runtimeType.toString(),
+          'type', 'CredentialVaultFailure')),
+    );
+    pending.complete(null);
+    await Future<void>.delayed(Duration.zero);
+  });
+
   test('macOS ad-hoc release opt-in selects the login Keychain', () {
     expect(
         macAccountKeychainOptions(debug: false, loginKeychain: true)

@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:packer/widgets/context_menu.dart' show ContextMenuItem;
 
 /// Place the menu at the global pointer position in the selected Navigator's

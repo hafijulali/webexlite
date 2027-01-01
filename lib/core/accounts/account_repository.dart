@@ -235,8 +235,9 @@ class AccountRepository extends ChangeNotifier {
         AccountRecord? old;
         for (final record in accounts) {
           if (record.userId == verified.userId &&
-              record.webexEnvironment == verified.webexEnvironment)
+              record.webexEnvironment == verified.webexEnvironment) {
             old = record;
+          }
         }
         final uid = old?.uid ?? _createUid();
         if (old == null && _records.containsKey(uid)) {
@@ -339,7 +340,9 @@ class AccountRepository extends ChangeNotifier {
         if (old == null ||
             old.token == null ||
             old.authState != AccountAuthState.signedIn ||
-            old.credentialRevision != expectedRevision) return false;
+            old.credentialRevision != expectedRevision) {
+          return false;
+        }
         final record = AccountRecord(
             uid: uid,
             userId: old.userId,

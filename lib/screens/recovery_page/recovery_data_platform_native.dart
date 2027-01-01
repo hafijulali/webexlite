@@ -4,14 +4,14 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 
-import '../core/services/account_platform_native.dart';
-import '../core/services/android_storage_budget.dart';
-import '../core/services/recovery_archive.dart';
-import '../core/services/legacy_database_policy.dart';
-import '../core/services/database_backup_export.dart';
-import '../core/services/recovery_profiles.dart';
-import '../core/services/startup_failure.dart';
-import '../core/services/settings_issue.dart';
+import '../../core/services/account_platform_native.dart';
+import '../../core/services/android_storage_budget.dart';
+import '../../core/services/recovery_archive.dart';
+import '../../core/services/legacy_database_policy.dart';
+import '../../core/services/database_backup_export.dart';
+import '../../core/services/recovery_profiles.dart';
+import '../../core/services/startup_failure.dart';
+import '../../core/services/settings_issue.dart';
 import 'recovery_data_page.dart';
 import 'recovery_storage_page.dart';
 
@@ -112,8 +112,9 @@ class _AndroidRecoveryData implements RecoveryDataOperations {
 
   Future<Uint8List?> _read() async {
     try {
-      if (await _channel.invokeMethod<bool>('pickRecoveryBackup') != true)
+      if (await _channel.invokeMethod<bool>('pickRecoveryBackup') != true) {
         return null;
+      }
       final bytes = BytesBuilder(copy: false);
       try {
         while (true) {
@@ -264,8 +265,9 @@ class _AndroidRecoveryData implements RecoveryDataOperations {
   Future<bool> exportLogical(String password) =>
       _export(password, (destination) async {
         final export = _logicalExport;
-        if (export == null)
+        if (export == null) {
           throw const RecoveryDataException(RecoveryDataProblem.unavailable);
+        }
         final zip = await export();
         await _write(
             destination,

@@ -1,5 +1,6 @@
 import 'package:web/web.dart' as web;
 
+import 'account_platform_web.dart';
 import 'startup_platform_contract.dart';
 
 StartupPlatformActions createStartupPlatformActions() =>
@@ -7,7 +8,7 @@ StartupPlatformActions createStartupPlatformActions() =>
 
 class BrowserStartupPlatformActions implements StartupPlatformActions {
   @override
-  bool get supportsLocalReset => false;
+  bool get supportsLocalReset => true;
 
   @override
   bool get canExit => true;
@@ -20,6 +21,7 @@ class BrowserStartupPlatformActions implements StartupPlatformActions {
 
   @override
   Future<void> resetLocalData() async {
-    throw UnsupportedError('Local reset is only available on Android.');
+    await resetBrowserStorage();
+    await exitOrRestart();
   }
 }

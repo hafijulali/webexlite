@@ -1,9 +1,11 @@
+import 'dart:io';
 import 'dart:ui' show AppExitResponse, AppExitType;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:webexlite/core/services/startup_platform.dart';
+import 'package:webexlite/core/services/startup_platform_native.dart';
+import 'package:webexlite/core/services/account_platform_native.dart';
 
 class _ExitTestBinding extends AutomatedTestWidgetsFlutterBinding {
   final exits = <(AppExitType, int)>[];
@@ -95,35 +97,41 @@ void main() {
         throwsA(isA<PlatformException>()));
   });
 
-  for (final platform in [
-    TargetPlatform.macOS,
-    TargetPlatform.linux,
-    TargetPlatform.windows,
-  ]) {
-    test('$platform uses Flutter desktop exit and refuses local reset',
-        () async {
-      debugDefaultTargetPlatformOverride = platform;
-      final actions = createStartupPlatformActions();
-      expect(actions.canExit, isTrue);
-      expect(actions.supportsLocalReset, isFalse);
-      await actions.exitOrRestart();
-      expect(binding.exits, [(AppExitType.required, 0)]);
-      expect(systemCalls, isEmpty);
-      await expectLater(actions.resetLocalData(), throwsUnsupportedError);
+  for (final platform in TargetPlatform.values
+      .where((platform) => platform != TargetPlatform.android)) {
+    test('$platform resets local storage before any supported exit', () async {
+      var reset = false;
+      final actions =
+          NativeStartupPlatformActions(platform, resetStorage: () async {
+        expect(binding.exits, isEmpty);
+        reset = true;
+      });
+      expect(actions.supportsLocalReset, isTrue);
+      await actions.resetLocalData();
+      expect(reset, isTrue);
+      expect(binding.exits,
+          actions.canExit ? [(AppExitType.required, 0)] : isEmpty);
       expect(nativeCalls, isEmpty);
     });
   }
 
-  test('iOS offers guidance without requesting process exit or reset',
-      () async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-    final actions = createStartupPlatformActions();
-    expect(actions.canExit, isFalse);
-    expect(actions.supportsLocalReset, isFalse);
-    expect(actions.reopenGuidance.toLowerCase(), contains('app switcher'));
-    await expectLater(actions.exitOrRestart(), throwsUnsupportedError);
-    await expectLater(actions.resetLocalData(), throwsUnsupportedError);
-    expect(nativeCalls, isEmpty);
-    expect(systemCalls, isEmpty);
+  test('macOS reset removes legacy and migrated data only', () async {
+    final root = await Directory.systemTemp.createTemp('webexlite-reset-');
+    addTearDown(() => root.delete(recursive: true));
+    final database = File('${root.path}/settings.hive');
+    final lock = File('${root.path}/.webexlite-storage-writer.lock');
+    final unrelated = File('${root.path}/unrelated.hive');
+    final migrated = Directory('${root.path}/WebexLite');
+    await database.writeAsString('legacy');
+    await lock.create();
+    await unrelated.create();
+    await migrated.create();
+    await File('${migrated.path}/settings.hive').writeAsString('migrated');
+    await deleteNativeDatabaseFiles(root, macRelease: true);
+    expect(await database.exists(), isFalse);
+    expect(await migrated.exists(), isFalse);
+    expect(await lock.exists(), isTrue);
+    expect(await unrelated.exists(), isTrue);
+    await deleteNativeDatabaseFiles(root, macRelease: true);
   });
 }

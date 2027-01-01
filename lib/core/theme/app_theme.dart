@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'material_compat.dart';
 import 'package:packer/packer.dart';
 
 /// One component system, with selectable palettes and indigo/slate defaults.

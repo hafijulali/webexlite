@@ -1,7 +1,7 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
-import '../core/services/settings_issue.dart';
-import '../core/services/startup_failure.dart';
+import '../../core/services/settings_issue.dart';
+import '../../core/services/startup_failure.dart';
 
 enum RepairLogEvent {
   inspected('Settings repair inspection completed.'),

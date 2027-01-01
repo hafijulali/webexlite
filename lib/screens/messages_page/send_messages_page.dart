@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'widgets/message_composer.dart';
 
 /// Kept for callers using the existing standalone send route.

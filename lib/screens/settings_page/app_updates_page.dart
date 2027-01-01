@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:packer/widgets/app_bar.dart';
 import 'package:packer/utils/package_utils.dart';

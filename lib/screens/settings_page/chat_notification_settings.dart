@@ -1,7 +1,7 @@
 import 'settings_choice_tile.dart';
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
 

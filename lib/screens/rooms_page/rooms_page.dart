@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:provider/provider.dart';
@@ -80,7 +80,9 @@ class _RoomsPageState extends State<RoomsPage> {
       await _bloc.initialNetworkReady;
       if (!mounted ||
           generation != _identityGeneration ||
-          !identical(context.read<WebexApis?>(), api)) return;
+          !identical(context.read<WebexApis?>(), api)) {
+        return;
+      }
       final id = await messageNotifications.identify(api);
       if (!mounted ||
           generation != _identityGeneration ||
@@ -532,7 +534,7 @@ class _RoomsList extends StatelessWidget {
               }
               return ListView.builder(
                 key: const PageStorageKey('rooms-scroll'),
-                cacheExtent: 0,
+                scrollCacheExtent: const ScrollCacheExtent.pixels(0),
                 controller: scrollController,
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
@@ -754,7 +756,9 @@ class _RoomsList extends StatelessWidget {
         !context.mounted ||
         generation != currentAccountGeneration ||
         databaseRestoreInProgress.value ||
-        databaseRestoreNeedsRecovery) return;
+        databaseRestoreNeedsRecovery) {
+      return;
+    }
     action(full);
   }
 

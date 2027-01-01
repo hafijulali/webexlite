@@ -249,7 +249,14 @@ void main() {
         everyElement(equals({'items': []})));
     final lines = await logger.logFile.readAsLines();
     expect(lines.where((line) => line.contains(' body=')), hasLength(1));
-    expect(lines.where((line) => line.contains('apiMessages outcome=complete')),
+    expect(
+        lines.where((line) =>
+            line.contains('[WebexREST] GET resource=apiMessages') &&
+            line.contains('response=collection items=0')),
+        hasLength(3));
+    expect(
+        lines.where((line) =>
+            line.contains('[WebexLite] apiMessages outcome=complete')),
         hasLength(2));
   });
 }

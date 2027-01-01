@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:hive_ce/hive.dart';
 import 'startup_failure.dart';
 
@@ -31,26 +33,57 @@ Future<List<int>> loadAccountCatalogKey({
   required Future<void> Function(String value) write,
   required bool catalogExists,
   List<int> Function()? generate,
+  Duration? operationTimeout,
 }) async {
+  Future<T> bounded<T>(Future<T> operation) => operationTimeout == null
+      ? operation
+      : operation.timeout(operationTimeout);
+
   try {
-    var encoded = await read();
+    var encoded = await bounded(read());
     if (encoded == null) {
-      if (catalogExists) throw StateError('Existing catalog key unavailable.');
+      if (catalogExists) {
+        throw CredentialVaultFailure(
+            sourceType: 'StateError',
+            reason: CredentialVaultReason.missingExistingKey);
+      }
       final generated = (generate ?? Hive.generateSecureKey)();
       if (generated.length != 32 ||
           generated.any((value) => value < 0 || value > 255)) {
-        throw StateError('Invalid generated key.');
+        throw CredentialVaultFailure(
+            sourceType: 'StateError',
+            reason: CredentialVaultReason.invalidGeneratedKey);
       }
       encoded = base64Encode(generated);
-      await write(encoded);
-      if (await read() != encoded) {
-        throw StateError('Vault key was not durably saved.');
+      await bounded(write(encoded));
+      if (await bounded(read()) != encoded) {
+        throw CredentialVaultFailure(
+            sourceType: 'StateError',
+            reason: CredentialVaultReason.writeVerificationFailed);
       }
     }
     final key = base64Decode(encoded);
-    if (key.length != 32) throw StateError('Invalid stored key.');
+    if (key.length != 32) {
+      throw CredentialVaultFailure(
+          sourceType: 'StateError',
+          reason: CredentialVaultReason.invalidStoredKey);
+    }
     return List<int>.unmodifiable(key);
+  } on TimeoutException {
+    throw CredentialVaultFailure(
+      sourceType: 'TimeoutException',
+      reason: CredentialVaultReason.operationTimedOut,
+    );
+  } on CredentialVaultFailure {
+    rethrow;
   } catch (error) {
-    throw CredentialVaultFailure(sourceType: error.runtimeType.toString());
+    final details = error is PlatformException &&
+            error.code == 'Unexpected security result code'
+        ? error.details
+        : null;
+    throw CredentialVaultFailure(
+      sourceType: error.runtimeType.toString(),
+      osStatus: details is int ? details : null,
+    );
   }
 }

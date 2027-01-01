@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 import 'package:webexlite/core/services/account_platform.dart' as platform;
@@ -11,7 +11,7 @@ import 'package:webexlite/core/services/settings_journal_recovery.dart';
 import 'package:webexlite/core/services/database_backup_app.dart';
 import 'package:webexlite/main.dart' as app;
 import 'package:webexlite/core/services/startup_failure.dart';
-import 'package:webexlite/screens/startup_failure_page.dart';
+import 'package:webexlite/screens/recovery_page/recovery_page.dart';
 
 class _ReadyStartupBackup extends Fake implements DatabaseBackupOperations {
   @override
@@ -118,8 +118,9 @@ void main() {
         expect(storageCalls, 1);
         expect(serviceCalls, 0);
         expect(await tester.runAsync(settings.readAsBytes), bytes);
-        if (lock != null)
+        if (lock != null) {
           expect(await tester.runAsync(lockFile.exists), isTrue);
+        }
       } finally {
         if (lock != null) {
           final holder = lock;

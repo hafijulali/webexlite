@@ -7,6 +7,9 @@ mixin RouteConstants on BaseRouteConstants {
   String callsPageRoute = '/CallsPage';
   String meetingsPageRoute = '/MeetingsPage';
   String editMessagePageRpute = '/EditMessagePage';
+  String _currentPageRoute = BaseRouteConstants().homePageRoute;
   @override
-  String currentPageRoute = BaseRouteConstants().homePageRoute;
+  String get currentPageRoute => _currentPageRoute;
+  @override
+  set currentPageRoute(String value) => _currentPageRoute = value;
 }

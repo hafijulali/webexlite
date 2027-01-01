@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -310,8 +310,9 @@ void main() {
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       if (!first.isCompleted) first.completeError(StateError('Synthetic end'));
-      if (!second.isCompleted)
+      if (!second.isCompleted) {
         second.completeError(StateError('Synthetic end'));
+      }
       await tester.pumpAndSettle();
     }
   });

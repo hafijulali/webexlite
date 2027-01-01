@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_bloc.dart';
 import 'package:webexlite/screens/search_page/bloc/search_state.dart';

@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show mapEquals;
-import 'package:flutter/material.dart';
+import '../../../core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webexapis/webexapis.dart';
@@ -97,7 +97,9 @@ class _MessageComposerState extends State<MessageComposer> {
         box == null ||
         !identical(owner.api, _api) ||
         databaseRestoreInProgress.value ||
-        databaseRestoreNeedsRecovery) return;
+        databaseRestoreNeedsRecovery) {
+      return;
+    }
     _draftLease = messageDrafts.leaseFor(owner.uid, box);
     final lease = _draftLease;
     if (lease == null) return;
@@ -107,7 +109,9 @@ class _MessageComposerState extends State<MessageComposer> {
           !lease.isCurrent ||
           generation != _roomGeneration ||
           _accountGeneration != currentAccountGeneration ||
-          stored?.revision == _draftRevision) return;
+          stored?.revision == _draftRevision) {
+        return;
+      }
       setState(() => _applyStoredDraft(stored));
       _traceDraftReturn(AppDebugEvent.messageDraftWatchAfterClear);
     });

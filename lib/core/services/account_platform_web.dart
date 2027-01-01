@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'package:hive_ce/hive.dart';
 import 'package:web/web.dart' as web;
+import '../accounts/account_storage.dart';
+import 'database_backup_export.dart';
 import 'startup_failure.dart';
 
 Future<void>? _acquiring;
@@ -62,3 +64,37 @@ Future<Box<dynamic>> openAccountCatalog() {
 
 Future<String> nativeStorageRoot() =>
     throw UnsupportedError('The web has no native storage directory.');
+
+Future<void> resetBrowserStorage() async {
+  if (_holding == null) throw StateError('Storage ownership is required.');
+  final indexedDB = web.window.indexedDB;
+  final databases = (await indexedDB.databases().toDart).toDart;
+  final names = {
+    ...DatabaseBackupV2.legacyNames,
+    'accounts',
+    'restore_control',
+    'secure',
+  };
+  final account = RegExp(r'^acct_[a-f0-9]{32}_(.+)$');
+  for (final database in databases) {
+    final name = database.name;
+    final store = account.firstMatch(name)?.group(1);
+    if (!names.contains(name) &&
+        !AccountStorage.logicalNames.contains(store) &&
+        store != AccountStorage.roomsInboxName &&
+        store != AccountStorage.teamsCacheName) {
+      continue;
+    }
+    final done = Completer<void>();
+    final request = indexedDB.deleteDatabase(name);
+    request.onsuccess = ((web.Event _) {
+      if (!done.isCompleted) done.complete();
+    }).toJS;
+    request.onerror = ((web.Event _) {
+      if (!done.isCompleted) {
+        done.completeError(StateError('Browser database reset failed.'));
+      }
+    }).toJS;
+    await done.future;
+  }
+}

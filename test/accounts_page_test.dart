@@ -1,13 +1,10 @@
-import 'dart:async';
-
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/screens/accounts_page/accounts_page.dart';
 import 'package:webexlite/screens/login_page/account_oauth_scope.dart';
 import 'package:webexlite/screens/login_page/login_controller.dart';
-import 'package:webexlite/init.dart' as app;
 
 import 'redesign_login_test.dart' show MemoryLoginGateway;
 
@@ -87,6 +84,20 @@ class _SelectedContext extends Fake implements AccountContext {
 void main() {
   setUp(() {});
   tearDown(() {});
+
+  testWidgets('startup chooser Back replaces its route with Settings',
+      (tester) async {
+    final coordinator = _Coordinator();
+    addTearDown(coordinator.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: AccountsPage(coordinator: coordinator, chooser: true)));
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.byType(AccountsPage, skipOffstage: false), findsNothing);
+    expect(
+        Navigator.of(tester.element(find.text('Settings'))).canPop(), isFalse);
+  });
 
   testWidgets('Accounts only shows App Login for an account that used it',
       (tester) async {

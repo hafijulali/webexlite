@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:packer/logging/file_logger.dart';
 
 import 'selectable_log_view.dart';

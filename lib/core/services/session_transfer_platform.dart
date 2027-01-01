@@ -1,3 +1,4 @@
+import 'webex_rest_diagnostics.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:packer/network/apiclient.dart';
@@ -48,6 +49,7 @@ Future<SessionAccount> verifySessionAccount(Token token,
       receiveTimeout: const Duration(seconds: 20),
       sendTimeout: const Duration(seconds: 20),
       followRedirects: false));
+  attachWebexRestDiagnostics(dio, operation: 'sessionVerification');
   final api = WebexApis(
       token: token,
       clientId: clientId,

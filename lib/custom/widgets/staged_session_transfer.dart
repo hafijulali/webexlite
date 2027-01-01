@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:packer/widgets/scaffold_key.dart';
 
 import '../../core/services/session_import_inbox.dart';

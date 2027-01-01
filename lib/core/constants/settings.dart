@@ -1,21 +1,39 @@
 import 'package:packer/core/constants/settings.dart';
 
 mixin SettingConstants on BaseSettingConstants {
+  String _appThemeSettingsKey = 'AppTheme';
   @override
-  String appThemeSettingsKey = 'AppTheme';
+  String get appThemeSettingsKey => _appThemeSettingsKey;
   @override
-  String landingPageSettingsKey = 'LandingPage';
+  set appThemeSettingsKey(String value) => _appThemeSettingsKey = value;
+  String _landingPageSettingsKey = 'LandingPage';
   @override
-  String material3SettingsKey = 'Material3';
+  String get landingPageSettingsKey => _landingPageSettingsKey;
   @override
-  String fontSizeSettingsKey = 'FontSize';
+  set landingPageSettingsKey(String value) => _landingPageSettingsKey = value;
+  String _material3SettingsKey = 'Material3';
+  @override
+  String get material3SettingsKey => _material3SettingsKey;
+  @override
+  set material3SettingsKey(String value) => _material3SettingsKey = value;
+  String _fontSizeSettingsKey = 'FontSize';
+  @override
+  String get fontSizeSettingsKey => _fontSizeSettingsKey;
+  @override
+  set fontSizeSettingsKey(String value) => _fontSizeSettingsKey = value;
   String apiKeySettingsKey = 'ApiKey';
   String secureDatabaseSettingsKey = 'SecureDatabaseKey';
   String cloudProviderSettingsKey = 'CloudProivder';
+  String _usernameSettingsKey = 'Useranme';
   @override
-  String usernameSettingsKey = 'Useranme';
+  String get usernameSettingsKey => _usernameSettingsKey;
   @override
-  String isLoggedInSettingsKey = 'LoggedIn';
+  set usernameSettingsKey(String value) => _usernameSettingsKey = value;
+  String _isLoggedInSettingsKey = 'LoggedIn';
+  @override
+  String get isLoggedInSettingsKey => _isLoggedInSettingsKey;
+  @override
+  set isLoggedInSettingsKey(String value) => _isLoggedInSettingsKey = value;
   String tokenSettingsKey = 'Token';
   String maxItemsSettingsKey = 'MaxItems';
   String cacheExpiryTimeSettingsKey = 'CacheExpiryTime';

@@ -59,6 +59,18 @@ class StartupRecoveryActivity : FlutterActivity() {
                         result.success(null)
                         finish()
                     }
+                    call.method == "resetLocalData" && call.arguments == null -> {
+                        try {
+                            val manager = getSystemService(android.app.ActivityManager::class.java)
+                            if (manager?.clearApplicationUserData() == true) {
+                                result.success(null)
+                            } else {
+                                result.error("reset_rejected", "Android could not reset local app data.", null)
+                            }
+                        } catch (_: RuntimeException) {
+                            result.error("reset_unavailable", "Android could not reset local app data.", null)
+                        }
+                    }
                     call.method == "settingsDirectory" && call.arguments is Boolean -> {
                         // Only after opening repair and selecting Inspect.
                         val subdirectory = if (call.arguments == true) "app_flutter" else "cache"

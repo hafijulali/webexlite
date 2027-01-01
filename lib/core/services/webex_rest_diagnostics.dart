@@ -14,25 +14,32 @@ Future<T> withForegroundMessageResponseDiagnostics<T>(
   return runZoned(read, zoneValues: {_foregroundMessageRead: true});
 }
 
-void attachWebexRestDiagnostics(Dio dio) {
+Dio attachWebexRestDiagnostics(Dio dio, {String? operation}) {
+  dio.interceptors.add(webexRestDiagnosticInterceptor(operation: operation));
+  return dio;
+}
+
+Interceptor webexRestDiagnosticInterceptor({String? operation}) {
   final requests = Expando<({Stopwatch clock, bool foreground})>();
 
   void report(RequestOptions request, int? status,
-      {bool cancelled = false, Response<dynamic>? response}) {
+      {DioExceptionType? failure, Response<dynamic>? response}) {
     final pending = requests[request];
     requests[request] = null;
     if (pending == null || !appDebugLoggingEnabled) return;
     final clock = pending.clock;
     final uri = request.uri;
-    if (uri.scheme != 'https' ||
-        uri.host != 'webexapis.com' ||
-        uri.port != 443 ||
-        uri.userInfo.isNotEmpty) {
+    if (operation == null &&
+        (uri.scheme != 'https' ||
+            uri.host != 'webexapis.com' ||
+            uri.port != 443 ||
+            uri.userInfo.isNotEmpty)) {
       return;
     }
     final segments = uri.pathSegments;
-    if (segments.length < 2 || segments.first != 'v1') return;
-    final event = switch (segments[1]) {
+    if (operation == null && (segments.length < 2 || segments.first != 'v1'))
+      return;
+    final event = switch ((segments.length > 1 ? segments[1] : null)) {
       'people' => AppDebugEvent.apiPeople,
       'rooms' => AppDebugEvent.apiRooms,
       'memberships' => AppDebugEvent.apiMemberships,
@@ -40,12 +47,29 @@ void attachWebexRestDiagnostics(Dio dio) {
       'teams' => AppDebugEvent.apiTeams,
       _ => AppDebugEvent.apiOther,
     };
-    final outcome = cancelled
+    final outcome = failure == DioExceptionType.cancel
         ? AppDebugOutcome.cancelled
         : status != null && status >= 200 && status < 300
             ? AppDebugOutcome.complete
             : AppDebugOutcome.failed;
-    if (pending.foreground &&
+    final method = const {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'}
+            .contains(request.method)
+        ? request.method
+        : 'OTHER';
+    final shape = switch (response?.data) {
+      {'items': final List<dynamic> items} =>
+        'collection items=${items.length}',
+      Map() => 'object',
+      List<dynamic> rows => 'array items=${rows.length}',
+      null => 'empty',
+      _ => 'other',
+    };
+    logWebexRestSummary('$method resource=${operation ?? event.name} '
+        'outcome=${outcome.name} status=${status ?? 'none'} '
+        'elapsedMs=${clock.elapsedMilliseconds} response=$shape'
+        '${failure == null ? '' : ' transport=${failure.name}'}');
+    if (operation == null &&
+        pending.foreground &&
         request.method == 'GET' &&
         uri.path == '/v1/messages' &&
         !uri.hasFragment &&
@@ -68,10 +92,32 @@ void attachWebexRestDiagnostics(Dio dio) {
         })) {
       return;
     }
-    logAppDebug(event, outcome, clock: clock, httpStatus: status);
+    final messageContent = event == AppDebugEvent.apiMessages;
+    if (!segments.contains('access_token') &&
+        operation != 'oauth' &&
+        operation != 'attachment' &&
+        operation != 'updateDownload' &&
+        !messageContent &&
+        failure != DioExceptionType.cancel &&
+        status != null &&
+        response != null &&
+        !response.isRedirect &&
+        response.redirects.isEmpty &&
+        _isJson(response.headers)) {
+      logAppDebugMessageResponse(() {
+        final body = _MessageResponseProjection(request).encode(response.data);
+        if (body == null) return null;
+        return '$method resource=${operation ?? event.name} status=$status '
+            'elapsedMs=${clock.elapsedMilliseconds} '
+            '${body.truncated ? 'bodyTruncated=true ' : ''}body=${body.json}';
+      });
+    }
+    if (operation == null) {
+      logAppDebug(event, outcome, clock: clock, httpStatus: status);
+    }
   }
 
-  dio.interceptors.add(InterceptorsWrapper(
+  return InterceptorsWrapper(
     onRequest: (request, handler) {
       if (appDebugLoggingEnabled) {
         requests[request] = (
@@ -93,13 +139,13 @@ void attachWebexRestDiagnostics(Dio dio) {
     onError: (error, handler) {
       try {
         report(error.requestOptions, error.response?.statusCode,
-            cancelled: error.type == DioExceptionType.cancel);
+            failure: error.type, response: error.response);
       } catch (_) {
         // Preserve the original transport failure.
       }
       handler.next(error);
     },
-  ));
+  );
 }
 
 bool _isJson(Headers headers) {
@@ -128,6 +174,22 @@ class _MessageResponseProjection {
 
   static const _redacted = '[REDACTED]';
   static const _fields = {
+    'errors',
+    'message',
+    'error',
+    'errorCode',
+    'error_description',
+    'description',
+    'emails',
+    'firstName',
+    'lastName',
+    'name',
+    'status',
+    'tag_name',
+    'assets',
+    'browser_download_url',
+    'filename',
+    'created_at',
     'items',
     'id',
     'roomId',
@@ -157,6 +219,9 @@ class _MessageResponseProjection {
     'size',
   };
   static const _credentialFields = {
+    'code',
+    'state',
+    'codeverifier',
     'accesstoken',
     'authtoken',
     'authorization',

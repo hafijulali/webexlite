@@ -1,3 +1,4 @@
+import 'webex_rest_diagnostics.dart';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
@@ -24,7 +25,9 @@ class NativeAppUpdatePlatform implements AppUpdatePlatform {
       : platform = platformName ?? Platform.operatingSystem,
         cpu = cpuName ?? _currentCpu(),
         _dio = dio ??
-            Dio(BaseOptions(connectTimeout: const Duration(seconds: 30))),
+            attachWebexRestDiagnostics(
+                Dio(BaseOptions(connectTimeout: const Duration(seconds: 30))),
+                operation: 'updateDownload'),
         _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
         _revealFile = revealFile ?? _reveal,
         _channel = channel ?? const MethodChannel('webexlite/updates');

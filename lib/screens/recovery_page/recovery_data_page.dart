@@ -1,6 +1,6 @@
-import '../custom/widgets/database_backup_dialog.dart';
+import '../../custom/widgets/database_backup_dialog.dart';
 
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
 enum RecoveryDataAction { import, export }
 
@@ -129,14 +129,16 @@ class _RecoveryDataPageState extends State<RecoveryDataPage> {
     } on RecoveryDataException catch (failure) {
       if (mounted) setState(() => _message = failure.problem.message);
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         setState(() => _message = RecoveryDataProblem.unavailable.message);
+      }
     } finally {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _busy = false;
           _confirming = false;
         });
+      }
     }
   }
 
@@ -158,7 +160,8 @@ class _RecoveryDataPageState extends State<RecoveryDataPage> {
     final confirmed = await confirmBackupReplacement(
       context,
       preview: preview.description,
-      description: 'WebexLite will verify a separate profile and keep your current profile as a rollback copy.',
+      description:
+          'WebexLite will verify a separate profile and keep your current profile as a rollback copy.',
     );
     if (!confirmed || !mounted) return 'Import canceled.';
     setState(() => _confirming = false);

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../theme/material_compat.dart';
 
 /// Connects a keyed account's navigation stack to platform Back dispatch.
 ///

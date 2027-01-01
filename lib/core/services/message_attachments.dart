@@ -1,3 +1,4 @@
+import 'webex_rest_diagnostics.dart';
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -123,7 +124,8 @@ class WebexAttachmentClient {
       {Dio? dio,
       bool Function()? isCurrent,
       this.requestTimeout = const Duration(seconds: 25)})
-      : _dio = dio ?? Dio(),
+      : _dio =
+            dio ?? attachWebexRestDiagnostics(Dio(), operation: 'attachment'),
         _isCurrent = isCurrent ?? (() => true);
   final WebexApis api;
   final Dio _dio;

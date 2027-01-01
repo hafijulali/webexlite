@@ -1,7 +1,7 @@
 import '../../custom/widgets/workspace_list.dart';
 import '../../core/services/teams_cache.dart';
 import '../../core/services/history_snapshot_pages.dart';
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:webexapis/core/apiexception.dart';

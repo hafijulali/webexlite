@@ -1,6 +1,6 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
-import '../core/services/recovery_online_reader.dart';
+import '../../core/services/recovery_online_reader.dart';
 
 /// No local storage, retained session, background sync, or message actions.
 class RecoveryOnlinePage extends StatefulWidget {
@@ -39,11 +39,12 @@ class _RecoveryOnlinePageState extends State<RecoveryOnlinePage> {
       final page = room == null
           ? await reader.spaces(next)
           : await reader.messages(room.id, next);
-      if (mounted)
+      if (mounted) {
         setState(() {
           _room = room;
           _page = page;
         });
+      }
     } on RecoveryOnlineFailure catch (error) {
       if (!mounted) return;
       if (error.authenticationRequired) {
@@ -54,8 +55,9 @@ class _RecoveryOnlinePageState extends State<RecoveryOnlinePage> {
           ? 'Webex sign-in expired. Start a new read-only session.'
           : 'Webex could not load this page. Try again.');
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         setState(() => _status = 'Webex could not load this page. Try again.');
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }

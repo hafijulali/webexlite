@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -32,7 +32,7 @@ import 'package:webexlite/screens/messages_page/bloc/messages_state.dart';
 import 'package:webexlite/screens/messages_page/messages_page.dart';
 
 bool _hasBoldSpan(InlineSpan span) =>
-    (span.style?.fontWeight?.index ?? 0) >= FontWeight.w700.index ||
+    (span.style?.fontWeight?.value ?? 0) >= FontWeight.w700.value ||
     (span is TextSpan && (span.children?.any(_hasBoldSpan) ?? false));
 
 class _CanonicalAccounts extends Fake implements AccountCoordinator {
@@ -572,9 +572,10 @@ void main() {
           reason:
               'A late metadata refresh must not finish an old jump after the user has scrolled');
     } finally {
-      if (!transport.accountGate!.isCompleted)
+      if (!transport.accountGate!.isCompleted) {
         transport.accountGate!
             .complete(MessageTransport.jsonResponse({'id': 'me'}));
+      }
       await settle(tester);
     }
   });
@@ -1578,11 +1579,13 @@ void main() {
       expect(find.byKey(const ValueKey('own-message-own')), findsOneWidget);
       expect(find.text('Unable to identify your account'), findsNothing);
     } finally {
-      if (!transport.accountGate!.isCompleted)
+      if (!transport.accountGate!.isCompleted) {
         transport.accountGate!.complete(
             MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
-      if (!transport.refreshGate!.isCompleted)
+      }
+      if (!transport.refreshGate!.isCompleted) {
         transport.refreshGate!.complete();
+      }
       await settle(tester);
     }
   });
@@ -1702,8 +1705,9 @@ void main() {
       expect(find.byKey(const ValueKey('own-message-own')), findsNothing);
       expect(find.text('Expired account'), findsNothing);
     } finally {
-      if (!oldResponse.isCompleted)
+      if (!oldResponse.isCompleted) {
         oldResponse.complete(MessageTransport.jsonResponse({'id': 'me'}));
+      }
       transport.accountGate!.complete(
           MessageTransport.jsonResponse({'message': 'offline'}, status: 503));
       await tester.pumpWidget(const SizedBox.shrink());

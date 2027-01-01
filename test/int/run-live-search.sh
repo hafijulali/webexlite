@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ ${WEBEX_LIVE_SEARCH:-} != 1 && ${WEBEX_LIVE_READ:-} != 1 && ${WEBEX_LIVE_MUTATIONS:-} != 1 \
       && ${WEBEX_LIVE_FIXTURES:-} != 1 && ${WEBEX_LIVE_UPDATES:-} != 1 && ${WEBEX_LIVE_THREAD_REPLY:-} != 1 ]]; then
-  printf '%s\n' 'Live test skipped. See tests/int/README.md for opt-in flags.'
+  printf '%s\n' 'Live test skipped. See test/int/README.md for opt-in flags.'
   exit 0
 fi
 

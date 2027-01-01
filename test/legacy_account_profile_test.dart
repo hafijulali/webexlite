@@ -12,7 +12,6 @@ import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/core/accounts/accounts.dart';
 import 'package:webexlite/core/services/legacy_account_profile.dart';
 import 'package:webexlite/core/services/legacy_account_migration.dart';
-import 'package:webexlite/core/services/webex_service_session.dart';
 import 'package:webexlite/init.dart' as app;
 
 class _ProfileApi extends Fake implements WebexApis {

@@ -1,7 +1,7 @@
 import 'package:webexlite/core/constants/oauth.dart';
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexapis/core/apicontract.dart';
@@ -85,7 +85,7 @@ void main() {
         OAuthConstants.nativeRedirectUri(TargetPlatform.macOS, debug: true);
     final release =
         OAuthConstants.nativeRedirectUri(TargetPlatform.macOS, debug: false);
-    expect(debug, 'webexlite-debug://callback');
+    expect(debug, 'webexlitedebug://callback');
     expect(release, 'webexlite://callback');
 
     for (final (own, other) in [(debug, release), (release, debug)]) {

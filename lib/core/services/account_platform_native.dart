@@ -12,11 +12,15 @@ import 'recovery_profiles.dart' show protectedCatalogExists;
 import 'startup_failure.dart';
 
 RandomAccessFile? _ownership;
+Directory? _storageParent;
 String? _storageRoot;
 
 Future<String> nativeStorageRoot() async {
   await acquireStorageOwnership();
-  return _storageRoot!;
+  final parent = _storageParent!;
+  return _storageRoot ??= Platform.isMacOS && kReleaseMode
+      ? await prepareMacDatabaseDirectory(parent)
+      : parent.path;
 }
 
 Future<void>? _acquiring;
@@ -61,15 +65,8 @@ Future<void> _acquire() async {
       throw StorageOwnershipFailure(
           conflict: conflict, sourceType: error.runtimeType.toString());
     }
-    try {
-      _storageRoot = Platform.isMacOS && kReleaseMode
-          ? await prepareMacDatabaseDirectory(directory)
-          : directory.path;
-      _ownership = handle;
-    } catch (_) {
-      await handle.close();
-      rethrow;
-    }
+    _storageParent = directory;
+    _ownership = handle;
   } on StorageOwnershipFailure {
     rethrow;
   } catch (error) {
@@ -85,6 +82,7 @@ Future<void> releaseStorageOwnership() async {
   final handle = _ownership;
   _ownership = null;
   _storageRoot = null;
+  _storageParent = null;
   _acquiring = null;
   if (handle != null) {
     try {
@@ -110,11 +108,54 @@ Future<Box<dynamic>> _openEncryptedCatalog() async {
   final key = await loadAccountCatalogKey(
       read: () => accountCredentialVault.read(key: name),
       write: (value) => accountCredentialVault.write(key: name, value: value),
-      catalogExists: await protectedCatalogExists(await nativeStorageRoot()));
+      catalogExists: await protectedCatalogExists(await nativeStorageRoot()),
+      operationTimeout: Platform.isMacOS ? const Duration(seconds: 15) : null);
   return Hive.openBox<dynamic>('accounts',
       encryptionCipher: HiveAesCipher(key),
       crashRecovery: false,
       compactionStrategy: (_, __) => false);
+}
+
+Future<void> resetNativeStorage() async {
+  final parent = _storageParent;
+  if (_ownership == null || parent == null) {
+    throw StateError('Storage ownership is required.');
+  }
+  await deleteNativeDatabaseFiles(parent,
+      macRelease: Platform.isMacOS && kReleaseMode);
+}
+
+@visibleForTesting
+Future<void> deleteNativeDatabaseFiles(Directory parent,
+    {required bool macRelease}) async {
+  // Remove migratable legacy files before the destination so a retry cannot
+  // migrate already-reset data back into a new database directory.
+  await for (final entry in parent.list(followLinks: false)) {
+    final name = path.basename(entry.path);
+    final folder = name == 'history-segments-v1' ||
+        name == 'webexlite-profiles' ||
+        name.startsWith('.settings-recovery-') ||
+        name.startsWith('.settings-repair-') ||
+        (macRelease && name.startsWith('.webexlite-storage-'));
+    if (folder && entry is Directory) {
+      await entry.delete(recursive: true);
+    } else if (entry is File &&
+        (_legacyStorageFile(name) ||
+            (name.endsWith('.lock') &&
+                _legacyStorageFile(
+                    '${name.substring(0, name.length - 5)}.hive')))) {
+      await entry.delete();
+    }
+  }
+  if (macRelease) {
+    final target = path.join(parent.path, Constants().appName);
+    final type = await FileSystemEntity.type(target, followLinks: false);
+    if (type == FileSystemEntityType.directory) {
+      await Directory(target).delete(recursive: true);
+    } else if (type != FileSystemEntityType.notFound) {
+      throw StateError('Database destination is not a directory.');
+    }
+  }
 }
 
 // The caller holds the original writer lock across copying and normal use.
@@ -138,8 +179,9 @@ Future<String> prepareMacDatabaseDirectory(Directory parent) async {
     await for (final entry in parent.list(followLinks: false)) {
       final name = path.basename(entry.path);
       if (name == 'history-segments-v1' || name == 'webexlite-profiles') {
-        if (entry is! Directory)
+        if (entry is! Directory) {
           throw StateError('Invalid database directory.');
+        }
         await _copyStorageTree(entry, Directory(path.join(staging.path, name)));
       } else if (_legacyStorageFile(name)) {
         if (entry is! File) throw StateError('Invalid database file.');
@@ -163,8 +205,9 @@ bool _legacyStorageFile(String name) {
   if (parts == null) return false;
   final box = parts[1]!;
   if (DatabaseBackupV2.legacyNames.contains(box) ||
-      const {'accounts', 'restore_control', 'secure'}.contains(box))
+      const {'accounts', 'restore_control', 'secure'}.contains(box)) {
     return true;
+  }
   final account = RegExp(r'^acct_[a-f0-9]{32}_(.+)$').firstMatch(box);
   return account != null &&
       (AccountStorage.logicalNames.contains(account[1]) ||

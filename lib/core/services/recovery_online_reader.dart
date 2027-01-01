@@ -1,3 +1,4 @@
+import 'webex_rest_diagnostics.dart';
 import 'package:dio/dio.dart';
 import 'package:webexapis/apis/messaging/webex_messaging_generated.dart';
 
@@ -28,6 +29,7 @@ class WebexRecoveryOnlineReader implements RecoveryOnlineReader {
         sendTimeout: const Duration(seconds: 15),
         receiveTimeout: const Duration(seconds: 20),
         connectTimeout: const Duration(seconds: 12)));
+    attachWebexRestDiagnostics(_dio, operation: 'recoveryRead');
     if (adapter != null) _dio.httpClientAdapter = adapter;
     _generated = WebexMessagingGenerated(dio: _dio, interceptors: [
       InterceptorsWrapper(onRequest: (request, handler) {

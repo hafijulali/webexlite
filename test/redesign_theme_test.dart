@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:packer/packer.dart';
 import 'package:webexlite/core/theme/app_theme.dart';

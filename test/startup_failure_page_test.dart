@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/startup_failure.dart';
-import 'package:webexlite/screens/startup_failure_page.dart';
+import 'package:webexlite/screens/recovery_page/recovery_page.dart';
 
 void main() {
   const platforms = TargetPlatformVariant({
@@ -89,6 +89,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(exits, 1);
   }, variant: platforms);
+
+  testWidgets(
+      'footer keeps Exit left and groups the other actions on the right',
+      (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 0.8;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(StartupFailureApp(
+      failure: StartupFailure.capture(
+          StartupPhase.accountCatalog, StateError('synthetic')),
+      onExit: () async {},
+      onRetry: () async {},
+      openReadOnlyOnline: (_) {},
+      reopenGuidance: 'Close and reopen.',
+      loadBuildLabel: () async => '0.0.0+1',
+    ));
+    await tester.pumpAndSettle();
+    final exit = tester.getRect(find.widgetWithText(OutlinedButton, 'Exit'));
+    final retry = tester.getRect(find.widgetWithText(OutlinedButton, 'Retry'));
+    final signIn =
+        tester.getRect(find.widgetWithText(FilledButton, 'Sign in again'));
+    expect(exit.center.dy, closeTo(retry.center.dy, 1));
+    expect(retry.center.dy, closeTo(signIn.center.dy, 1));
+    expect(retry.left - exit.right, greaterThan(signIn.left - retry.right));
+    expect(signIn.left - retry.right, closeTo(12, 1));
+
+    await tester.binding.setSurfaceSize(const Size(320, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('backup controls call only wired callbacks and show limits',
       (tester) async {

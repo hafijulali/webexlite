@@ -72,7 +72,9 @@ class MentionDraftController extends TextEditingController {
             RegExp(r'[\s<>|]').hasMatch(id) ||
             name.trim().isEmpty ||
             RegExp(r'[\r\n\t]').hasMatch(name) ||
-            restoredText.substring(start, end) != '@$name') continue;
+            restoredText.substring(start, end) != '@$name') {
+          continue;
+        }
         _mentions.add(_Mention(
             start, end, RoomParticipant(personId: id, name: name, email: '')));
         previousEnd = end;

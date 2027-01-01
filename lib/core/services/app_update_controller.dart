@@ -1,3 +1,4 @@
+import 'webex_rest_diagnostics.dart';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
@@ -32,7 +33,9 @@ class AppUpdateController extends ChangeNotifier {
         _saveSetting = saveSetting,
         _beforeHandoff = beforeHandoff,
         _client = client ??
-            Dio(BaseOptions(connectTimeout: const Duration(seconds: 15))),
+            attachWebexRestDiagnostics(
+                Dio(BaseOptions(connectTimeout: const Duration(seconds: 15))),
+                operation: 'updateCheck'),
         _now = now ?? DateTime.now;
 
   final AppUpdatePlatform platform;

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../../core/theme/material_compat.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import '../../../core/services/room_participants.dart';
 

@@ -1,3 +1,4 @@
+import '../../core/services/webex_rest_diagnostics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -73,7 +74,10 @@ class WebexLoginGateway implements AttemptBoundLoginGateway, AppLoginGateway {
         secret.trim().isEmpty) {
       throw StateError('OAuth configuration unavailable');
     }
-    return WebexApis(clientId: id, clientSecret: secret);
+    return WebexApis(clientId: id, clientSecret: secret)
+      ..apiClient
+          .interceptors
+          .add(webexRestDiagnosticInterceptor(operation: 'oauth'));
   }
 
   @override

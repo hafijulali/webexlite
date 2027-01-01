@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:webexlite/core/accounts/account_coordinator.dart';
 import 'package:webexlite/core/accounts/account_model.dart';
 import 'package:webexlite/init.dart' as app;
@@ -6,6 +6,7 @@ import 'package:webexlite/init.dart' as app;
 import '../login_page/account_oauth_scope.dart';
 import '../login_page/app_login_button.dart';
 import '../login_page/login_controller.dart';
+import '../settings_page/settings_page.dart';
 import 'account_action_errors.dart';
 
 class AccountsPage extends StatefulWidget {
@@ -77,6 +78,18 @@ class _AccountsPageState extends State<AccountsPage> {
           return Scaffold(
               appBar: AppBar(
                   automaticallyImplyLeading: !widget.chooser,
+                  leading: widget.chooser
+                      ? BackButton(onPressed: () {
+                          final navigator = Navigator.of(context);
+                          if (navigator.canPop()) {
+                            navigator.maybePop();
+                          } else {
+                            navigator.pushReplacement<void, void>(
+                                MaterialPageRoute<void>(
+                                    builder: (_) => const SettingsPage()));
+                          }
+                        })
+                      : null,
                   title:
                       Text(widget.chooser ? 'Choose an account' : 'Accounts')),
               body: Center(
@@ -156,16 +169,14 @@ class _AccountsPageState extends State<AccountsPage> {
             leading: Icon(
                 selected ? Icons.check_circle : Icons.account_circle_outlined),
             title: Text(title),
-            subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (account.userEmail != null) Text(account.userEmail!),
-                  Text(status),
-                  if (needsAppLoginRecovery)
-                    AppLoginButton(login!,
-                        enabled: !busy && login.canBegin,
-                        recoveryUid: account.uid),
-                ]),
+            subtitle:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              if (account.userEmail != null) Text(account.userEmail!),
+              Text(status),
+              if (needsAppLoginRecovery)
+                AppLoginButton(login!,
+                    enabled: !busy && login.canBegin, recoveryUid: account.uid),
+            ]),
             onTap: busy || selected
                 ? null
                 : () {

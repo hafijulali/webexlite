@@ -17,6 +17,6 @@ class OAuthConstants {
   static String nativeRedirectUri(TargetPlatform platform,
           {bool debug = kDebugMode}) =>
       platform == TargetPlatform.macOS && debug
-          ? 'webexlite-debug://callback'
+          ? 'webexlitedebug://callback'
           : 'webexlite://callback';
 }

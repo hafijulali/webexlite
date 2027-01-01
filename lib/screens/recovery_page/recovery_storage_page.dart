@@ -1,7 +1,7 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
-import '../core/services/android_storage_budget.dart';
-import '../core/services/startup_failure.dart';
+import '../../core/services/android_storage_budget.dart';
+import '../../core/services/startup_failure.dart';
 import 'recovery_log.dart';
 
 typedef RecoveryStorageOperations = ({

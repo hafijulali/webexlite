@@ -59,8 +59,7 @@ class StartupRecoveryController {
       return Future.error(UnsupportedError('Local reset is unavailable.'));
     }
     return _exclusive(() async {
-      // Never clear another writer's data. Keep ownership until Android's
-      // OS-managed reset terminates this package and all of its writers.
+      // Keep ownership through reset and until the process exits or reloads.
       await acquireOwnership().timeout(cleanupTimeout);
       await stopServices().timeout(cleanupTimeout);
       await closeStorage().timeout(cleanupTimeout);

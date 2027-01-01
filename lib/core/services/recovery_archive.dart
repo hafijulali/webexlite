@@ -93,7 +93,9 @@ class RecoveryArchive {
             ByteData.sublistView(bytes, offset, offset + 4).getUint32(0);
         if (length > chunkSize ||
             bytes.length - offset < 20 + length ||
-            result.length + length > backupLimit) throw const FormatException();
+            result.length + length > backupLimit) {
+          throw const FormatException();
+        }
         final index = _word(counter++);
         final next = offset + 4 + length;
         final chunk = await _cipher.decrypt(
@@ -105,8 +107,9 @@ class RecoveryArchive {
         );
         offset = next + 16;
         if (length == 0) {
-          if (offset == bytes.length && result.isNotEmpty)
+          if (offset == bytes.length && result.isNotEmpty) {
             return result.takeBytes();
+          }
           throw const FormatException();
         }
         result.add(chunk);

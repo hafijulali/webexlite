@@ -2,12 +2,11 @@ import 'dart:convert';
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:collection/collection.dart';
 
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'core/theme/material_compat.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:hive_ce_flutter/adapters.dart';
 
@@ -31,6 +30,7 @@ import 'core/services/legacy_account_migration.dart';
 import 'core/services/legacy_database_policy.dart';
 import 'core/services/webex_service_session.dart';
 import 'core/services/webex_rest_transport.dart';
+import 'core/services/webex_rest_diagnostics.dart';
 import 'core/services/important_updates_interval.dart';
 import 'core/services/message_notifications.dart';
 import 'core/services/meeting_notifications.dart';
@@ -658,7 +658,7 @@ String? currentRoomType;
 
 TextEditingController searchTextController = TextEditingController();
 TextEditingController apiKeyTextController = TextEditingController();
-bool enableDebug = false;
+bool enableDebug = kDebugMode;
 int currentPageIndex = 0;
 String currentPath = Constants().currentPageRoute;
 bool useMaterial3 = settingsDatabase?.get(
@@ -670,9 +670,10 @@ double fontSize = settingsDatabase?.get(
   defaultValue: 10.0,
 );
 int maxItems = settingsDatabase?.get(
-  Constants().maxItemsSettingsKey,
-  defaultValue: 20,
-);
+      Constants().maxItemsSettingsKey,
+      defaultValue: 20,
+    ) ??
+    20;
 String? accessToken; // This will be populated from the token object
 
 Map<String, WidgetBuilder> routes = <String, WidgetBuilder>{
@@ -1015,6 +1016,8 @@ Future<VerifiedAccount> _verifyAccountCandidate(Token candidate) async {
       token: candidate,
       clientId: dotenv.env['CLIENT_ID'],
       clientSecret: _configuredAccountSecret());
+  api.apiClient.interceptors
+      .add(webexRestDiagnosticInterceptor(operation: 'accountVerification'));
   // No socket, event subscription, global token or cached identity is involved.
   final me = await api.getMe().timeout(const Duration(seconds: 20));
   final id = me['id'];
@@ -1269,8 +1272,9 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
   if (databaseRestoreNeedsRecovery) return null;
   // The coordinator owns account selection, migration and restore authority.
   // Raw legacy-token events must never activate a parallel unbound session.
-  if (accountCoordinator != null)
+  if (accountCoordinator != null) {
     return accountCoordinator!.currentContext?.api;
+  }
   if (!useLegacyDatabases || databaseRestoreInProgress.value) return null;
   return _applyStoredToken(storedToken, services: services);
 }
@@ -1278,8 +1282,9 @@ Future<WebexApis?> applyStoredToken(dynamic storedToken,
 Future<WebexApis?> _applyStoredToken(dynamic storedToken,
     {WebexServiceSession? services}) async {
   if (databaseRestoreNeedsRecovery) return null;
-  if (accountCoordinator != null)
+  if (accountCoordinator != null) {
     return accountCoordinator!.currentContext?.api;
+  }
   token = null;
   accessToken = null;
   if (storedToken != null) {

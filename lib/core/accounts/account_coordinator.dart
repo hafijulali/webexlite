@@ -393,8 +393,9 @@ class AccountCoordinator extends ChangeNotifier {
         await _activate(prepared, await storage.open(prepared.uid));
         continue;
       }
-      if (context.account.credentialRevision == latest.credentialRevision)
+      if (context.account.credentialRevision == latest.credentialRevision) {
         return;
+      }
       final api = await (_connectionStarted
           ? _session!.update(latest.token)
           : _session!.prepare(latest.token!));
@@ -441,8 +442,9 @@ class AccountCoordinator extends ChangeNotifier {
   Future<T> runSnapshot<T>(Future<T> Function() action) => _operation(action);
 
   void _repositoryChanged() {
-    if (_closed || _busy || _pendingCredentialRecovery || _reconcileScheduled)
+    if (_closed || _busy || _pendingCredentialRecovery || _reconcileScheduled) {
       return;
+    }
     final selected = activeUid == null ? null : repository.get(activeUid!);
     notifyListeners();
     if (selected?.uid == _context?.uid &&

@@ -15,8 +15,9 @@ class DatabaseRestoreFence {
         !marker.containsKey('uids') ||
         marker['schemaVersion'] is! int ||
         marker['schemaVersion'] != 1 ||
-        marker['uids'] is! List)
+        marker['uids'] is! List) {
       throw const FormatException('Invalid restore recovery marker.');
+    }
     final uids = marker['uids'] as List;
     final result = <String>{};
     for (final uid in uids) {

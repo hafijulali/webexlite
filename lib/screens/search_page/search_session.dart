@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:collection';
 
 import 'package:dio/dio.dart';
 import 'package:webexlite/core/services/webex_rest_transport.dart';
+import 'package:webexlite/init.dart' show logger;
 
 import 'package:hive_ce/hive.dart';
 import 'package:webexapis/routes/search/model.dart';
@@ -44,6 +46,20 @@ class SearchSession {
   final _roomPage = _Page('/rooms');
   final _peoplePage = _Page('/people');
   final _errors = <String>{};
+  final _loggedFailures = <String>{};
+
+  void _logFailure(String step, String source, Object error) {
+    final transport = error is DioException
+        ? ' transport=${error.type.name} status=${error.response?.statusCode ?? 'none'}'
+        : '';
+    final diagnostic =
+        'Search failed step=$step source=$source errorType=${error.runtimeType}$transport';
+    if (_loggedFailures.add(diagnostic)) {
+      unawaited(
+          logger?.warn(diagnostic, source: 'search').catchError((Object _) {}));
+    }
+  }
+
   final _cancel = CancelToken();
   void cancel() => _cancel.cancel();
   WebexSearchReader? get _reader =>
@@ -70,7 +86,8 @@ class SearchSession {
         }
         if (_results.length >= 100) break;
       }
-    } catch (_) {
+    } catch (error) {
+      if (isCurrent()) _logFailure('cacheRead', 'messages', error);
       // Unavailable local history must not prevent a normal Webex search.
     }
     if (isCurrent()) publish();
@@ -82,14 +99,15 @@ class SearchSession {
     Stream<dynamic>? searches,
     required void Function() publish,
   }) async {
-    Future<void> consume(
-        Stream<dynamic> values, void Function(dynamic) addValue) async {
+    Future<void> consume(String source, Stream<dynamic> values,
+        void Function(dynamic) addValue) async {
       try {
         await for (final value in values) {
           if (!isCurrent()) return;
           addValue(value);
         }
-      } catch (_) {
+      } catch (error) {
+        if (isCurrent()) _logFailure('cacheRead', source, error);
         // A retained cache can be unavailable while remote search still works.
       }
       if (isCurrent()) publish();
@@ -97,7 +115,7 @@ class SearchSession {
 
     await Future.wait([
       if (rooms != null)
-        consume(rooms, (value) {
+        consume('rooms', rooms, (value) {
           for (final row in _rows(value)) {
             if (!isCurrent()) return;
             _rememberRoom(row);
@@ -105,13 +123,13 @@ class SearchSession {
           }
         }),
       if (people != null)
-        consume(people, (value) {
+        consume('people', people, (value) {
           for (final row in _rows(value)) {
             _add('person', row, keepExisting: true);
           }
         }),
       if (searches != null)
-        consume(searches, (value) {
+        consume('searches', searches, (value) {
           if (value is List) _addSavedSearch(value, keepExisting: true);
         }),
     ]);
@@ -298,8 +316,11 @@ class SearchSession {
       page.next = response.next;
       page.done = response.next == null;
       _errors.remove(errorKey);
-    } catch (_) {
-      if (!isCurrent()) return;
+    } catch (error) {
+      if (!isCurrent() ||
+          (error is DioException && CancelToken.isCancel(error))) return;
+      _logFailure(page.next == null ? 'firstPage' : 'nextPage',
+          page.path.substring(1), error);
       _errors.add(errorKey);
       // Keep the raw cursor on failure for a user-requested retry.
     } finally {

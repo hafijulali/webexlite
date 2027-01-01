@@ -8,7 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:webexlite/core/services/legacy_database_policy.dart';
 import 'package:webexlite/main.dart' as root;
 import 'package:webexlite/screens/login_page/login_controller.dart';
@@ -401,8 +401,9 @@ void main() {
     messenger.setMockMethodCallHandler(alerts, (call) async {
       calls.add(call);
       if (call.method == 'activate') return 'test-scope';
-      if (call.method == 'schedule' && !scheduled.isCompleted)
+      if (call.method == 'schedule' && !scheduled.isCompleted) {
         scheduled.complete();
+      }
       return true;
     });
     addTearDown(() {
@@ -731,8 +732,9 @@ void main() {
     await app.initializeAccountServices(
         storage: storage,
         verifyCandidate: (value) async {
-          if (value.accessToken == saved.accessToken)
+          if (value.accessToken == saved.accessToken) {
             throw StateError('offline');
+          }
           entered.complete();
           return result.future;
         },
@@ -790,8 +792,9 @@ void main() {
     await app.initializeAccountServices(
         storage: storage,
         verifyCandidate: (value) async {
-          if (value.accessToken == saved.accessToken)
+          if (value.accessToken == saved.accessToken) {
             throw StateError('offline');
+          }
           entered.complete();
           return result.future;
         },

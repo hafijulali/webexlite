@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/legacy_database_policy.dart';
@@ -14,7 +14,7 @@ import 'package:webexlite/core/services/recovery_archive.dart';
 import 'package:webexlite/core/services/recovery_profiles.dart';
 import 'package:webexlite/core/services/startup_failure.dart';
 import 'package:webexlite/main.dart';
-import 'package:webexlite/screens/recovery_data_page.dart';
+import 'package:webexlite/screens/recovery_page/recovery_data_page.dart';
 
 Map<String, Map<dynamic, dynamic>> legacy(String marker) => {
       for (final name in DatabaseBackupV2.legacyNames)

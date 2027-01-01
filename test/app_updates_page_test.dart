@@ -1,7 +1,7 @@
 import 'package:webexlite/init.dart' as app;
 import 'package:webexlite/screens/settings_page/settings_page.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/app_update_contract.dart';
 import 'package:webexlite/core/services/app_update_controller.dart';

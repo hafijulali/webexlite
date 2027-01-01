@@ -84,7 +84,9 @@ class DatabaseCapacityFailure extends FormatException {
         sizes.any((size) => size == null || size < -1 || size > (1 << 40)) ||
         sizes[0]! < 0 ||
         sizes[1]! < 0 ||
-        sizes[5]! <= 0) return null;
+        sizes[5]! <= 0) {
+      return null;
+    }
     int? optional(int i) => sizes[i] == -1 ? null : sizes[i];
     final failure = DatabaseCapacityFailure(parts[0], reason.first,
         active: sizes[0]!,

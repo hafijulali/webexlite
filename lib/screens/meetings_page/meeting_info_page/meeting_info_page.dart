@@ -2,7 +2,7 @@ import 'dart:async';
 
 import '../../../core/services/history_snapshot_pages.dart';
 import '../../../core/services/meeting_notifications.dart';
-import 'package:flutter/material.dart';
+import '../../../core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 import 'package:packer/utils/date_time_utils.dart';
 import 'package:packer/widgets/app_bar.dart';

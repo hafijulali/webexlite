@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
 class AiPage extends StatelessWidget {
   const AiPage({super.key, required this.wide});

@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show getCrc32;
-import 'package:flutter/material.dart' show ExpansionTile, Size;
+import 'package:webexlite/core/theme/material_compat.dart' show ExpansionTile, Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive_ce.dart';
 import 'package:webexlite/core/services/settings_issue.dart';

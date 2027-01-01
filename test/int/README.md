@@ -5,11 +5,11 @@ Run from the checkout root with Flutter, Node 22+, npm, Python 3.9+, a local Chr
 Read-only commands:
 
 ```sh
-bash tests/int/run-live-search.sh
-WEBEX_LIVE_SEARCH=1 bash tests/int/run-live-search.sh
-WEBEX_LIVE_READ=1 bash tests/int/run-live-search.sh
-WEBEX_LIVE_SEARCH=1 WEBEX_LIVE_READ=1 bash tests/int/run-live-search.sh
-(cd tests/int && python3 -B -m unittest -v test_disposable_message)
+bash test/int/run-live-search.sh
+WEBEX_LIVE_SEARCH=1 bash test/int/run-live-search.sh
+WEBEX_LIVE_READ=1 bash test/int/run-live-search.sh
+WEBEX_LIVE_SEARCH=1 WEBEX_LIVE_READ=1 bash test/int/run-live-search.sh
+(cd test/int && python3 -B -m unittest -v test_disposable_message)
 ```
 
 The first command skips without building or accessing Webex. If the Webex Auth skill is outside the usual sibling dots checkout, set WEBEX_AUTH_SKILL_DIR to the directory containing scripts/webex.py. Use the skill's auth status command locally to check that saved access is valid. The proxy reads the saved access token through the skill's token store and never refreshes or changes it.
@@ -19,7 +19,7 @@ The first command skips without building or accessing Webex. If the Webex Auth s
 Run only with a separate disposable user’s existing 0600 Webex Auth file store in its own home directory, an explicit expected person ID, and an explicit disposable room ID. The room must be a locked group space named **WebexLite disposable integration**, with the verified test user as its sole member. The owner’s default Keychain is excluded from this mode. Set these inputs in the test environment, then run:
 
 ```sh
-WEBEX_LIVE_MUTATIONS=1 bash tests/int/run-live-search.sh
+WEBEX_LIVE_MUTATIONS=1 bash test/int/run-live-search.sh
 ```
 
 Required inputs are WEBEX_DISPOSABLE_AUTH_HOME (root containing .config/webex-skills/tokens.json), WEBEX_DISPOSABLE_PERSON_ID, and WEBEX_DISPOSABLE_ROOM_ID. The proxy verifies the saved identity, room title/type/lock and complete membership before it opens the browser and rechecks before accepting exactly one generated text marker. The real composer sends it. The real SDK deletes it through a test control that only accepts the server-confirmed ID from that run. The Node cleanup path can delete only that confirmed ID; a truncated create reply or forcibly terminated runner can leave the test message in the disposable space. The normal conversation delete menu and its resulting list state are covered separately by Flutter fixtures where available.
@@ -33,10 +33,10 @@ The proxy injects localhost CORS headers and exposes Link. A pass proves Webex r
 ## Fixture-driven live checks
 
 ```sh
-WEBEX_LIVE_FIXTURES=1 bash tests/int/run-live-search.sh
-WEBEX_LIVE_FIXTURES=1 WEBEX_LIVE_FIXTURE_CASES=room-details,history bash tests/int/run-live-search.sh
-WEBEX_LIVE_UPDATES=1 bash tests/int/run-live-search.sh
-(cd tests/int && python3 -B -m unittest -v test_fixture_scope test_disposable_message)
+WEBEX_LIVE_FIXTURES=1 bash test/int/run-live-search.sh
+WEBEX_LIVE_FIXTURES=1 WEBEX_LIVE_FIXTURE_CASES=room-details,history bash test/int/run-live-search.sh
+WEBEX_LIVE_UPDATES=1 bash test/int/run-live-search.sh
+(cd test/int && python3 -B -m unittest -v test_fixture_scope test_disposable_message)
 ```
 
 Provide fixture values through the test process environment from outside this checkout. Use the `WEBEX_FIXTURE_` prefix for the input names in the matrix. For per-case overrides, insert the uppercase case name with underscores, for example `WEBEX_FIXTURE_ROOM_DETAILS_ROOM_ID`. The optional case list is comma-separated. Use dedicated read fixtures and harmless, distinctive, plain-text markers. A case with a missing input skips before it starts Webex or the browser. The signed-in Profile case uses only `/people/me` and requires no fixture identifier.
@@ -100,7 +100,7 @@ flutter test --no-pub --reporter expanded test/{global_search_test,rooms_paginat
 ## Verification on next at cb64025 (0.2.16+2057)
 
 ```sh
-WEBEX_LIVE_SEARCH=1 WEBEX_LIVE_READ=1 WEBEX_LIVE_FIXTURES=1 WEBEX_LIVE_UPDATES=1 bash tests/int/run-live-search.sh
+WEBEX_LIVE_SEARCH=1 WEBEX_LIVE_READ=1 WEBEX_LIVE_FIXTURES=1 WEBEX_LIVE_UPDATES=1 bash test/int/run-live-search.sh
 ```
 
 The run finished with **3 passed, 1 failed, and 18 skipped**. Inbox refresh, two Meetings pages, and the signed-in Profile passed. Search reached live Webex and reproduced the failure on the second Load more. The first Load more settled with zero results after HTTP 200 from Rooms, People, and two Messages requests. The second showed Try again after HTTP 200 from the next Rooms page and two Messages requests. The earlier authenticated diagnosis traced this to generated message-page deserialization. Teams, Calls and public update metadata each returned HTTP 403 and displayed their failure states. The remaining cases skipped before making live requests because the fixture or mode was absent.

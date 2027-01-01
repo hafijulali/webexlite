@@ -1,6 +1,6 @@
 import 'package:packer/logging/file_logger.dart';
 import 'log_viewer_page.dart';
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:packer/widgets/snack_bar.dart';
 
 import '../../../init.dart';

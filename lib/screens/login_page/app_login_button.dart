@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 
 import '../../core/services/app_login_secret.dart';
 import 'login_controller.dart';

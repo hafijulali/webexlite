@@ -79,12 +79,22 @@ class StorageOwnershipFailure extends StateError {
   final String? sourceType;
 }
 
+enum CredentialVaultReason {
+  missingExistingKey,
+  invalidGeneratedKey,
+  writeVerificationFailed,
+  invalidStoredKey,
+  operationTimedOut,
+}
+
 class CredentialVaultFailure extends StateError {
-  CredentialVaultFailure({this.sourceType})
+  CredentialVaultFailure({this.sourceType, this.reason, this.osStatus})
       : super('The account credential vault is unavailable. '
             'No account database was replaced.');
 
   final String? sourceType;
+  final CredentialVaultReason? reason;
+  final int? osStatus;
 }
 
 /// Safe diagnostic metadata, never exception messages, paths or credentials.
@@ -93,6 +103,8 @@ class StartupFailure implements Exception {
       {this.retrySafe = false,
       this.settingsIssue,
       this.capacityIssue,
+      this.vaultReason,
+      this.vaultOSStatus,
       this.breadcrumbs = const [],
       this.observedSettingsBytes});
 
@@ -101,6 +113,8 @@ class StartupFailure implements Exception {
   final String errorType;
   final SettingsIssue? settingsIssue;
   final DatabaseCapacityFailure? capacityIssue;
+  final CredentialVaultReason? vaultReason;
+  final int? vaultOSStatus;
   final List<StartupBreadcrumb> breadcrumbs;
   final int? observedSettingsBytes;
 
@@ -159,7 +173,9 @@ class StartupFailure implements Exception {
         phase, kind, sourceType ?? error.runtimeType.toString(),
         retrySafe: retrySafe,
         settingsIssue: error is SettingsIssue ? error : null,
-        capacityIssue: error is DatabaseCapacityFailure ? error : null);
+        capacityIssue: error is DatabaseCapacityFailure ? error : null,
+        vaultReason: error is CredentialVaultFailure ? error.reason : null,
+        vaultOSStatus: error is CredentialVaultFailure ? error.osStatus : null);
   }
 
   // The caller must own the failed operation and exhaust its fallback before
@@ -185,6 +201,8 @@ class StartupFailure implements Exception {
   String get diagnostic =>
       'startup phase=${phase.name} kind=${kind.name} errorType=$errorType'
       '${settingsIssue == null ? "" : "\n${settingsIssue!.detail}"}'
+      '${vaultReason == null ? "" : " vaultReason=${vaultReason!.name}"}'
+      '${vaultOSStatus == null ? "" : " osStatus=$vaultOSStatus"}'
       '${capacityIssue == null ? "" : "\n${capacityIssue!.diagnostic}"}';
 
   static const _safeTypes = {
@@ -212,12 +230,17 @@ class StartupFailure implements Exception {
   String get displayDiagnostic =>
       'startup phase=${phase.name} kind=${kind.name} errorType=$_safeErrorType'
       '${settingsIssue == null ? "" : "\n${settingsIssue!.detail}"}'
+      '${vaultReason == null ? "" : " vaultReason=${vaultReason!.name}"}'
+      '${vaultOSStatus == null ? "" : " osStatus=$vaultOSStatus"}'
       '${capacityIssue == null ? "" : "\n${capacityIssue!.diagnostic}"}';
 
   StartupFailure withObservedBreadcrumbs() =>
       StartupFailure._(phase, kind, errorType,
           retrySafe: retrySafe,
           settingsIssue: settingsIssue,
+          capacityIssue: capacityIssue,
+          vaultReason: vaultReason,
+          vaultOSStatus: vaultOSStatus,
           breadcrumbs: StartupBreadcrumbs.snapshot(),
           observedSettingsBytes: StartupBreadcrumbs._settingsBytes);
 

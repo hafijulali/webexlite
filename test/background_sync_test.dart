@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -714,8 +714,11 @@ class _FavoriteBox extends Fake implements Box<dynamic> {
 }
 
 class _FavoriteApi extends _Api implements WebexSearchReader {
+  Token? _favoriteToken;
   @override
-  Token? token;
+  Token? get token => _favoriteToken;
+  @override
+  set token(Token? value) => _favoriteToken = value;
   final favorites = <String>[];
   Completer<WebexSearchPage>? hold;
   bool offline = false;

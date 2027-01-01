@@ -209,7 +209,9 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
             if (!_active ||
                 emit.isDone ||
                 generation != _generation ||
-                !wantsLoad()) return;
+                !wantsLoad()) {
+              return;
+            }
             final currentQuery = _snapshotQueryDay == queryDay;
             final stale = !currentQuery ||
                 _cacheNeedsRepair ||
@@ -514,10 +516,11 @@ class MeetingsBloc extends Bloc<MeetingsEvent, MeetingsState> {
           isLoadingMore: false,
           refreshError: current.refreshError));
     } catch (_) {
-      if (active())
+      if (active()) {
         emit(current.copyWith(
             paginationError: 'Could not read more saved meetings.',
             refreshError: current.refreshError));
+      }
     }
   }
 

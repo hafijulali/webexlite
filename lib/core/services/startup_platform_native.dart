@@ -3,19 +3,24 @@ import 'dart:ui' show AppExitResponse, AppExitType;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'account_platform_native.dart';
 import 'startup_platform_contract.dart';
 
 StartupPlatformActions createStartupPlatformActions() =>
     NativeStartupPlatformActions(defaultTargetPlatform);
 
 class NativeStartupPlatformActions implements StartupPlatformActions {
-  NativeStartupPlatformActions(this.platform);
+  NativeStartupPlatformActions(
+    this.platform, {
+    this.resetStorage = resetNativeStorage,
+  });
 
   final TargetPlatform platform;
+  final Future<void> Function() resetStorage;
   static const _channel = MethodChannel('webexlite/startup');
 
   @override
-  bool get supportsLocalReset => platform == TargetPlatform.android;
+  bool get supportsLocalReset => true;
 
   @override
   bool get canExit => const {
@@ -55,8 +60,10 @@ class NativeStartupPlatformActions implements StartupPlatformActions {
 
   @override
   Future<void> resetLocalData() async {
-    if (!supportsLocalReset) {
-      throw UnsupportedError('Local reset is only available on Android.');
+    if (platform != TargetPlatform.android) {
+      await resetStorage();
+      if (canExit) await exitOrRestart();
+      return;
     }
     final accepted = await _channel.invokeMethod<bool>('resetLocalData');
     if (accepted != true) {

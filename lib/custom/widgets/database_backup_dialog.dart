@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/services/database_backup_app.dart';
@@ -188,11 +188,12 @@ class _DatabaseBackupDialogState extends State<DatabaseBackupDialog> {
                 : 'Could not read the selected file. Try selecting it again.');
       }
     } finally {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _busy = false;
           _confirming = false;
         });
+      }
     }
   }
 

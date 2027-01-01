@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/services/chat_notification_preferences.dart';

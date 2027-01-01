@@ -261,8 +261,9 @@ _JournalScan _scanJournal(String source,
       }
       final checksum = input.readSync(4);
       if (checksum.length != 4) invalid(SettingsReason.truncatedFrame);
-      if (verifyChecksum && _uint32(checksum) != crc)
+      if (verifyChecksum && _uint32(checksum) != crc) {
         invalid(SettingsReason.checksum);
+      }
       if (payloadBytes == 0) {
         latest.remove(key);
       } else {

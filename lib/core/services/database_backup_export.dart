@@ -76,11 +76,15 @@ class DatabaseBackupV2 {
         manifest['accounts'] is! Map ||
         manifest['quarantine'] is! List ||
         !boxes.containsKey('accounts') ||
-        !boxes.containsKey('settings')) _invalid();
+        !boxes.containsKey('settings')) {
+      _invalid();
+    }
     final catalog = boxes['accounts']!;
     final declared = manifest['accounts'] as Map;
     if (declared.length != catalog.length ||
-        !catalog.keys.every(declared.containsKey)) _invalid();
+        !catalog.keys.every(declared.containsKey)) {
+      _invalid();
+    }
     final expected = <String>{'settings', 'accounts'};
     final identities = <(String, String)>{};
     for (final entry in catalog.entries) {
@@ -101,20 +105,27 @@ class DatabaseBackupV2 {
         if (row.containsKey('notificationEpoch')) 'notificationEpoch',
         if (row.containsKey('requiresAppLoginSecret')) 'requiresAppLoginSecret',
         'authState'
-      })) _invalid();
+      })) {
+        _invalid();
+      }
       final record = AccountRecord.fromMap(row);
       if (record.uid != uid ||
-          !identities.add((record.webexEnvironment, record.userId))) _invalid();
+          !identities.add((record.webexEnvironment, record.userId))) {
+        _invalid();
+      }
       final token = row['token'];
       if (token != null &&
           (token is! Map ||
-              !_keys(token, {'accessToken', 'refreshToken', 'expiresIn'})))
+              !_keys(token, {'accessToken', 'refreshToken', 'expiresIn'}))) {
         _invalid();
+      }
       final names = declared[uid];
       final oldNames = AccountStorage.logicalNames.difference({'drafts'});
       if (names is! Map ||
           (!_keys(names, AccountStorage.logicalNames) &&
-              !(allowLegacyDrafts && _keys(names, oldNames)))) _invalid();
+              !(allowLegacyDrafts && _keys(names, oldNames)))) {
+        _invalid();
+      }
       for (final logical in names.keys.cast<String>()) {
         final name = AccountStorage.namespace(uid, logical);
         if (names[logical] != name || !expected.add(name)) _invalid();
@@ -123,17 +134,22 @@ class DatabaseBackupV2 {
     final quarantine = manifest['quarantine'] as List;
     if (quarantine.length != legacyNames.length ||
         quarantine.toSet().length != quarantine.length ||
-        !quarantine.every(legacyNames.contains)) _invalid();
+        !quarantine.every(legacyNames.contains)) {
+      _invalid();
+    }
     for (final logical in quarantine) {
       expected.add('quarantine_$logical');
     }
-    if (boxes.length != expected.length || !boxes.keys.every(expected.contains))
+    if (boxes.length != expected.length || !boxes.keys.every(expected.contains)) {
       _invalid();
+    }
     final settings = boxes['settings']!;
     if (settings.keys.any((key) =>
         key != 'accountState' &&
         key != restoreIntentKey &&
-        !devicePreferenceKeys.contains(key))) _invalid();
+        !devicePreferenceKeys.contains(key))) {
+      _invalid();
+    }
     final rawState = settings['accountState'];
     if (rawState is! Map ||
         !_keys(rawState, {
@@ -141,7 +157,9 @@ class DatabaseBackupV2 {
           'activeUid',
           'selectionRevision',
           'catalogRevision'
-        })) _invalid();
+        })) {
+      _invalid();
+    }
     final state = AccountState.fromMap(rawState);
     final intent = settings[restoreIntentKey];
     if (intent != null &&
@@ -149,12 +167,16 @@ class DatabaseBackupV2 {
             !_keys(intent, {'schemaVersion', 'preferredUid'}) ||
             intent['schemaVersion'] != 1 ||
             (intent['preferredUid'] != null &&
-                !catalog.containsKey(intent['preferredUid'])))) _invalid();
+                !catalog.containsKey(intent['preferredUid'])))) {
+      _invalid();
+    }
     if (state.activeUid != null) {
       final selected = catalog[state.activeUid];
       if (selected is! Map ||
           AccountRecord.fromMap(selected).authState !=
-              AccountAuthState.signedIn) _invalid();
+              AccountAuthState.signedIn) {
+        _invalid();
+      }
     }
     final quarantinedSettings = boxes['quarantine_settings']!;
     if (quarantinedSettings.keys.any((key) =>
@@ -166,7 +188,9 @@ class DatabaseBackupV2 {
             !(allowLegacyUpdatePreferences &&
                 legacyQuarantinedUpdatePreferenceKeys.contains(key) &&
                 quarantinedSettings[key] is bool &&
-                !settings.containsKey(key))))) _invalid();
+                !settings.containsKey(key))))) {
+      _invalid();
+    }
   }
 }
 

@@ -210,7 +210,9 @@ class LocalUnread extends ChangeNotifier {
     if (snapshots == null ||
         settings == null ||
         !_active ||
-        !room.unread.values.any((target) => !target.hasPayload)) return;
+        !room.unread.values.any((target) => !target.hasPayload)) {
+      return;
+    }
     final running = _detailReads[roomId];
     if (running != null) {
       await running;
@@ -766,9 +768,13 @@ class LocalUnread extends ChangeNotifier {
       final key = _metadataKey(roomId);
       final exact = before.toExactJson();
       if (const DeepCollectionEquality()
-          .equals(_savedHeader(roomId)?['exact'], exact)) return false;
+          .equals(_savedHeader(roomId)?['exact'], exact)) {
+        return false;
+      }
       if (await snapshots.updateExact(settings, key, exact,
-          isCurrent: () => _active)) return true;
+          isCurrent: () => _active)) {
+        return true;
+      }
       if (!_active) return false;
       await _readDetails(roomId, before);
       if (!_active) return false;
@@ -908,7 +914,9 @@ class _RoomRead {
     if (versions != null &&
         (value['targets'] is! Map ||
             versions.length != (value['targets'] as Map).length ||
-            value['seen'] is! Map)) return null;
+            value['seen'] is! Map)) {
+      return null;
+    }
     return _RoomRead(
         activity: value['activity'] as String?,
         // Legacy max-read state has no exact targets. Re-scan its unread gap

@@ -145,8 +145,9 @@ class LegacyAccountMigration {
       account = await repository.upsertVerified(verified, canWrite: canPublish);
     } else {
       final uid = const Uuid().v4();
-      if (repository.get(uid) != null)
+      if (repository.get(uid) != null) {
         throw StateError('Account UID collision');
+      }
       if (savedPerson is Map &&
           savedPerson['id'] == verified.userId &&
           verified.webexEnvironment == 'public') {
@@ -175,8 +176,9 @@ class LegacyAccountMigration {
           if (source == null || !source.isOpen) continue;
           final values = await history.read(source);
           checkOwner();
-          if (entry.value.isNotEmpty)
+          if (entry.value.isNotEmpty) {
             throw StateError('Account store collision');
+          }
           await HistorySnapshotBudget.putAll(entry.value, values);
           await entry.value.flush();
           checkOwner();

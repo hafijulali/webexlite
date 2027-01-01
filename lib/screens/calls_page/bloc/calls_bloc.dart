@@ -151,7 +151,9 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
             if (!_active ||
                 emit.isDone ||
                 generation != _generation ||
-                !wantsLoad()) return;
+                !wantsLoad()) {
+              return;
+            }
             final stale = !cacheStrategy.isFresh(_fetchedAt,
                 now: DateTime.now(), settings: _settings);
             if (previous != null && !stale && !event.forceRefresh) {
@@ -245,7 +247,9 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
           _loading ||
           current is! CallsLoaded ||
           current.isLoadingMore ||
-          !_hasSavedPage) return;
+          !_hasSavedPage) {
+        return;
+      }
       final generation = _generation;
       emit(current.copyWith(
           isLoadingMore: true,
@@ -261,8 +265,9 @@ class CallsBloc extends Bloc<CallsEvent, CallsState> {
           emit(current);
           return;
         }
-        if (page == null)
+        if (page == null) {
           throw const FormatException('Missing saved call page.');
+        }
         final calls = _parseCalls(page, skipMalformed: true);
         if (rawTail.isNotEmpty) {
           _rawTail = rawTail.skip(HistorySnapshotPages.pageSize);

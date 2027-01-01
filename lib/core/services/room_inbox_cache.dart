@@ -60,7 +60,9 @@ class RoomInboxCache {
     final cursor = raw['cursor'];
     if (rows is! List ||
         rows.length > _limit ||
-        (cursor != null && cursor is! String)) return null;
+        (cursor != null && cursor is! String)) {
+      return null;
+    }
     final order = <InboxRoomReference>[];
     final seen = <String>{};
     for (final row in rows) {
@@ -69,7 +71,9 @@ class RoomInboxCache {
           row[0] is! String ||
           row[2] is! bool ||
           (row[1] != null && row[1] is! String) ||
-          !seen.add(row[0] as String)) return null;
+          !seen.add(row[0] as String)) {
+        return null;
+      }
       order.add(InboxRoomReference(row[0] as String, row[1] as String?,
           indexed: useSummaries && (row[2] as bool)));
     }

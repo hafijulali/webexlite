@@ -7,7 +7,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter/rendering.dart'
     show SelectedContent, SelectionStatus, ViewportOffset;
 import 'package:packer/logging/file_logger.dart';
@@ -187,8 +187,9 @@ class _SelectableLogViewState extends State<SelectableLogView> {
   }
 
   Future<void> _loadPreviousLogs() async {
-    if (!_initialLogsLoaded || _isLoadingMore || !_hasMoreLogs || kIsWeb)
+    if (!_initialLogsLoaded || _isLoadingMore || !_hasMoreLogs || kIsWeb) {
       return;
+    }
 
     setState(() {
       _isLoadingMore = true;

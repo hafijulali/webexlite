@@ -2,7 +2,7 @@ import '../../custom/widgets/workspace_list.dart';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:webexapis/apis/messaging/webex_messaging_generated.dart'
     show Team;
 

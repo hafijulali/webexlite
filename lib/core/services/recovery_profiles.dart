@@ -57,8 +57,9 @@ Future<bool> protectedCatalogExists(String root) async {
     }
     if (entry is Directory &&
         _profileName.hasMatch(path.basename(entry.path)) &&
-        await File(path.join(entry.path, 'accounts.hive')).exists())
+        await File(path.join(entry.path, 'accounts.hive')).exists()) {
       return true;
+    }
   }
   return false;
 }

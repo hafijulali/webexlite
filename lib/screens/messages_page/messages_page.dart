@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:cryptography/dart.dart' show DartSha256;
-import 'package:flutter/material.dart';
+import '../../core/theme/material_compat.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -199,8 +199,9 @@ class _MessagesPageState extends State<MessagesPage>
   }
 
   void _scheduleRead() {
-    if (!mounted || !_identityKnown || _readScheduled || _unread == null)
+    if (!mounted || !_identityKnown || _readScheduled || _unread == null) {
       return;
+    }
     _readScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _readScheduled = false;
@@ -440,7 +441,9 @@ class _MessagesPageState extends State<MessagesPage>
     try {
       if (!mounted ||
           databaseRestoreInProgress.value ||
-          generation != currentAccountGeneration) return;
+          generation != currentAccountGeneration) {
+        return;
+      }
       await box?.put(key, enabled);
     } catch (_) {
       // An unavailable settings store must not prevent reading this chat.

@@ -1,12 +1,13 @@
-import 'package:flutter/material.dart';
-import '../core/services/settings_issue.dart';
-import '../core/services/startup_failure.dart';
+import '../../core/theme/material_compat.dart';
+import '../../core/services/settings_issue.dart';
+import '../../core/services/startup_failure.dart';
 import 'recovery_data_platform_stub.dart'
     if (dart.library.io) 'recovery_data_platform_native.dart'
     show measureAndroidAppFiles, withAndroidRecoveryMaintenance;
+import 'recovery_confirmation.dart';
 import 'recovery_log.dart';
-import '../core/services/settings_journal_recovery_stub.dart'
-    if (dart.library.io) '../core/services/settings_journal_recovery.dart';
+import '../../core/services/settings_journal_recovery_stub.dart'
+    if (dart.library.io) '../../core/services/settings_journal_recovery.dart';
 
 /// No normal app bootstrap, credentials, adapters, or network services.
 class SettingsRepairPage extends StatefulWidget {
@@ -16,6 +17,22 @@ class SettingsRepairPage extends StatefulWidget {
       required this.startupFailure,
       required this.recoveryLog,
       this.usePlatformMaintenance = false});
+
+  static Future<void> open(
+    BuildContext context, {
+    required Future<String> Function() findDirectory,
+    required StartupFailure startupFailure,
+    required RecoveryLog recoveryLog,
+    required bool usePlatformMaintenance,
+  }) =>
+      Navigator.of(context).push<void>(MaterialPageRoute<void>(
+        builder: (_) => SettingsRepairPage(
+          findDirectory: findDirectory,
+          startupFailure: startupFailure,
+          recoveryLog: recoveryLog,
+          usePlatformMaintenance: usePlatformMaintenance,
+        ),
+      ));
 
   final Future<String> Function() findDirectory;
   final StartupFailure startupFailure;
@@ -110,22 +127,12 @@ class _SettingsRepairPageState extends State<SettingsRepairPage> {
 
   Future<void> _confirm(
       SettingsRepairPlan plan, String action, String effect) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('$action?'),
-        content: Text(effect),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(action)),
-        ],
-      ),
+    final confirmed = await confirmRecoveryAction(
+      context,
+      action: action,
+      effect: effect,
     );
-    if (confirmed == true && mounted) await _run(confirmed: plan);
+    if (confirmed && mounted) await _run(confirmed: plan);
   }
 
   @override

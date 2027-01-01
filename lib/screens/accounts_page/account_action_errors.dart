@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:packer/widgets/scaffold_key.dart';
 import 'package:webexlite/init.dart' as app;
 

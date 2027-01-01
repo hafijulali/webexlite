@@ -28,7 +28,9 @@ class MessageHistoryPages {
     final before = value['before'];
     final requestedBefore = value['requestedBefore'];
     if ((before != null && before is! String) ||
-        (requestedBefore != null && requestedBefore is! String)) return null;
+        (requestedBefore != null && requestedBefore is! String)) {
+      return null;
+    }
     return MessageHistoryPage(
       rows: rows,
       next: next,

@@ -1,5 +1,5 @@
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/chat_notification_preferences.dart';
 import 'package:webexlite/core/services/meeting_notifications.dart';

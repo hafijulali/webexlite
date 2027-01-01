@@ -131,8 +131,9 @@ class DatabaseBackupImporter {
       }
       if (v2) {
         final manifest = envelope['manifest'];
-        if (manifest is! Map)
+        if (manifest is! Map) {
           throw const FormatException('Missing namespace manifest.');
+        }
         DatabaseBackupV2.validate(result, manifest,
             allowLegacyDrafts: true, allowLegacyUpdatePreferences: true);
         // Promote only validated, unambiguous portable flags from old V2 ZIPs.

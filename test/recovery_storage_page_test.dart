@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:webexlite/core/theme/material_compat.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webexlite/core/services/android_storage_budget.dart';
 import 'package:webexlite/core/services/startup_failure.dart';

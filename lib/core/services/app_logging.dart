@@ -102,6 +102,13 @@ void logAppDebug(AppDebugEvent event, AppDebugOutcome outcome,
       .catchError((Object _) {}));
 }
 
+void logWebexRestSummary(String diagnostic) {
+  final logger = _appLogger;
+  if (logger == null || !appDebugLoggingEnabled) return;
+  unawaited(
+      logger.debug(diagnostic, source: 'WebexREST').catchError((Object _) {}));
+}
+
 // Packer's native writer appends. Bound only the additional response records.
 const _responseLineBytes = 2048;
 const _responseFileBytes = 2 * 1024 * 1024;
