@@ -20,6 +20,19 @@ Redact any real messages, account details, notifications, business data,
 endpoints, device identifiers, or credentials before saving PNGs under
 `meta/screenshot/`. Check the finished PNG before adding it to the catalog.
 
+## Generated source and CI
+
+- Commit reproducible generated source and portable build inputs alongside the
+  changes that generate them. This includes generated Dart code and platform
+  plugin registrants when they change. CI should use the checked-in files and
+  should only regenerate them in a dedicated freshness check if needed.
+- Keep machine-specific Flutter and Xcode intermediates out of commits. Files
+  under `Flutter/ephemeral/` that reference an SDK path, package cache, checkout
+  path, local environment, or build output are created by Flutter on the build
+  machine. CI still resolves dependencies and runs the Flutter build.
+- Review generated diffs for credentials, local paths, and unrelated churn
+  before staging.
+
 ## Version bumps for requested commits
 
 - When the user requests a commit in this app repository, include an app-version
