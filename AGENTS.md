@@ -33,6 +33,14 @@ endpoints, device identifiers, or credentials before saving PNGs under
 - Review generated diffs for credentials, local paths, and unrelated churn
   before staging.
 
+## Commit subjects
+
+- Use `TYPE : Summary`, with one space on either side of the colon.
+- Use an existing prefix: `ADD`, `CHORE`, `DOC`, `FIX`, `INI`, `REF`, `REL`,
+  or `REM`. For example, `FIX : Correct macOS sign-in routing`.
+- The versioned `.github/hooks/commit-msg` hook validates new commit subjects.
+  Run `make init` from the checkout root to activate the versioned hooks.
+
 ## Version bumps for requested commits
 
 - When the user requests a commit in this app repository, include an app-version

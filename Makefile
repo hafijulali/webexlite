@@ -1,7 +1,7 @@
 # Makefile for Flutter projects
 
 .PHONY: all clean install run test format analyze build apk web logs restart killall b64 \
-	help hook fix test-coverage deps \
+	help init hook fix test-coverage deps \
 	create-platform remove-platform \
 	create-android create-ios create-linux create-macos create-web create-windows \
 	remove-android remove-ios remove-linux remove-macos remove-web remove-windows \
@@ -59,9 +59,12 @@ help: ## Show this help message
 	@echo "Targets:"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
+init: hook ## Initialize the checkout's versioned Git hooks
+
 hook: ## Enable the repository's Git hooks
 	@set -e; \
-		test -x .github/hooks/pre-push && test -x .github/hooks/pre-push.sh || { \
+		test -x .github/hooks/pre-push && test -x .github/hooks/pre-push.sh && \
+		test -x .github/hooks/commit-msg || { \
 			echo "Run make hook from the WebexLite repository root with executable hook scripts." >&2; exit 1; \
 		}; \
 		active_hooks=$$(git rev-parse --path-format=absolute --git-path hooks); \

@@ -1,0 +1,8 @@
+#!/bin/sh
+subject=$(git stripspace --strip-comments < "$1" | head -n 1)
+if printf '%s\n' "$subject" |
+    LC_ALL=C grep -Eq '^(ADD|CHORE|DOC|FIX|INI|REF|REL|REM) : [^[:space:]]'; then
+    exit 0
+fi
+printf '%s\n' 'Commit subject must use TYPE : Summary (example: FIX : Correct sign-in).' >&2
+exit 1
