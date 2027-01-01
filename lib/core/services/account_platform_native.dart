@@ -21,11 +21,18 @@ Future<String> nativeStorageRoot() async {
 
 Future<void>? _acquiring;
 final _catalog = AccountCatalogLoader(_openEncryptedCatalog);
-const accountCredentialVault = FlutterSecureStorage(
-  aOptions: AndroidOptions(resetOnError: false, migrateWithBackup: true),
-  // Only local debug builds use the certificate-free macOS Keychain.
-  mOptions: MacOsOptions(usesDataProtectionKeychain: !kDebugMode),
+final accountCredentialVault = FlutterSecureStorage(
+  aOptions: const AndroidOptions(resetOnError: false, migrateWithBackup: true),
+  mOptions: macAccountKeychainOptions(),
 );
+
+@visibleForTesting
+MacOsOptions macAccountKeychainOptions({
+  bool debug = kDebugMode,
+  bool loginKeychain =
+      const bool.fromEnvironment('WEBEXLITE_MACOS_LOGIN_KEYCHAIN'),
+}) =>
+    MacOsOptions(usesDataProtectionKeychain: !debug && !loginKeychain);
 
 Future<void> acquireStorageOwnership() => _acquiring ??= _acquire();
 

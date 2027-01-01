@@ -13,6 +13,7 @@ PRODUCT_NAME = webexlite
 
 // The application's bundle identifier
 PRODUCT_BUNDLE_IDENTIFIER = dev.hafijul.webexlite
+WEBEXLITE_CALLBACK_SCHEME = webexlite
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2025 dev.hafijul. All rights reserved.

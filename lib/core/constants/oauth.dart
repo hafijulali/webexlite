@@ -9,7 +9,14 @@ class OAuthConstants {
     if (kIsWeb) {
       return config![environment]['redirect_uri'];
     } else {
-      return 'webexlite://callback';
+      return nativeRedirectUri(defaultTargetPlatform);
     }
   }
+
+  @visibleForTesting
+  static String nativeRedirectUri(TargetPlatform platform,
+          {bool debug = kDebugMode}) =>
+      platform == TargetPlatform.macOS && debug
+          ? 'webexlite-debug://callback'
+          : 'webexlite://callback';
 }

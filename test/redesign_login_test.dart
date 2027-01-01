@@ -1,3 +1,4 @@
+import 'package:webexlite/core/constants/oauth.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -79,6 +80,31 @@ Future<void> callback(LoginController controller, MemoryLoginGateway gateway,
     ));
 
 void main() {
+  test('macOS Debug and Release reject each other’s OAuth callback', () async {
+    final debug =
+        OAuthConstants.nativeRedirectUri(TargetPlatform.macOS, debug: true);
+    final release =
+        OAuthConstants.nativeRedirectUri(TargetPlatform.macOS, debug: false);
+    expect(debug, 'webexlite-debug://callback');
+    expect(release, 'webexlite://callback');
+
+    for (final (own, other) in [(debug, release), (release, debug)]) {
+      final gateway = BrowserLoginGateway(own);
+      final controller = LoginController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.begin();
+      final parameters = {'code': 'test-code', 'state': gateway.launchedState!};
+      await controller.handleCallback(
+          Uri.parse(other).replace(queryParameters: parameters));
+      expect(gateway.exchanges, 0);
+      await controller
+          .handleCallback(Uri.parse(own).replace(queryParameters: parameters));
+      expect(gateway.exchanges, 1);
+      expect(gateway.exchangedRedirectUri, own);
+      expect(gateway.saves, 1);
+    }
+  });
+
   testWidgets('seven icon taps obey the debug-only database backup flag',
       (tester) async {
     final controller = LoginController(gateway: MemoryLoginGateway());

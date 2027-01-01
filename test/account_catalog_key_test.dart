@@ -1,3 +1,4 @@
+import 'package:webexlite/core/services/account_platform_native.dart';
 import 'dart:convert';
 import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
@@ -5,6 +6,21 @@ import 'package:hive_ce/hive.dart';
 import 'package:webexlite/core/services/account_catalog_key.dart';
 
 void main() {
+  test('macOS ad-hoc release opt-in selects the login Keychain', () {
+    expect(
+        macAccountKeychainOptions(debug: false, loginKeychain: true)
+            .usesDataProtectionKeychain,
+        isFalse);
+    expect(
+        macAccountKeychainOptions(debug: false, loginKeychain: false)
+            .usesDataProtectionKeychain,
+        isTrue);
+    expect(
+        macAccountKeychainOptions(debug: true, loginKeychain: false)
+            .usesDataProtectionKeychain,
+        isFalse);
+  });
+
   test('vault failure has a typed boundary without exposing the cause',
       () async {
     await expectLater(

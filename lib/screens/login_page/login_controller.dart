@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:pkce/pkce.dart';
 import 'package:webexapis/core/apicontract.dart';
 import '../../core/services/app_login_secret.dart';
+import '../../core/services/database_capacity.dart';
 
 import 'app_login_popup.dart';
 import 'callback_uri.dart';
@@ -147,8 +148,7 @@ class LoginController extends ChangeNotifier {
           String? targetUid}) =>
       _begin(purpose: purpose, previousUid: previousUid, targetUid: targetUid);
 
-  Future<void> beginAppLogin(
-      AppLoginPopup? popup, AppLoginSecret secret,
+  Future<void> beginAppLogin(AppLoginPopup? popup, AppLoginSecret secret,
       {String? targetUid}) async {
     final adapter = appLoginGateway;
     if (!canBegin || adapter?.canAppLogin != true) {
@@ -290,6 +290,7 @@ class LoginController extends ChangeNotifier {
     final generation = ++_generation;
     _busy = true;
     _setPhase(LoginPhase.exchanging);
+    var step = 'callback';
     try {
       final parameters = uri.queryParameters;
       final pending = popupAttempt ?? await gateway.readPending();
@@ -345,17 +346,18 @@ class LoginController extends ChangeNotifier {
       }
       final popupGateway = popupAttempt == null ? null : appLoginGateway;
       final suppliedSecret = _appSecret;
+      step = 'exchange';
       final newToken = popupGateway == null
           ? await gateway.exchange(code, pending)
           : await popupGateway.exchangeAppLogin(code, pending, suppliedSecret!);
       if (!_owns(generation)) {
         return;
       }
+      step = 'saveSession';
       final adapter = gateway;
       if (popupGateway != null) {
         await popupGateway.saveAppLogin(newToken, suppliedSecret!,
-            targetUid: pending.targetUid,
-            canSave: () => _owns(generation));
+            targetUid: pending.targetUid, canSave: () => _owns(generation));
       } else if (adapter is AttemptBoundLoginGateway) {
         await adapter.saveAttemptToken(newToken, pending,
             canSave: () => _owns(generation));
@@ -368,8 +370,18 @@ class LoginController extends ChangeNotifier {
       _attempt = null;
       if (popupGateway != null) _appSecret = null; // The session owns it now.
       _setPhase(LoginPhase.success);
-    } catch (_) {
+    } catch (error) {
       if (!_owns(generation)) {
+        return;
+      }
+      debugPrint('WebexLite sign-in failed step=$step '
+          'errorType=${error.runtimeType}');
+      if (error is DatabaseCapacityFailure) {
+        debugPrint(error.diagnostic);
+        _setPhase(
+            LoginPhase.error,
+            'This account’s local database needs recovery before it can '
+            'connect. Reopen WebexLite to access recovery options.');
         return;
       }
       _setPhase(
