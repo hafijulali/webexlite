@@ -102,7 +102,7 @@ void main() {
         await logger.logFile.readAsString(), isNot(contains('disabled again')));
   });
 
-  test('REST diagnostics log only a fixed resource, outcome, status and time',
+  test('REST diagnostics log response previews without request details',
       () async {
     var debug = false;
     final logger = await createAppLogger(debugEnabled: () => debug);
@@ -137,8 +137,11 @@ void main() {
         RegExp(r'apiMemberships outcome=failed elapsedMs=\d+ status=403')
             .allMatches(text),
         hasLength(1));
+    expect(text, contains('body={"text":"private-body"}'));
     expect(
-        text, isNot(contains(RegExp(r'private-|apiPeople|apiRooms|apiTeams'))));
+        text,
+        isNot(contains(RegExp(
+            r'private-(resource|query|token|request|host)|apiPeople|apiRooms|apiTeams'))));
   });
 
   testWidgets('Settings toggles safe events and View Logs reads the file',

@@ -37,8 +37,9 @@ Interceptor webexRestDiagnosticInterceptor({String? operation}) {
       return;
     }
     final segments = uri.pathSegments;
-    if (operation == null && (segments.length < 2 || segments.first != 'v1'))
+    if (operation == null && (segments.length < 2 || segments.first != 'v1')) {
       return;
+    }
     final event = switch ((segments.length > 1 ? segments[1] : null)) {
       'people' => AppDebugEvent.apiPeople,
       'rooms' => AppDebugEvent.apiRooms,

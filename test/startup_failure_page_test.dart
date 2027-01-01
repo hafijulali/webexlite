@@ -42,15 +42,16 @@ void main() {
     await mount(tester);
     expect(find.textContaining('Another WebexLite'), findsNothing);
     expect(find.textContaining('synthetic-secret'), findsNothing);
-    await tester.tap(find.text('Details'));
+    await tester.ensureVisible(find.text('Details and logs'));
+    await tester.tap(find.text('Details and logs'));
     await tester.pumpAndSettle();
     final details = find.ancestor(
-        of: find.text('Details'), matching: find.byType(ExpansionTile));
+        of: find.text('Details and logs'), matching: find.byType(ExpansionTile));
     expect(
         find.descendant(
             of: details, matching: find.textContaining('phase=accountCatalog')),
         findsOneWidget);
-    await tester.tap(find.byTooltip('Copy details'));
+    await tester.tap(find.text('Copy diagnostics'));
     await tester.pumpAndSettle();
     expect(copied?['text'], contains('errorType=StateError'));
     expect(copied?['text'], contains('0.0.0+1'));
@@ -135,10 +136,12 @@ void main() {
       loadBuildLabel: () async => '0.0.0+1',
     ));
     await tester.pumpAndSettle();
-    expect(find.textContaining('protected data is unreadable'), findsOneWidget);
-    await tester.tap(find.text('Import backup'));
+    await tester.tap(find.text('Details and logs'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Export backup'));
+    expect(find.textContaining('protected data is unreadable'), findsOneWidget);
+    await tester.tap(find.text('Import database'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Export database'));
     await tester.pumpAndSettle();
     expect(imports, 1);
     expect(exports, 1);
@@ -155,8 +158,10 @@ void main() {
       loadBuildLabel: () async => '0.0.0+1',
     ));
     await tester.pumpAndSettle();
-    final action =
-        find.widgetWithText(OutlinedButton, 'Clear downloaded chats');
+    await tester.tap(find.text('Details and logs'));
+    await tester.pumpAndSettle();
+    final action = find.widgetWithText(OutlinedButton, 'Clear downloaded chats');
+    await tester.ensureVisible(action);
     await tester.tap(action);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
@@ -191,7 +196,8 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await mount(tester, onExit: () async {}, onReset: () async {});
-    await tester.tap(find.text('Details'));
+    await tester.ensureVisible(find.text('Details and logs'));
+    await tester.tap(find.text('Details and logs'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.byType(SingleChildScrollView), findsWidgets);

@@ -38,6 +38,8 @@ void main() {
         ),
       ));
       expect(reads, 0);
+      await tester.tap(find.text('Details and logs'));
+      await tester.pumpAndSettle();
       expect(find.text('Manage storage'), findsOneWidget);
       await tester.tap(find.text('Manage storage'));
       await tester.pumpAndSettle();
@@ -86,6 +88,8 @@ void main() {
           },
         ),
       ));
+      await tester.tap(find.text('Details and logs'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Manage storage'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Free up space'));

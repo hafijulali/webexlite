@@ -3,7 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show getCrc32;
-import 'package:webexlite/core/theme/material_compat.dart' show ExpansionTile, Size;
+import 'package:webexlite/core/theme/material_compat.dart'
+    show ExpansionTile, Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive_ce.dart';
 import 'package:webexlite/core/services/settings_issue.dart';
@@ -312,17 +313,17 @@ void main() {
   });
 
   Finder onScreenLog(String text) {
-    final tile = find.ancestor(
-        of: find.text('Logs'), matching: find.byType(ExpansionTile));
-    return find.descendant(of: tile, matching: find.textContaining(text));
+    return find.descendant(
+      of: find.byType(ExpansionTile),
+      matching: find.textContaining(text),
+    );
   }
 
-  void checkSectionOrder(WidgetTester tester) {
-    final labels = ['Details', 'Logs', 'Recovery Guidance'];
-    for (var i = 1; i < labels.length; i++) {
-      expect(tester.getTopLeft(find.text(labels[i - 1])).dy,
-          lessThan(tester.getTopLeft(find.text(labels[i])).dy));
-    }
+  Future<void> expandDetails(WidgetTester tester) async {
+    final details = find.text('Details and logs');
+    await tester.ensureVisible(details);
+    await tester.tap(details);
+    await tester.pumpAndSettle();
   }
 
   void useTallViewport(WidgetTester tester) {
@@ -361,7 +362,7 @@ void main() {
       },
     ));
     await tester.pumpAndSettle();
-    checkSectionOrder(tester);
+    await expandDetails(tester);
     expect(onScreenLog('Checking the settings journal.'), findsOneWidget);
     expect(onScreenLog('errorType=FormatException'), findsOneWidget);
     expect(onScreenLog('Step: journalScan'), findsOneWidget);
@@ -384,7 +385,7 @@ void main() {
         StartupFailure.capture(StartupPhase.protectedSettings, problem);
     await tester.pumpWidget(ReadOnlyStartupRecoveryApp(failure: failure));
     await tester.pumpAndSettle();
-    checkSectionOrder(tester);
+    await expandDetails(tester);
     expect(onScreenLog('Reason: valueEncoding'), findsOneWidget);
     expect(onScreenLog('Frame offset: 17 bytes'), findsOneWidget);
     expect(onScreenLog('Entry:'), findsNothing);
@@ -402,14 +403,13 @@ void main() {
       throw StateError('private diagnostics must not appear');
     }));
     await tester.pumpAndSettle();
-    checkSectionOrder(tester);
-    expect(onScreenLog('No diagnostics recorded.'), findsOneWidget);
+    await expandDetails(tester);
     expect(onScreenLog('errorType'), findsNothing);
     expect(directoryCalls, 0);
 
+    await tester.ensureVisible(find.text('Enter settings repair'));
     await tester.tap(find.text('Enter settings repair'));
     await tester.pumpAndSettle();
-    checkSectionOrder(tester);
     expect(onScreenLog('No diagnostics recorded.'), findsOneWidget);
     expect(directoryCalls, 0);
     await tester.tap(find.text('Inspect settings journal'));
@@ -436,6 +436,8 @@ void main() {
       repairDirectory: () async => directory.path,
     ));
     await tester.pumpAndSettle();
+    await expandDetails(tester);
+    await tester.ensureVisible(find.text('Enter settings repair'));
     await tester.tap(find.text('Enter settings repair'));
     await tester.pumpAndSettle();
     await tester.runAsync(() async {
@@ -464,7 +466,6 @@ void main() {
     expect(onScreenLog('Downloaded update status cleared.'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    checkSectionOrder(tester);
     expect(onScreenLog('Downloaded update status cleared.'), findsOneWidget);
     expect(
         await tester
@@ -495,9 +496,11 @@ void main() {
           throw StateError('No directory in widget test');
         }));
     await tester.pumpAndSettle();
+    await expandDetails(tester);
     expect(find.textContaining('Journal integrity could not be verified'),
         findsOne);
     expect(calls, 0);
+    await tester.ensureVisible(find.text('Enter settings repair'));
     await tester.tap(find.text('Enter settings repair'));
     await tester.pumpAndSettle();
     expect(calls, 0);

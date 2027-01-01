@@ -318,7 +318,9 @@ class SearchSession {
       _errors.remove(errorKey);
     } catch (error) {
       if (!isCurrent() ||
-          (error is DioException && CancelToken.isCancel(error))) return;
+          (error is DioException && CancelToken.isCancel(error))) {
+        return;
+      }
       _logFailure(page.next == null ? 'firstPage' : 'nextPage',
           page.path.substring(1), error);
       _errors.add(errorKey);

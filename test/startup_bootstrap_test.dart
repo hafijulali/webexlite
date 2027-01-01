@@ -113,8 +113,8 @@ void main() {
           readOnlyRecovery: () => const app.ReadOnlyStartupRecoveryApp(),
         ));
         await tester.pumpAndSettle();
-        expect(
-            find.textContaining('has not opened or read your local'), findsOne);
+        expect(find.text('Read-only recovery'), findsOne);
+        expect(find.textContaining('has not opened local storage'), findsOne);
         expect(storageCalls, 1);
         expect(serviceCalls, 0);
         expect(await tester.runAsync(settings.readAsBytes), bytes);
@@ -216,13 +216,13 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(find.text('Read-only recovery'), findsOneWidget);
-    expect(find.textContaining('has not opened or read your local databases'),
+    expect(find.textContaining('has not opened local storage'),
         findsOneWidget);
     expect(find.text('WebexLite could not start safely'), findsNothing);
-    expect(find.text('No diagnostics recorded.'), findsOneWidget);
+    expect(find.text('Close recovery'), findsOneWidget);
 
-    await tester.ensureVisible(find.text('Details'));
-    await tester.tap(find.text('Details'));
+    await tester.ensureVisible(find.text('Details and logs'));
+    await tester.tap(find.text('Details and logs'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Version: 0.2.8+4032'), findsOneWidget);
     expect(find.textContaining('NotAttempted'), findsNothing);
@@ -234,12 +234,6 @@ void main() {
     await tester.drag(
         find.byType(SingleChildScrollView), const Offset(0, -250));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Recovery Guidance'));
-    await tester.tap(find.text('Recovery Guidance'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Any change requires separate confirmation.'),
-        findsOneWidget);
-
     await tester.ensureVisible(find.text('Enter settings repair'));
     await tester.tap(find.text('Enter settings repair'));
     await tester.pumpAndSettle();
@@ -268,13 +262,10 @@ void main() {
     await tester.pumpWidget(app.ReadOnlyStartupRecoveryApp.fromRoute(route));
     await tester.pumpAndSettle();
     final logs = find.ancestor(
-        of: find.text('Logs'), matching: find.byType(ExpansionTile));
-    final details = find.ancestor(
-        of: find.text('Details'), matching: find.byType(ExpansionTile));
-    expect(tester.getTopLeft(find.text('Details')).dy,
-        lessThan(tester.getTopLeft(find.text('Logs')).dy));
-    expect(tester.getTopLeft(find.text('Logs')).dy,
-        lessThan(tester.getTopLeft(find.text('Recovery Guidance')).dy));
+        of: find.text('Details and logs'), matching: find.byType(ExpansionTile));
+    expect(find.textContaining('errorType=FormatException'), findsNothing);
+    await tester.tap(find.text('Details and logs'));
+    await tester.pumpAndSettle();
     expect(
         find.descendant(
             of: logs,
@@ -282,17 +273,13 @@ void main() {
         findsOneWidget);
     expect(find.textContaining('private exception payload'), findsNothing);
     expect(find.text('No diagnostics recorded.'), findsNothing);
-    await tester.ensureVisible(find.text('Details'));
-    await tester.tap(find.text('Details'));
-    await tester.pumpAndSettle();
     expect(
         find.descendant(
-            of: details, matching: find.textContaining('Version: 0.2.8+4032')),
+            of: logs, matching: find.textContaining('Version: 0.2.8+4032')),
         findsOneWidget);
     expect(
-        find.descendant(
-            of: details, matching: find.textContaining('errorType')),
-        findsNothing);
+        find.descendant(of: logs, matching: find.textContaining('errorType')),
+        findsOneWidget);
   });
 
   test('recovery rejects unavailable or malformed Android package labels', () {
@@ -349,11 +336,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.textContaining('has not opened or read your local'),
+      expect(find.textContaining('has not opened local storage'),
           findsOneWidget);
       expect(find.text('Starting WebexLite…'), findsNothing);
-      expect(find.text('Retry'), findsNothing);
-      expect(find.text('Reset local data'), findsNothing);
+      expect(
+          tester
+              .widget<OutlinedButton>(
+                  find.widgetWithText(OutlinedButton, 'Retry'))
+              .onPressed,
+          isNull);
+      expect(
+          tester
+              .widget<OutlinedButton>(
+                  find.widgetWithText(OutlinedButton, 'Reset local data'))
+              .onPressed,
+          isNull);
       expect(find.text('Import backup'), findsNothing);
       expect(find.text('Export backup'), findsNothing);
       expect(storageCalls, 0);
@@ -494,7 +491,7 @@ void main() {
       throw StateError('synthetic startup failure');
     }));
     await tester.pump();
-    expect(find.textContaining('could not start safely'), findsOneWidget);
+    expect(find.text('WebexLite could not start safely'), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     expect(calls, 1);
     expect(tester.takeException(), isNull);
@@ -508,7 +505,7 @@ void main() {
     await tester.pump();
     expect(find.textContaining('Close other WebexLite windows'), findsNothing);
     expect(find.textContaining('synthetic-private-value'), findsNothing);
-    expect(find.text('Details'), findsOneWidget);
+    expect(find.text('Details and logs'), findsOneWidget);
     expect(find.text('Exit'), findsOneWidget);
   });
 
@@ -538,9 +535,13 @@ void main() {
           StartupPhase.logging, StateError('synthetic-after-storage'));
     }));
     await tester.pumpAndSettle();
-    expect(find.text('Retry'), findsNothing);
     expect(
-        find.textContaining('initialize application logging'), findsOneWidget);
+        tester
+            .widget<OutlinedButton>(
+                find.widgetWithText(OutlinedButton, 'Retry'))
+            .onPressed,
+        isNull);
+    expect(find.text('WebexLite could not start safely'), findsOneWidget);
   });
 
   testWidgets('late startup completion cannot remount a disposed bootstrap',

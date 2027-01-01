@@ -236,10 +236,10 @@ void main() {
           : const StartupFailure.readOnlyRecovery();
       await tester.pumpWidget(
           ReadOnlyStartupRecoveryApp(failure: failure, dataOperations: model));
-      expect(find.text('Import data'), findsOneWidget);
-      expect(find.text('Export data'), findsOneWidget);
+      expect(find.text('Import database'), findsOneWidget);
+      expect(find.text('Export database'), findsOneWidget);
       expect(model.inspections, 0);
-      await tester.tap(find.text('Import data'));
+      await tester.tap(find.text('Import database'));
       await tester.pumpAndSettle();
       expect(model.inspections, 1);
       expect(find.textContaining('Validated synthetic backup'), findsOneWidget);
